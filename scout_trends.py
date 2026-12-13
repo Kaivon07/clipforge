@@ -620,10 +620,12 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     ig_uid = os.getenv("IG_USER_ID", "").strip()
     ig_ver = os.getenv("IG_GRAPH_VERSION", "v27.0").strip()
     if ig_tok and ig_uid:
+        ig_headers = {"Authorization": f"Bearer {ig_tok}"}
         try:
             r = requests.get(
                 f"https://graph.facebook.com/{ig_ver}/{ig_uid}/media",
-                params={"fields": "id,caption,timestamp,like_count,comments_count,permalink", "limit": 15, "access_token": ig_tok},
+                params={"fields": "id,caption,timestamp,like_count,comments_count,permalink", "limit": 15},
+                headers=ig_headers,
                 timeout=15,
             )
             r.raise_for_status()
@@ -635,7 +637,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                 ins_err = None
                 ir = requests.get(
                     f"https://graph.facebook.com/{ig_ver}/{mid}/insights",
-                    params={"metric": "views,reach,shares,saved,total_interactions", "access_token": ig_tok},
+                    params={"metric": "views,reach,shares,saved,total_interactions"},
+                    headers=ig_headers,
                     timeout=15,
                 )
                 if ir.ok:
@@ -645,7 +648,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                         if vals:
                             insights[d["name"]] = int(vals[0].get("value", 0) or 0)
                 else:
-                    ins_err = ir.json().get("error", {}).get("message") or "insights unavailable"
+                    ins_err = (ir.json().get("error", {}).get("message") or "insights unavailable").replace(ig_tok, "[REDACTED]")
                 row = {
                     "media_id": mid,
                     "permalink": m.get("permalink"),

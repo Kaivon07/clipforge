@@ -8,9 +8,11 @@ Runs strictly on 127.0.0.1 by default:
 """
 
 import argparse
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -132,6 +134,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="cf-token" content="__CF_CSRF_TOKEN__" />
   <title>ClipForge Dashboard</title>
   <style>
     :root {
@@ -271,8 +274,10 @@ HTML_PAGE = r"""<!doctype html>
       document.getElementById("log-modal").classList.add("open");
     }
 
-    async function api(url, opts) {
-      const res = await fetch(url, opts);
+    async function api(url, opts = {}) {
+      const token = document.querySelector('meta[name="cf-token"]').getAttribute("content") || "";
+      const headers = Object.assign({}, opts.headers || {}, { "X-ClipForge-Token": token });
+      const res = await fetch(url, Object.assign({}, opts, { headers }));
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
       return data;
@@ -601,21 +606,65 @@ class DashboardHandler(BaseHTTPRequestHandler):
         with path.open("rb") as fh:
             shutil.copyfileobj(fh, self.wfile)
 
+    def _require_trusted_request(self) -> bool:
+        """Enforce localhost Host header, same-origin Origin/Referer, and per-run X-ClipForge-Token."""
+        port = self.server.server_address[1]
+        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if host_hdr not in allowed_hosts:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Blocked untrusted Host header: {host_hdr}"})
+            return False
+
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Blocked cross-origin request: {origin}"})
+            return False
+
+        referer = (self.headers.get("Referer") or "").strip()
+        if not origin and referer:
+            rp = urlparse(referer)
+            if f"{rp.scheme}://{rp.netloc}".lower() not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Blocked cross-site Referer"})
+                return False
+
+        expected = getattr(self.server, "csrf_token", "") or ""
+        provided = self.headers.get("X-ClipForge-Token") or ""
+        if not expected or not hmac.compare_digest(expected, provided):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-ClipForge-Token"})
+            return False
+        return True
+
+    def _redact_env_secrets(self, text: str) -> str:
+        base_dir = self.server.base_dir  # type: ignore[attr-defined]
+        out = re.sub(r"(access_token|fb_exchange_token)=[^&\s'\"]+", r"\1=[REDACTED]", str(text))
+        env_path = base_dir / ".env"
+        if env_path.exists():
+            for line in env_path.read_text().splitlines():
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    if k.strip() in ("IG_ACCESS_TOKEN", "META_APP_SECRET", "NETLIFY_AUTH_TOKEN") and v.strip():
+                        out = out.replace(v.strip(), "[REDACTED]")
+        return out
+
     def do_GET(self) -> None:
         base_dir = self.server.base_dir  # type: ignore[attr-defined]
         parsed = urlparse(self.path)
         req_path = unquote(parsed.path)
 
         if req_path == "/":
-            body = HTML_PAGE.encode("utf-8")
+            token = getattr(self.server, "csrf_token", "") or ""
+            body = HTML_PAGE.replace("__CF_CSRF_TOKEN__", token).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
 
         if req_path == "/api/state":
+            if not self._require_trusted_request():
+                return
             self._send_json(HTTPStatus.OK, _collect_state(base_dir))
             return
 
@@ -638,6 +687,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._require_trusted_request():
+            return
         base_dir = self.server.base_dir  # type: ignore[attr-defined]
         parsed = urlparse(self.path)
 
@@ -704,14 +755,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     timeout=45,
                 )
                 if proc.returncode != 0:
-                    raise RuntimeError(proc.stderr or proc.stdout or "Failed to fetch stats")
+                    raise RuntimeError(self._redact_env_secrets(proc.stderr or proc.stdout or "Failed to fetch stats"))
                 payload = json.loads(proc.stdout)
                 cache_path = base_dir / "build" / "stats_cache.json"
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.write_text(json.dumps(payload, indent=2) + "\n")
                 self._send_json(HTTPStatus.OK, payload)
             except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": self._redact_env_secrets(str(exc))})
             return
 
         if parsed.path == "/api/publish":
@@ -723,15 +774,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 proc = subprocess.run(cmd, cwd=base_dir, capture_output=True, text=True, timeout=180)
                 self._send_json(
                     HTTPStatus.OK,
-                    {"returncode": proc.returncode, "output": (proc.stdout + "\n" + proc.stderr).strip()},
+                    {"returncode": proc.returncode, "output": self._redact_env_secrets((proc.stdout + "\n" + proc.stderr).strip())},
                 )
             except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": self._redact_env_secrets(str(exc))})
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_DELETE(self) -> None:
+        if not self._require_trusted_request():
+            return
         base_dir = self.server.base_dir  # type: ignore[attr-defined]
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/queue/"):
@@ -752,6 +805,7 @@ def serve_dashboard(host: str = "127.0.0.1", port: int = 8765, open_browser: boo
     base_dir = _base_dir()
     server = ThreadingHTTPServer((host, port), DashboardHandler)
     server.base_dir = base_dir  # type: ignore[attr-defined]
+    server.csrf_token = secrets.token_urlsafe(32)  # type: ignore[attr-defined]
     url = f"http://{host}:{port}"
     print(f"ClipForge Dashboard running at {url} (workspace={base_dir})")
     print("Press Ctrl+C to stop.")

@@ -72,6 +72,16 @@ def load_config() -> dict:
     }
 
 
+def _redact(cfg: dict, text: str) -> str:
+    """Scrub secret tokens and query-param tokens before logging or returning errors."""
+    out = re.sub(r"(access_token|fb_exchange_token|input_token)=[^&\s'\"]+", r"\1=[REDACTED]", str(text))
+    for k in ("ig_token", "meta_app_secret", "netlify_token"):
+        val = cfg.get(k, "")
+        if val:
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
 def _update_env_key(key: str, value: str) -> None:
     env_path = BASE_DIR / ".env"
     if not env_path.exists():
@@ -95,9 +105,11 @@ def maybe_exchange_meta_long_lived_token(cfg: dict) -> str:
     if not (tok and app_id and app_secret):
         return tok
 
+    app_tok = f"{app_id}|{app_secret}"
     dbg = requests.get(
         f"https://graph.facebook.com/{ver}/debug_token",
-        params={"input_token": tok, "access_token": f"{app_id}|{app_secret}"},
+        params={"input_token": tok},
+        headers={"Authorization": f"Bearer {app_tok}"},
         timeout=20,
     )
     if not dbg.ok:
@@ -111,9 +123,9 @@ def maybe_exchange_meta_long_lived_token(cfg: dict) -> str:
     if days_left > 10:
         return tok
 
-    ex = requests.get(
+    ex = requests.post(
         f"https://graph.facebook.com/{ver}/oauth/access_token",
-        params={
+        data={
             "grant_type": "fb_exchange_token",
             "client_id": app_id,
             "client_secret": app_secret,
@@ -132,9 +144,11 @@ def maybe_exchange_meta_long_lived_token(cfg: dict) -> str:
 def check_meta_token_expiry(cfg: dict) -> str:
     ver = cfg["ig_ver"]
     if cfg["meta_app_id"] and cfg["meta_app_secret"]:
+        app_tok = f"{cfg['meta_app_id']}|{cfg['meta_app_secret']}"
         dbg = requests.get(
             f"https://graph.facebook.com/{ver}/debug_token",
-            params={"input_token": cfg["ig_token"], "access_token": f"{cfg['meta_app_id']}|{cfg['meta_app_secret']}"},
+            params={"input_token": cfg["ig_token"]},
+            headers={"Authorization": f"Bearer {app_tok}"},
             timeout=20,
         )
         if dbg.ok:
@@ -185,18 +199,19 @@ def check_status(cfg: dict, live: bool = False) -> int:
             maybe_exchange_meta_long_lived_token(cfg)
             r = requests.get(
                 f"https://graph.facebook.com/{cfg['ig_ver']}/{cfg['ig_user_id']}",
-                params={"fields": "id,username", "access_token": cfg["ig_token"]},
+                params={"fields": "id,username"},
+                headers={"Authorization": f"Bearer {cfg['ig_token']}"},
                 timeout=20,
             )
             if not r.ok:
                 ok = False
-                print(f"Live Instagram check      : FAILED ({r.status_code}) -> {r.text}")
+                print(f"Live Instagram check      : FAILED ({r.status_code}) -> {_redact(cfg, r.text)}")
             else:
                 exp_note = check_meta_token_expiry(cfg)
                 print(f"Live Instagram check      : OK -> @{r.json().get('username')} (id={r.json().get('id')}) [{exp_note}]")
         except Exception as exc:
             ok = False
-            print(f"Live Instagram check      : FAILED -> {exc}")
+            print(f"Live Instagram check      : FAILED -> {_redact(cfg, exc)}")
 
     return 0 if ((yt_ready or ig_ready) and ok) else 1
 
@@ -344,6 +359,7 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
         raise RuntimeError("Missing IG_USER_ID or IG_ACCESS_TOKEN in .env")
 
     base = f"https://graph.facebook.com/{cfg['ig_ver']}"
+    ig_headers = {"Authorization": f"Bearer {cfg['ig_token']}"}
     create_resp = requests.post(
         f"{base}/{cfg['ig_user_id']}/media",
         data={
@@ -351,19 +367,20 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
             "video_url": public_video_url,
             "caption": caption,
             "share_to_feed": "true",
-            "access_token": cfg["ig_token"],
         },
+        headers=ig_headers,
         timeout=30,
     )
     if not create_resp.ok:
-        raise RuntimeError(f"Instagram /media error ({create_resp.status_code}): {create_resp.text}")
+        raise RuntimeError(_redact(cfg, f"Instagram /media error ({create_resp.status_code}): {create_resp.text}"))
     container_id = create_resp.json()["id"]
     print(f"[Instagram] Created REELS container: {container_id}")
 
     for _ in range(36):
         status_resp = requests.get(
             f"{base}/{container_id}",
-            params={"fields": "status_code,status", "access_token": cfg["ig_token"]},
+            params={"fields": "status_code,status"},
+            headers=ig_headers,
             timeout=20,
         )
         status_resp.raise_for_status()
@@ -372,14 +389,15 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
         if code == "FINISHED":
             break
         if code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram container failed: {data}")
+            raise RuntimeError(_redact(cfg, f"Instagram container failed: {data}"))
         time.sleep(5)
     else:
         raise TimeoutError(f"Instagram container {container_id} did not finish processing within 180s")
 
     pub_resp = requests.post(
         f"{base}/{cfg['ig_user_id']}/media_publish",
-        data={"creation_id": container_id, "access_token": cfg["ig_token"]},
+        data={"creation_id": container_id},
+        headers=ig_headers,
         timeout=30,
     )
     pub_resp.raise_for_status()
@@ -387,7 +405,8 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
 
     permalink_resp = requests.get(
         f"{base}/{media_id}",
-        params={"fields": "permalink", "access_token": cfg["ig_token"]},
+        params={"fields": "permalink"},
+        headers=ig_headers,
         timeout=20,
     )
     permalink = permalink_resp.json().get("permalink") if permalink_resp.ok else None
@@ -396,13 +415,14 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
     if first_comment:
         cm_resp = requests.post(
             f"{base}/{media_id}/comments",
-            data={"message": first_comment, "access_token": cfg["ig_token"]},
+            data={"message": first_comment},
+            headers=ig_headers,
             timeout=20,
         )
         if cm_resp.ok:
             comment_id = cm_resp.json().get("id")
         else:
-            print(f"[Instagram] Warning: first comment failed: {cm_resp.text}")
+            print(_redact(cfg, f"[Instagram] Warning: first comment failed: {cm_resp.text}"))
 
     return {"media_id": media_id, "permalink": permalink, "comment_id": comment_id}
 
@@ -575,8 +595,9 @@ def main() -> int:
             print(f"[Instagram] Done: {results['instagram']}")
             queue_path.write_text(json.dumps(items, indent=2) + "\n")
         except Exception as exc:
-            errors.append(f"instagram: {exc}")
-            print(f"[Instagram] ERROR: {exc}")
+            msg = _redact(cfg, exc)
+            errors.append(f"instagram: {msg}")
+            print(f"[Instagram] ERROR: {msg}")
         finally:
             if staged_deploy_id and not args.keep_staged_media:
                 cleanup_netlify_media(cfg, staged_deploy_id)
