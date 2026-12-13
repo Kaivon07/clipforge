@@ -16,11 +16,12 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -187,13 +188,220 @@ def fetch_discovery_signals(
     return out
 
 
+def _recency_weight(ts_str: str | None, half_life_days: float = 14.0) -> float:
+    """Exponential recency weight in [0.25, 1.0] so recent posts carry stronger signal."""
+    if not ts_str:
+        return 0.5
+    try:
+        dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+        return round(max(0.25, min(1.0, 0.5 ** (age_days / half_life_days))), 3)
+    except Exception:
+        return 0.5
+
+
+def _confidence_label(n: int) -> str:
+    if n >= 3:
+        return "high"
+    if n == 2:
+        return "medium"
+    return "low"
+
+
+def _snap_window_to_pauses(words: list[tuple[float, str]], win_start: float, win_end: float) -> tuple[float, float, bool]:
+    """Snap window start/end cleanly to natural micro-pauses (>=0.28s gap) or sentence punctuation."""
+    target_dur = win_end - win_start
+    start_candidates = []
+    end_candidates = []
+    for i in range(1, len(words)):
+        prev_t, prev_txt = words[i - 1]
+        cur_t, _ = words[i]
+        gap = cur_t - prev_t
+        is_pause = gap >= 0.28 or prev_txt.endswith((".", "?", "!"))
+        if is_pause and (win_start - 2.0) <= cur_t <= (win_start + 2.5):
+            start_candidates.append((abs(cur_t - win_start), cur_t))
+        if is_pause and (win_end - 2.5) <= cur_t <= (win_end + 2.5):
+            end_candidates.append((abs(cur_t - win_end), cur_t - 0.05))
+
+    snapped_s = min(start_candidates, key=lambda x: x[0])[1] if start_candidates else win_start
+    snapped_e = min(end_candidates, key=lambda x: x[0])[1] if end_candidates else win_end
+    if not (max(8.0, target_dur * 0.7) <= (snapped_e - snapped_s) <= target_dur * 1.3):
+        return win_start, win_end, False
+    return round(snapped_s, 1), round(snapped_e, 1), bool(start_candidates or end_candidates)
+
+
+def score_transcript_windows(
+    words: list[tuple[float, str]],
+    used_segments: list[list[float]],
+    preset: dict,
+    window_sec: float = 24.0,
+) -> list[dict]:
+    """
+    Score candidate transcript windows across multiple retention signals:
+      1. First-3.5s opening hook density (curiosity/contrast words, numbers, ?, !)
+      2. Payoff escalation in the closing 40% vs opening setup
+      3. Speaking pace sweet spot (135-205 WPM) rather than raw word count
+      4. Micro-pause / sentence boundary alignment
+    """
+    if not words:
+        return []
+    kw = preset.get("hook_keywords") or ["why", "never", "always", "wait", "insane", "truth", "actually"]
+    hook_re = re.compile(r"\b(" + "|".join(re.escape(k) for k in kw) + r")\b", re.I)
+    contrast_re = re.compile(r"\b(but|however|until|except|never|nobody|secret|mistake|truth|actually|why|how|wait)\b", re.I)
+    num_re = re.compile(r"(\$?\d+[\d,]*(?:\.\d+)?[%kKmMbBxX]?|\b\d{2,}\b)")
+
+    min_words = max(12, int(preset.get("transcript_min_words") or int(window_sec * 1.1)))
+    max_t = words[-1][0]
+    step = 6.0 if window_sec <= 24.0 else 10.0
+    t = 30.0 if max_t > 180.0 else 0.0
+    scored = []
+
+    while t < max_t - 8.0:
+        snapped_s, snapped_e, boundary_clean = _snap_window_to_pauses(words, t, t + window_sec)
+        if any(max(snapped_s, s0) < min(snapped_e, e0) for s0, e0 in used_segments):
+            t += step
+            continue
+        chunk = [w for w in words if snapped_s <= w[0] < snapped_e]
+        if chunk:
+            if chunk[0][0] > snapped_s + 0.5:
+                snapped_s = round(max(snapped_s, chunk[0][0] - 0.15), 1)
+            if chunk[-1][0] < snapped_e - 0.8:
+                snapped_e = round(min(snapped_e, chunk[-1][0] + 0.45), 1)
+        dur = max(1.0, snapped_e - snapped_s)
+        if len(chunk) >= min_words:
+            text = " ".join(w[1] for w in chunk)
+            early_words = [w[1] for w in chunk if w[0] < snapped_s + 3.5]
+            late_words = [w[1] for w in chunk if w[0] >= snapped_s + 0.6 * dur]
+            early_text = " ".join(early_words)
+            late_text = " ".join(late_words)
+
+            early_hooks = len(hook_re.findall(early_text)) + len(contrast_re.findall(early_text))
+            early_nums = len(num_re.findall(early_text))
+            early_punct = early_text.count("?") + early_text.count("!")
+            opening_hook_score = min(40.0, early_hooks * 10.0 + early_nums * 7.0 + early_punct * 6.0)
+
+            late_hooks = len(hook_re.findall(late_text)) + len(contrast_re.findall(late_text))
+            late_punct = late_text.count("?") + late_text.count("!")
+            wpm_early = len([w for w in chunk if w[0] < snapped_s + 0.6 * dur]) / max(0.05, (0.6 * dur) / 60.0)
+            wpm_late = len(late_words) / max(0.05, (0.4 * dur) / 60.0)
+            pace_lift = 6.0 if (wpm_late >= wpm_early * 0.92 and wpm_late >= 120.0) else 0.0
+            payoff_score = min(32.0, late_hooks * 8.0 + late_punct * 6.0 + pace_lift)
+
+            wpm = round(len(chunk) / (dur / 60.0), 1)
+            if 135.0 <= wpm <= 205.0:
+                pacing_score = 25.0
+            elif wpm < 135.0:
+                pacing_score = max(0.0, round(25.0 * (wpm - 85.0) / 50.0, 1))
+            else:
+                pacing_score = max(0.0, round(25.0 * (270.0 - wpm) / 65.0, 1))
+
+            total_hooks = len(hook_re.findall(text))
+            composite = round(
+                opening_hook_score + payoff_score + pacing_score + min(15.0, total_hooks * 3.0) + (8.0 if boundary_clean else 0.0),
+                1,
+            )
+            scored.append({
+                "start_sec": int(round(snapped_s)),
+                "end_sec": int(round(snapped_e)),
+                "duration_sec": round(dur, 1),
+                "score": composite,
+                "opening_hook_score": round(opening_hook_score, 1),
+                "payoff_score": round(payoff_score, 1),
+                "pacing_score": pacing_score,
+                "wpm": wpm,
+                "boundary_clean": boundary_clean,
+                "word_count": len(chunk),
+                "hook_hits": total_hooks,
+                "snippet": text[:240],
+            })
+        t += step
+
+    scored.sort(key=lambda x: (x["score"], x["opening_hook_score"], x["payoff_score"]), reverse=True)
+    top = []
+    for cand in scored:
+        if all(abs(cand["start_sec"] - p["start_sec"]) >= 25 for p in top):
+            top.append(cand)
+        if len(top) >= 5:
+            break
+    return top
+
+
+def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = None) -> dict:
+    """Measure per-second audio RMS loudness spikes via FFmpeg astats (catches non-verbal hype/laughter climaxes)."""
+    src = Path(media_path)
+    win_sec = float(window_sec or preset.get("transcript_peak_window_sec") or 20.0)
+    mode, container = resolve_worker_mode()
+    if mode == "docker":
+        c_path = f"/app/assets/_peak_{src.name}" if not str(src).startswith("/app/") else str(src)
+        if not str(src).startswith("/app/"):
+            subprocess.run(["docker", "exec", container, "mkdir", "-p", "/app/assets"], check=True)
+            subprocess.run(["docker", "cp", str(src), f"{container}:{c_path}"], check=True)
+        cmd = [
+            "docker", "exec", container, "ffmpeg", "-hide_banner", "-nostats",
+            "-i", c_path, "-af", "aresample=8000,asetnsamples=n=8000:p=0,astats=metadata=1:reset=1,ametadata=print:file=-", "-f", "null", "-",
+        ]
+    else:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return {"media_path": media_path, "error": "ffmpeg not found locally and Docker worker not running"}
+        cmd = [
+            ffmpeg_bin, "-hide_banner", "-nostats",
+            "-i", str(src), "-af", "aresample=8000,asetnsamples=n=8000:p=0,astats=metadata=1:reset=1,ametadata=print:file=-", "-f", "null", "-",
+        ]
+
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=90)
+    per_sec: list[float] = []
+    for line in proc.stdout.splitlines():
+        if "lavfi.astats.Overall.RMS_level=" in line:
+            val_s = line.split("=", 1)[1].strip()
+            try:
+                val = float(val_s)
+                per_sec.append(val if val > -90.0 else -90.0)
+            except ValueError:
+                per_sec.append(-90.0)
+
+    if len(per_sec) < 5:
+        return {"media_path": media_path, "top_audio_peaks": [], "note": "Insufficient audio frames"}
+
+    med_db = statistics.median(per_sec)
+    w_len = max(5, int(round(win_sec)))
+    scored = []
+    for s in range(0, max(1, len(per_sec) - w_len + 1), 3):
+        seg = per_sec[s : s + w_len]
+        peak_db = max(seg)
+        avg_db = sum(seg) / len(seg)
+        lift_db = round(avg_db - med_db, 2)
+        spike_db = round(peak_db - med_db, 2)
+        dyn_range = round(peak_db - min(seg), 2)
+        score = round(max(0.0, lift_db * 4.0 + spike_db * 3.0 + min(25.0, dyn_range) * 1.2), 1)
+        scored.append({
+            "start_sec": s,
+            "end_sec": s + w_len,
+            "score": score,
+            "avg_lift_vs_median_db": lift_db,
+            "peak_spike_vs_median_db": spike_db,
+            "dynamic_range_db": dyn_range,
+        })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    top = []
+    for cand in scored:
+        if all(abs(cand["start_sec"] - p["start_sec"]) >= 20 for p in top):
+            top.append(cand)
+        if len(top) >= 5:
+            break
+    return {"media_path": media_path, "median_rms_db": round(med_db, 2), "top_audio_peaks": top}
+
+
 def find_transcript_peaks(
     video_url: str,
     used_segments: dict[str, list[list[float]]],
     preset: dict,
     window_sec: float | None = None,
 ) -> dict:
-    """Fetch English json3 auto-subs (local or Docker worker) and score high-retention hook windows."""
+    """Fetch English json3 auto-subs (local or Docker worker) and run multi-signal retention scoring."""
     if len(video_url) == 11 and "/" not in video_url:
         video_url = f"https://www.youtube.com/watch?v={video_url}"
     vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
@@ -201,7 +409,6 @@ def find_transcript_peaks(
     blocked = used_segments.get(vid_id, [])
 
     win_sec = float(window_sec or preset.get("transcript_peak_window_sec") or 24.0)
-    min_words = int(preset.get("transcript_min_words") or 20)
 
     mode, container = resolve_worker_mode()
     if mode == "docker":
@@ -235,10 +442,7 @@ def find_transcript_peaks(
         sub_file.unlink(missing_ok=True)
 
     data = json.loads(raw or "{}")
-    kw = preset.get("hook_keywords") or ["why", "never", "always", "wait", "insane", "truth", "actually"]
-    hook_re = re.compile(r"\b(" + "|".join(re.escape(k) for k in kw) + r")\b", re.I)
-
-    words = []
+    words: list[tuple[float, str]] = []
     for ev in data.get("events", []):
         t0 = ev.get("tStartMs")
         segs = ev.get("segs")
@@ -253,38 +457,8 @@ def find_transcript_peaks(
     if not words:
         return {"video_url": video_url, "top_peaks": [], "note": "No English json3 auto-subs found"}
 
-    max_t = words[-1][0]
-    scored = []
-    step = 10.0 if win_sec <= 24.0 else 15.0
-    t = 45.0 if max_t > 180.0 else 0.0
-    while t < max_t - 8.0:
-        end_t = t + win_sec
-        if any(max(t, s0) < min(end_t, e0) for s0, e0 in blocked):
-            t += step
-            continue
-        chunk = [w for w in words if t <= w[0] < end_t]
-        if len(chunk) >= min_words:
-            text = " ".join(w[1] for w in chunk)
-            hook_hits = len(hook_re.findall(text))
-            score = len(chunk) + hook_hits * 12
-            scored.append({
-                "start_sec": int(t),
-                "end_sec": int(end_t),
-                "score": score,
-                "word_count": len(chunk),
-                "hook_hits": hook_hits,
-                "snippet": text[:240],
-            })
-        t += step
-
-    scored.sort(key=lambda x: x["score"], reverse=True)
-    top = []
-    for cand in scored:
-        if all(abs(cand["start_sec"] - p["start_sec"]) >= 30 for p in top):
-            top.append(cand)
-        if len(top) >= 5:
-            break
-    return {"video_url": video_url, "used_segments": blocked, "top_peaks": top}
+    top = score_transcript_windows(words, blocked, preset, window_sec=win_sec)
+    return {"video_url": video_url, "used_segments": blocked, "scoring_model": "multi_signal_v2", "top_peaks": top}
 
 
 def _infer_creator(text: str, channels: list[dict]) -> str:
@@ -562,8 +736,10 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     ig_with_views = [r for r in ig_rows if r.get("views") is not None]
     avg_ig_views = round(sum(r["views"] for r in ig_with_views) / len(ig_with_views)) if ig_with_views else None
     avg_yt_views = round(sum(r["views"] for r in yt_rows) / len(yt_rows), 1) if yt_rows else 0.0
+    median_yt_views = round(statistics.median([r["views"] for r in yt_rows]), 1) if yt_rows else 0.0
     ret_vals = [r["avg_view_pct"] for r in yt_rows if r.get("avg_view_pct") is not None]
     avg_yt_ret = round(sum(ret_vals) / len(ret_vals), 1) if ret_vals else None
+    median_yt_ret = round(statistics.median(ret_vals), 1) if ret_vals else None
 
     yt_by_id = {r["video_id"]: r for r in yt_rows}
     ig_by_id = {r["media_id"]: r for r in ig_rows}
@@ -582,8 +758,12 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         return dur_buckets[-1]["name"]
 
     matched_clips: list[dict] = []
-    dur_agg = defaultdict(lambda: {"clips": 0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": []})
-    mode_agg = defaultdict(lambda: {"clips": 0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": []})
+    dur_agg = defaultdict(lambda: {"clips": 0, "w_sum": 0.0, "w_score": 0.0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": [], "lifts": []})
+    mode_agg = defaultdict(lambda: {"clips": 0, "w_sum": 0.0, "w_score": 0.0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": [], "lifts": []})
+    short_title_rows: list[dict] = []
+    long_title_rows: list[dict] = []
+    hooked_rows: list[dict] = []
+    unhooked_rows: list[dict] = []
 
     for h in enriched_hist:
         y = yt_by_id.get(h["youtube"].get("video_id") or "", {})
@@ -591,6 +771,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         dur = h.get("duration_sec")
         bucket_name = _duration_bucket(dur)
         mode_name = h.get("render_mode") or "untracked"
+        w = _recency_weight(h.get("timestamp"))
 
         yt_v = y.get("views", 0)
         yt_ret = y.get("avg_view_pct")
@@ -599,61 +780,112 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         ig_r = g.get("reach")
         ig_saved = g.get("saved") or 0
         ig_sh = g.get("shares") or 0
+        ig_likes = g.get("likes") or 0
+        ig_comm = g.get("comments") or 0
         total_ss = ig_saved + ig_sh + yt_sh
         save_rate = round((ig_saved / ig_r) * 100.0, 2) if (ig_r and ig_r > 0) else 0.0
+        ig_eng_rate = round(((ig_saved + ig_sh + ig_likes + ig_comm) / ig_r) * 100.0, 2) if (ig_r and ig_r > 0) else 0.0
 
-        matched_clips.append({
+        ret_lift = round(yt_ret - median_yt_ret, 1) if (yt_ret is not None and median_yt_ret is not None) else None
+        view_ratio = round(yt_v / max(1.0, median_yt_views), 2) if median_yt_views > 0 else 1.0
+        comp_score = round(
+            (yt_ret if yt_ret is not None else 50.0) * 0.45
+            + min(3.0, view_ratio) * 20.0
+            + min(25.0, save_rate * 5.0 + ig_eng_rate * 2.0 + total_ss * 3.0),
+            1,
+        )
+
+        yt_title = y.get("title") or h.get("youtube_title", "")
+        clip_rec = {
             "id": h.get("id"),
             "timestamp": h.get("timestamp"),
-            "creator": h.get("creator") or y.get("creator") or g.get("creator") or _infer_creator(y.get("title") or h.get("youtube_title") or "", channels),
-            topic_field: h.get("topic") or y.get("topic") or g.get("topic") or _infer_topic(y.get("title") or h.get("youtube_title") or "", topic_keywords),
+            "recency_weight": w,
+            "creator": h.get("creator") or y.get("creator") or g.get("creator") or _infer_creator(yt_title, channels),
+            topic_field: h.get("topic") or y.get("topic") or g.get("topic") or _infer_topic(yt_title, topic_keywords),
             "duration_sec": dur,
             "duration_bucket": bucket_name,
             "render_mode": mode_name,
             "hook1": h.get("hook1", ""),
-            "yt_title": y.get("title") or h.get("youtube_title", ""),
+            "yt_title": yt_title,
             "yt_views": yt_v,
+            "yt_views_vs_median": view_ratio,
             "yt_avg_view_pct": yt_ret,
+            "yt_retention_lift_pct": ret_lift,
             "yt_avg_view_sec": y.get("avg_view_sec"),
             "ig_views": ig_v,
             "ig_reach": ig_r,
             "ig_saved": ig_saved,
             "ig_shares": ig_sh,
-            "ig_likes": g.get("likes") or 0,
-            "ig_comments": g.get("comments") or 0,
+            "ig_likes": ig_likes,
+            "ig_comments": ig_comm,
             "ig_save_rate_pct": save_rate,
+            "ig_engagement_rate_pct": ig_eng_rate,
             "total_saves_plus_shares": total_ss,
-        })
+            "composite_score": comp_score,
+        }
+        matched_clips.append(clip_rec)
+
+        if yt_title:
+            (short_title_rows if len(yt_title) <= 45 else long_title_rows).append(clip_rec)
+        (hooked_rows if h.get("hook1") else unhooked_rows).append(clip_rec)
 
         for agg, key in ((dur_agg, bucket_name), (mode_agg, mode_name)):
             agg[key]["clips"] += 1
+            agg[key]["w_sum"] += w
+            agg[key]["w_score"] += comp_score * w
             agg[key]["yt_views"] += yt_v
             agg[key]["ig_views"] += ig_v or 0
             agg[key]["saves_shares"] += total_ss
             if yt_ret is not None:
                 agg[key]["ret_pcts"].append(yt_ret)
+            if ret_lift is not None:
+                agg[key]["lifts"].append(ret_lift)
 
     def _summarize_bucket(agg: dict, label_key: str) -> list[dict]:
         rows = [
             {
                 label_key: k,
                 "clips": v["clips"],
+                "confidence": _confidence_label(v["clips"]),
+                "weighted_composite_score": round(v["w_score"] / max(0.01, v["w_sum"]), 1),
                 "avg_yt_views": round(v["yt_views"] / max(1, v["clips"]), 1),
                 "avg_ig_views": round(v["ig_views"] / max(1, v["clips"]), 1),
+                "avg_saves_plus_shares": round(v["saves_shares"] / max(1, v["clips"]), 2),
                 "total_saves_plus_shares": v["saves_shares"],
                 "avg_yt_retention_pct": round(sum(v["ret_pcts"]) / len(v["ret_pcts"]), 1) if v["ret_pcts"] else None,
+                "avg_retention_lift_pct": round(sum(v["lifts"]) / len(v["lifts"]), 1) if v["lifts"] else None,
             }
             for k, v in agg.items()
             if k not in ("unknown", "untracked")
         ]
         rows.sort(
-            key=lambda x: (x["total_saves_plus_shares"], x["avg_yt_retention_pct"] or 0.0, x["avg_ig_views"] + x["avg_yt_views"]),
+            key=lambda x: (
+                1 if x["clips"] >= 2 else 0,
+                x["weighted_composite_score"],
+                x["avg_saves_plus_shares"],
+                x["avg_yt_retention_pct"] or 0.0,
+            ),
             reverse=True,
         )
         return rows
 
     duration_perf = _summarize_bucket(dur_agg, "duration_bucket")
     mode_perf = _summarize_bucket(mode_agg, "render_mode")
+
+    def _group_stats(grp: list[dict]) -> dict:
+        rets = [x["yt_avg_view_pct"] for x in grp if x.get("yt_avg_view_pct") is not None]
+        return {
+            "clips": len(grp),
+            "confidence": _confidence_label(len(grp)),
+            "avg_yt_views": round(sum(x["yt_views"] for x in grp) / len(grp), 1) if grp else None,
+            "avg_yt_retention_pct": round(sum(rets) / len(rets), 1) if rets else None,
+            "avg_composite_score": round(sum(x["composite_score"] for x in grp) / len(grp), 1) if grp else None,
+        }
+
+    pattern_correlations = {
+        "title_length": {"short_<=45": _group_stats(short_title_rows), "long_>45": _group_stats(long_title_rows)},
+        "opening_hook": {"with_hook1": _group_stats(hooked_rows), "without_hook1": _group_stats(unhooked_rows)},
+    }
 
     recent_creators_set = {h.get("creator", "") for h in enriched_hist[-3:] if h.get("creator")}
     eligible_creators = [c["creator"] for c in channels if c["creator"] not in recent_creators_set]
@@ -666,9 +898,10 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         best_dur = duration_perf[0]
         binfo = bucket_meta.get(best_dur["duration_bucket"], {})
         target_duration = binfo.get("target_range", target_duration)
+        lift_note = f", lift={best_dur['avg_retention_lift_pct']:+.1f}% vs median" if best_dur.get("avg_retention_lift_pct") is not None else ""
         trends_detected.append(
-            f"Duration bucket '{best_dur['duration_bucket']}' leads performance "
-            f"(avg YT={best_dur['avg_yt_views']}, avg IG={best_dur['avg_ig_views']}, retention={best_dur['avg_yt_retention_pct']}%)."
+            f"Duration '{best_dur['duration_bucket']}' leads composite score ({best_dur['weighted_composite_score']}; "
+            f"n={best_dur['clips']}, confidence={best_dur['confidence']}{lift_note})."
         )
         if binfo.get("rule"):
             adaptations.append(binfo["rule"])
@@ -676,21 +909,29 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     if mode_perf:
         best_mode = mode_perf[0]
         trends_detected.append(
-            f"Framing mode '{best_mode['render_mode']}' leads tracked performance "
-            f"(avg YT={best_mode['avg_yt_views']}, avg IG={best_mode['avg_ig_views']}, saves+shares={best_mode['total_saves_plus_shares']})."
+            f"Framing '{best_mode['render_mode']}' (n={best_mode['clips']}, confidence={best_mode['confidence']}) "
+            f"leads composite score ({best_mode['weighted_composite_score']}, avg YT={best_mode['avg_yt_views']}, avg IG={best_mode['avg_ig_views']})."
         )
         adaptations.append(f"Favor --mode {best_mode['render_mode']} when source framing supports it cleanly.")
 
     matched_with_ret = [m for m in matched_clips if m.get("yt_avg_view_pct") is not None]
-    if matched_with_ret:
-        low_ret = [m for m in matched_with_ret if m["yt_avg_view_pct"] < 55.0]
-        if low_ret:
-            worst = min(low_ret, key=lambda x: x["yt_avg_view_pct"])
+    if matched_with_ret and median_yt_ret is not None:
+        lagging = [m for m in matched_with_ret if (m.get("yt_retention_lift_pct") or 0.0) <= -10.0]
+        if lagging:
+            worst = min(lagging, key=lambda x: x["yt_avg_view_pct"])
             trends_detected.append(
-                f"{len(low_ret)}/{len(matched_with_ret)} measured Shorts had <55% YT retention "
+                f"{len(lagging)}/{len(matched_with_ret)} measured Shorts trailed channel median retention ({median_yt_ret}%) by >=10 pts "
                 f"(lowest: {worst['id']} @ {worst['yt_avg_view_pct']}%)."
             )
-            adaptations.append("Strengthen the 0.0-3.0s open-loop hook (--hook1) and remove any slow dead air before action/speech.")
+            adaptations.append("Tighten the 0.0-3.5s curiosity hook and trim any slow setup before speech/action starts.")
+
+    st_s, lt_s = pattern_correlations["title_length"]["short_<=45"], pattern_correlations["title_length"]["long_>45"]
+    if st_s["clips"] >= 1 and lt_s["clips"] >= 1 and st_s["avg_yt_views"] is not None and lt_s["avg_yt_views"] is not None:
+        winner = "<=45 char" if st_s["avg_yt_views"] >= lt_s["avg_yt_views"] else ">45 char"
+        trends_detected.append(
+            f"Title length split: <=45 chars avg {st_s['avg_yt_views']} YT views (n={st_s['clips']}) vs >45 chars avg {lt_s['avg_yt_views']} (n={lt_s['clips']})."
+        )
+        adaptations.append(f"Lean toward {winner} YT titles matching your higher-performing group.")
 
     high_save_clips = [m for m in matched_clips if m["total_saves_plus_shares"] > 0]
     if high_save_clips:
@@ -705,6 +946,12 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
 
     adaptation_playbook = {
         "target_duration_sec": target_duration,
+        "channel_baselines": {
+            "median_yt_views": median_yt_views,
+            "median_yt_retention_pct": median_yt_ret,
+            "avg_ig_views": avg_ig_views,
+        },
+        "pattern_correlations": pattern_correlations,
         "eligible_creators_not_in_last_3": eligible_creators,
         "recommended_creators_priority": [
             c["creator"] for c in creator_rank if c["creator"] in eligible_creators
@@ -729,7 +976,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         "render_mode_performance": mode_perf,
         "matched_clip_performance": sorted(
             matched_clips,
-            key=lambda x: (x["total_saves_plus_shares"], (x["yt_avg_view_pct"] or 0.0), (x["ig_views"] or 0) + x["yt_views"]),
+            key=lambda x: (x["composite_score"], x["total_saves_plus_shares"], (x["yt_avg_view_pct"] or 0.0)),
             reverse=True,
         ),
         "trends_detected": trends_detected,
@@ -749,7 +996,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="ClipForge Daily Trend Scout & Performance Adaptation Engine")
     parser.add_argument("--preset", default="", help="Preset name ('gaming', 'podcast') or path to custom preset JSON")
     parser.add_argument("--feed-url", help="Inspect a specific official creator YouTube /videos|/streams or Twitch /videos URL")
-    parser.add_argument("--transcript-peaks", help="Find highest-energy spoken hook windows in an official YouTube video")
+    parser.add_argument("--transcript-peaks", help="Score multi-signal retention windows in an official YouTube video")
+    parser.add_argument("--audio-peaks", help="Score FFmpeg RMS loudness/reaction peaks in a local video/audio file")
     parser.add_argument("--verify-channels", action="store_true", help="Verify preset official_channels return matching YouTube channel IDs")
     parser.add_argument("--performance-stats", action="store_true", help="Fetch live YouTube Data+Analytics & IG Insights stats")
     parser.add_argument("--min-duration", type=int, default=-1, help="Override minimum source length in seconds")
@@ -786,6 +1034,10 @@ def main() -> int:
 
     if args.transcript_peaks:
         print(json.dumps(find_transcript_peaks(args.transcript_peaks, used_segments, preset=preset), indent=2))
+        return 0
+
+    if args.audio_peaks:
+        print(json.dumps(find_audio_peaks(args.audio_peaks, preset=preset), indent=2))
         return 0
 
     if args.feed_url:

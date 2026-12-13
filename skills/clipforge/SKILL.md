@@ -34,7 +34,7 @@ For API & credential setup instructions, see [API & Hosting Setup Guide](./refer
 * **Discovery vs. Sourcing Separation:** Web searches and discovery results show **what** is trending. Never download clips from third-party compilation, fan repost, or reaction channels.
 * **Official Original Footage Only:** Download only from verified creator/streamer/podcast official channels (`/videos` or `/streams`, verified by `channel_id`) or official Twitch VODs.
 * **Fast Section Downloads:** Use `yt-dlp --download-sections "*START-END"` plus `--write-auto-subs --sub-format json3 --sub-langs en` so you download `<= 90s` instead of multi-hour VODs.
-* **Transcript Hook Peaks:** Run `python clipforge.py scout --transcript-peaks <youtube_url>` to score high-energy speech/hook windows that avoid already-used segments.
+* **Transcript & Audio Peak Detection:** Run `python clipforge.py scout --transcript-peaks <youtube_url>` to score high-retention windows across 0–3.5s hook density, closing payoff escalation, optimal `135–205 WPM` pace, and pause-aligned boundaries; optionally run `--audio-peaks <local_video>` to find acoustic reaction/hype loudness spikes via FFmpeg.
 
 ## 3. Low-RAM 1080x1920 60fps Rendering & Visual QA
 

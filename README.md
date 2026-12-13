@@ -69,7 +69,8 @@ python clipforge.py publish --live-check
 | `python clipforge.py auth [--reauth]` | Authorizes YouTube Data + Analytics (`yt-analytics.readonly`) OAuth 2.0 |
 | `python clipforge.py stats` | Pulls live YouTube Analytics + Instagram Insights + `adaptation_playbook` |
 | `python clipforge.py scout` | Pulls live stats + rotated official creator feeds + discovery signals |
-| `python clipforge.py scout --transcript-peaks <url>` | Heuristic keyword + density scan to shortlist high-energy spoken windows |
+| `python clipforge.py scout --transcript-peaks <url>` | Multi-signal scoring (0-3.5s hook, payoff escalation, WPM, pause boundaries) |
+| `python clipforge.py scout --audio-peaks <file>` | FFmpeg RMS loudness spike scoring for reaction/climax moments |
 | `python clipforge.py scout --verify-channels` | Verifies preset `channel_id` values against live YouTube channels |
 | `python clipforge.py render ...` | Renders 1080x1920 60fps CFR clip + ASS captions + 3 QA frames (local or Docker) |
 | `python clipforge.py queue-add ...` | Validates required fields/MP4 and appends an item to `queue.json` |
