@@ -1,0 +1,66 @@
+---
+name: clipforge
+description: >-
+  Open-source workflow and agent playbook for vertical short-form clipping
+  (gaming streams, podcasts, interviews), low-RAM 1080x1920 60fps FFmpeg rendering,
+  stats-first retention adaptation (YouTube Analytics v2 + Instagram Insights),
+  and $0/month auto-publishing to YouTube Shorts and Instagram Reels via direct APIs
+  and 0-credit Netlify draft previews.
+---
+
+# ClipForge Agent Playbook
+
+Use this skill inside a ClipForge workspace to scout trends, cut smooth 1080x1920 vertical Shorts/Reels from official original sources, adapt creative choices from live performance stats, and auto-publish at **$0/month** API cost.
+
+For API & credential setup instructions, see [API & Hosting Setup Guide](./references/setup-apis.md).
+
+## 1. Check Setup & Live Stats First
+
+1. Run `python clipforge.py doctor` if troubleshooting tools or credentials.
+2. **Mandatory Stats-First Loop:** Before choosing today's clip, run:
+   ```bash
+   python clipforge.py stats
+   ```
+   (or `python clipforge.py scout`) and inspect `own_performance_feedback`:
+   - `matched_clip_performance`
+   - `duration_bucket_performance`
+   - `render_mode_performance`
+   - `trends_detected`
+   - `adaptation_playbook` (`target_duration_sec`, `eligible_creators_not_in_last_3`, `recommended_creators_priority`, `adaptation_rules_for_next_clip`)
+3. Adapt clip duration, `0-3.4s` opening hook (`--hook1`), framing mode (`split_cam` vs `blur_card`), and title/caption style to beat your channel baseline while rotating creators/topics and never overlapping previously used `(source_video_id, start_sec, end_sec)` segments in `post_history.json`.
+
+## 2. Official-Source-Only Trend Discovery & Sourcing
+
+* **Discovery vs. Sourcing Separation:** Web searches and discovery results show **what** is trending. Never download clips from third-party compilation, fan repost, or reaction channels.
+* **Official Original Footage Only:** Download only from verified creator/streamer/podcast official channels (`/videos` or `/streams`, verified by `channel_id`) or official Twitch VODs.
+* **Fast Section Downloads:** Use `yt-dlp --download-sections "*START-END"` plus `--write-auto-subs --sub-format json3 --sub-langs en` so you download `<= 90s` instead of multi-hour VODs.
+* **Transcript Hook Peaks:** Run `python clipforge.py scout --transcript-peaks <youtube_url>` to score high-energy speech/hook windows that avoid already-used segments.
+
+## 3. Low-RAM 1080x1920 60fps Rendering & Visual QA
+
+1. Extract a quick contact sheet/sample frames from the raw download and inspect them visually before setting `--crop` and `--cam-crop` coordinates.
+2. Render with `clipforge.py render`:
+   ```bash
+   python clipforge.py render \
+     --src assets/raw_clip.mp4 \
+     --start 4.0 \
+     --dur 22.0 \
+     --mode split_cam \
+     --cam-height 760 \
+     --cam-crop "crop=420:320:0:0" \
+     --crop "crop=iw*0.85:ih*0.92:iw*0.075:ih*0.04" \
+     --hook1 "WHY NOBODY SAW THIS COMING" \
+     --subs-json assets/raw_clip.en.json3 \
+     --subs-offset 120.0 \
+     --out clips/clip_001.mp4
+   ```
+   - Use `--cam-height 760` for streamer facecam + gameplay, or `--cam-height 960` for 50/50 2-speaker podcast splits.
+   - Use `--mode blur_card` for single-speaker or fullscreen gameplay sources.
+   - Keep `--cta ""` empty to avoid robotic banner overlays and keep ASS hook text pure ASCII.
+3. **Mandatory 3-Frame QA:** Inspect all 3 verification frames emitted by `render_clip.py` (`*_f1.jpg`, `*_f2.jpg`, `*_f3.jpg`) before adding the clip to `queue.json`.
+
+## 4. $0/month Publishing Safeguards
+
+* `python clipforge.py publish` uploads to YouTube Shorts (`YOUTUBE_PRIVACY=public`) and stages temporary MP4s onto Netlify using `?draft=true` (**0 deploy credits**) before publishing Instagram Reels and deleting the temporary deploy in `finally:`.
+* Per-platform state in `queue.json` prevents duplicate uploads if one platform succeeds and the other fails transiently.
+* Creative metadata (`start_sec`, `end_sec`, `duration_sec`, `creator`, `topic`/`game`, `render_mode`, `hook1`, `youtube_title`) is automatically persisted into `post_history.json` to power future `stats` runs.

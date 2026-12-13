@@ -1,0 +1,17 @@
+.venv/
+.env
+secrets/
+creators.json
+post_history.json
+queue.json
+assets/
+clips/
+renders/
+__pycache__/
+*.pyc
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.jpg
+.DS_Store

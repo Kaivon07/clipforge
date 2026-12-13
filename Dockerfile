@@ -1,0 +1,28 @@
+FROM python:3.11-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    fontconfig \
+    fonts-dejavu-core \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install open-source Poppins ExtraBold for crisp Shorts/Reels captions (falls back cleanly to DejaVu Sans if offline)
+RUN mkdir -p /app/fonts \
+    && (curl -fsSL "https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-ExtraBold.ttf" -o /app/fonts/Poppins-ExtraBold.ttf || true) \
+    && (curl -fsSL "https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Bold.ttf" -o /app/fonts/Poppins-Bold.ttf || true) \
+    && fc-cache -fv
+
+WORKDIR /app
+
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+COPY render_clip.py /app/render_clip.py
+
+RUN mkdir -p /app/assets /app/clips /tmp/clipforge_verify
+
+ENV CLIPFORGE_FONTS_DIR=/app/fonts
+
+CMD ["sleep", "infinity"]

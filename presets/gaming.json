@@ -1,0 +1,59 @@
+{
+  "niche": "gaming",
+  "description": "Gaming & live-streamer vertical Shorts/Reels preset (split_cam facecam+gameplay or blur_card, <=15s / 16-25s / 26s+ buckets).",
+  "topic_label": "game",
+  "youtube_category_id": "20",
+  "default_youtube_tags": ["shorts", "gaming", "gamingclips"],
+  "min_source_duration_sec": 0,
+  "transcript_peak_window_sec": 22.0,
+  "transcript_min_words": 20,
+  "default_render_mode": "split_cam",
+  "default_cam_height": 760,
+  "duration_buckets": [
+    {"max_sec": 15, "name": "tight_<=15s", "target_range": "12-16s", "rule": "Cut tight (12-16s) ending directly on the reaction/climax with zero dead air."},
+    {"max_sec": 25, "name": "sweet_16_25s", "target_range": "16-24s", "rule": "Keep setup->payoff clips crisp inside 16-24s and trim slow lobby downtime."},
+    {"max_sec": null, "name": "long_26s+", "target_range": "22-30s", "rule": "Allow 22-30s only when multi-beat tension escalates cleanly every 3-4 seconds."}
+  ],
+  "default_target_duration": "16-24s",
+  "hook_keywords": [
+    "what", "wait", "bro", "no way", "oh my", "insane", "actually", "literally",
+    "clutch", "watch", "never", "stop", "impossible", "crazy", "chat"
+  ],
+  "official_channels": [
+    {"creator": "CaseOh", "bucket": "streamers", "channel_id": "UCmqinXbP83P07DS97vFXxDw", "feeds": ["https://www.youtube.com/@caseohgames/videos"], "twitch": "https://www.twitch.tv/caseoh_/videos"},
+    {"creator": "Jynxzi", "bucket": "streamers", "channel_id": "UCjiXtODGCCulmhwypZAWSag", "feeds": ["https://www.youtube.com/@Jynxzi/videos", "https://www.youtube.com/@Jynxzi/streams"], "twitch": "https://www.twitch.tv/jynxzi/videos"},
+    {"creator": "JasonTheWeen", "bucket": "streamers", "channel_id": "UCxoKaKMzulp6sfQGOhNJnzQ", "feeds": ["https://www.youtube.com/@jasontheweenie/videos"], "twitch": "https://www.twitch.tv/jasontheween/videos"},
+    {"creator": "PlaqueBoyMax", "bucket": "streamers", "channel_id": "UCaSE0bK1P1twQzkPUkncjLQ", "feeds": ["https://www.youtube.com/@Plaqueboymax/videos"], "twitch": "https://www.twitch.tv/plaqueboymax/videos"},
+    {"creator": "Shroud", "bucket": "streamers", "channel_id": "UCoz3Kpu5lv-ALhR4h9bDvcw", "feeds": ["https://www.youtube.com/@shroud/videos"], "twitch": "https://www.twitch.tv/shroud/videos"},
+    {"creator": "xQc", "bucket": "streamers", "channel_id": "UCmDTrq0LNgPodDOFZiSbsww", "feeds": ["https://www.youtube.com/@xQcOW/videos"], "twitch": "https://www.twitch.tv/xqc/videos"},
+    {"creator": "Sketch", "bucket": "streamers", "channel_id": "UCVi6sLM51K8kidu61o0DR_g", "feeds": ["https://www.youtube.com/@TheSketchReal/videos"], "twitch": "https://www.twitch.tv/thesketchreal/videos"},
+    {"creator": "Kai Cenat", "bucket": "streamers", "channel_id": "UCvCfpQXRXdJdL07pzTIA6Cw", "feeds": ["https://www.youtube.com/@KaiCenatLive/videos"], "twitch": "https://www.twitch.tv/kaicenat/videos"},
+    {"creator": "IShowSpeed", "bucket": "streamers", "channel_id": "UCWsDFcIhY2DBi3GB5uykGXA", "feeds": ["https://www.youtube.com/@IShowSpeed/videos", "https://www.youtube.com/@IShowSpeed/streams"]},
+    {"creator": "Marvel Rivals", "bucket": "publishers", "channel_id": "UCWzmOSSiSPbVnVu3ZAyDx2w", "feeds": ["https://www.youtube.com/@MarvelRivals/videos"]},
+    {"creator": "VALORANT", "bucket": "publishers", "channel_id": "UC8CX0LD98EDXl4UYX1MDCXg", "feeds": ["https://www.youtube.com/@valorant/videos"]},
+    {"creator": "Fortnite", "bucket": "publishers", "channel_id": "UClG8odDC8TS6Zpqk9CGVQiQ", "feeds": ["https://www.youtube.com/@fortnite/videos"]},
+    {"creator": "Minecraft", "bucket": "publishers", "channel_id": "UC1sELGmy5jp5fQUugmuYlXQ", "feeds": ["https://www.youtube.com/@minecraft/videos"]},
+    {"creator": "PlayStation", "bucket": "publishers", "channel_id": "UC-2Y8dQb0S6DtpxNgAKoJKA", "feeds": ["https://www.youtube.com/@PlayStation/videos"]},
+    {"creator": "Rockstar Games", "bucket": "publishers", "channel_id": "UC6VcWc1rAoWdBCM0JxrRQ3A", "feeds": ["https://www.youtube.com/@RockstarGames/videos"]}
+  ],
+  "discovery_queries": [
+    ["streamers", "CaseOh viral stream moment"],
+    ["streamers", "Jynxzi R6 Siege clutch"],
+    ["streamers", "JasonTheWeen Plaqueboymax stream highlight"],
+    ["streamers", "Shroud xQc Sketch gaming highlight"],
+    ["trending_games", "Marvel Rivals viral gameplay highlight"],
+    ["trending_games", "Valorant Fortnite CS2 insane clutch"],
+    ["trending_games", "Minecraft Roblox proximity chat viral"],
+    ["trending_games", "GTA 6 trailer detail breakdown"]
+  ],
+  "topic_keywords": [
+    ["gta 6", "GTA 6"],
+    ["gta 5", "GTA 5"],
+    ["rainbow six", "Rainbow Six Siege"],
+    ["marvel rivals", "Marvel Rivals"],
+    ["valorant", "VALORANT"],
+    ["fortnite", "Fortnite"],
+    ["minecraft", "Minecraft"],
+    ["cs2", "CS2"]
+  ]
+}

@@ -1,0 +1,11 @@
+services:
+  clipforge-worker:
+    build: .
+    container_name: clipforge-worker
+    restart: unless-stopped
+    volumes:
+      - ./assets:/app/assets
+      - ./clips:/app/clips
+      - ./render_clip.py:/app/render_clip.py:ro
+    mem_limit: 2g
+    cpus: "2.0"

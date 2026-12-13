@@ -1,0 +1,56 @@
+{
+  "niche": "podcast",
+  "description": "Long-form podcast & creator interview preset (50/50 dual-speaker split_cam or single-speaker blur_card, <=24s / 25-32s / 33s+ buckets).",
+  "topic_label": "topic",
+  "youtube_category_id": "27",
+  "default_youtube_tags": ["podcastclips", "shorts", "businessmindset", "entrepreneurship"],
+  "min_source_duration_sec": 600,
+  "transcript_peak_window_sec": 32.0,
+  "transcript_min_words": 35,
+  "default_render_mode": "split_cam",
+  "default_cam_height": 960,
+  "duration_buckets": [
+    {"max_sec": 24, "name": "tight_<=24s", "target_range": "18-25s", "rule": "Cut tight (18-25s) ending cleanly on the punchline with zero dead air."},
+    {"max_sec": 32, "name": "sweet_25_32s", "target_range": "24-30s", "rule": "Keep setup->payoff clips tight inside 24-30s and cut slow buildup."},
+    {"max_sec": null, "name": "long_33s+", "target_range": "30-42s", "rule": "Keep multi-part stories under 42s with tight pacing every few seconds."}
+  ],
+  "default_target_duration": "20-28s",
+  "hook_keywords": [
+    "truth", "never", "always", "secret", "mistake", "million", "billion",
+    "percent", "why", "nobody", "everyone", "problem", "danger", "stop",
+    "biggest", "rule", "actually", "literally"
+  ],
+  "official_channels": [
+    {"creator": "The Diary Of A CEO", "bucket": "business_ai", "channel_id": "UCGq-a57w-aPwyi3pW7XLiHw", "feeds": ["https://www.youtube.com/@TheDiaryOfACEO/videos"]},
+    {"creator": "Chris Williamson", "bucket": "mindset_psychology", "channel_id": "UCIaH-gZIVC432YRjNVvnyCA", "feeds": ["https://www.youtube.com/@ChrisWillx/videos"]},
+    {"creator": "Alex Hormozi", "bucket": "business_leverage", "channel_id": "UCUyDOdBWhC1MCxEjC46d-zw", "feeds": ["https://www.youtube.com/@AlexHormozi/videos"]},
+    {"creator": "Shawn Ryan Show", "bucket": "interviews_storytelling", "channel_id": "UCkoujZQZatbqy4KGcgjpVxQ", "feeds": ["https://www.youtube.com/@ShawnRyanShow/videos"]},
+    {"creator": "My First Million", "bucket": "business_ai", "channel_id": "UCyaN6mg5u8Cjy2ZI4ikWaug", "feeds": ["https://www.youtube.com/@MyFirstMillionPod/videos"]},
+    {"creator": "Andrew Huberman", "bucket": "mindset_psychology", "channel_id": "UC2D2CMWXMOVWx7giW1n3LIg", "feeds": ["https://www.youtube.com/@hubermanlab/videos"]},
+    {"creator": "Lex Fridman", "bucket": "tech_ai_interviews", "channel_id": "UCSHZKyawb77ixDdsGog4iWA", "feeds": ["https://www.youtube.com/@lexfridman/videos"]},
+    {"creator": "Theo Von", "bucket": "comedy_culture", "channel_id": "UC5AQEUAwCh1sGDvkQtkDWUQ", "feeds": ["https://www.youtube.com/@TheoVon/videos"]},
+    {"creator": "Mel Robbins", "bucket": "mindset_psychology", "channel_id": "UCk2U-Oqn7RXf-ydPqfSxG5g", "feeds": ["https://www.youtube.com/@melrobbins/videos"]},
+    {"creator": "Colin and Samir", "bucket": "creator_economy", "channel_id": "UCamLstJyCa-t5gfZegxsFMw", "feeds": ["https://www.youtube.com/@ColinandSamir/videos"]},
+    {"creator": "Ali Abdaal", "bucket": "productivity_business", "channel_id": "UCoOae5nYA7VqaXzerajD0lg", "feeds": ["https://www.youtube.com/@aliabdaal/videos"]},
+    {"creator": "PBD Podcast", "bucket": "business_current_events", "channel_id": "UCGX7nGXpz-CmO_Arg-cgJ7A", "feeds": ["https://www.youtube.com/@PBDPodcast/videos", "https://www.youtube.com/@PBDPodcast/streams"]}
+  ],
+  "discovery_queries": [
+    ["business_ai", "Diary of a CEO viral podcast moment"],
+    ["mindset_psychology", "Modern Wisdom Chris Williamson viral clip"],
+    ["business_leverage", "Alex Hormozi business advice clip"],
+    ["tech_ai_interviews", "Lex Fridman AI podcast moment"],
+    ["mindset_psychology", "Mel Robbins advice podcast clip"],
+    ["comedy_culture", "Theo Von podcast viral moment"],
+    ["interviews_storytelling", "Shawn Ryan Show interview clip"],
+    ["creator_economy", "Colin and Samir creator economy clip"]
+  ],
+  "topic_keywords": [
+    ["ai", "AI & Tech"],
+    ["business", "Business"],
+    ["money", "Money & Wealth"],
+    ["habit", "Habits & Mindset"],
+    ["relationship", "Relationships"],
+    ["focus", "Productivity"],
+    ["dopamine", "Neuroscience"]
+  ]
+}

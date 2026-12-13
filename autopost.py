@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""
+$0/month YouTube Shorts + Instagram Reels auto-publisher.
+Includes:
+  - Per-platform idempotency in queue.json (never double-uploads YT if IG fails, or vice versa)
+  - Duplicate video/timestamp-range protection via post_history.json
+  - Automatic Meta 60-day token exchange if META_APP_ID + META_APP_SECRET are set
+  - 0-credit Netlify draft deploy-preview staging + automatic cleanup in finally:
+  - Live credential checks (--check / --live-check) and Analytics/Insights (--stats)
+"""
+
+import argparse
+import io
+import json
+import os
+import re
+import sys
+import time
+import zipfile
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
+
+BASE_DIR = Path(__file__).resolve().parent
+YT_SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/yt-analytics.readonly",
+]
+
+
+def load_preset_defaults() -> dict:
+    preset_val = os.getenv("CLIPFORGE_PRESET", "gaming").strip()
+    custom_file = BASE_DIR / "creators.json"
+    if custom_file.exists():
+        try:
+            return json.loads(custom_file.read_text())
+        except Exception:
+            pass
+    p = Path(preset_val)
+    if not p.exists():
+        p = BASE_DIR / "presets" / f"{preset_val}.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text())
+        except Exception:
+            pass
+    return {"youtube_category_id": "22", "default_youtube_tags": ["shorts"], "topic_label": "topic"}
+
+
+def load_config() -> dict:
+    load_dotenv(BASE_DIR / ".env", override=True)
+    return {
+        "yt_privacy": os.getenv("YOUTUBE_PRIVACY", "private").strip().lower(),
+        "yt_secret": BASE_DIR / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json"),
+        "yt_token": BASE_DIR / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json"),
+        "ig_ver": os.getenv("IG_GRAPH_VERSION", "v21.0").strip(),
+        "ig_user_id": os.getenv("IG_USER_ID", "").strip(),
+        "ig_token": os.getenv("IG_ACCESS_TOKEN", "").strip(),
+        "meta_app_id": os.getenv("META_APP_ID", "").strip(),
+        "meta_app_secret": os.getenv("META_APP_SECRET", "").strip(),
+        "netlify_token": os.getenv("NETLIFY_AUTH_TOKEN", "").strip(),
+        "netlify_site_id": os.getenv("NETLIFY_SITE_ID", "").strip(),
+        "netlify_base_url": os.getenv("NETLIFY_PUBLIC_BASE_URL", "").strip().rstrip("/"),
+    }
+
+
+def _update_env_key(key: str, value: str) -> None:
+    env_path = BASE_DIR / ".env"
+    if not env_path.exists():
+        return
+    text = env_path.read_text()
+    pattern = re.compile(rf"^{re.escape(key)}=.*$", re.MULTILINE)
+    line = f"{key}={value}"
+    if pattern.search(text):
+        text = pattern.sub(line, text, count=1)
+    else:
+        text = text.rstrip() + f"\n{line}\n"
+    env_path.write_text(text)
+
+
+def maybe_exchange_meta_long_lived_token(cfg: dict) -> str:
+    """Refresh Meta User tokens if short-lived (<10 days left) and app secret is present."""
+    tok = cfg["ig_token"]
+    app_id = cfg["meta_app_id"]
+    app_secret = cfg["meta_app_secret"]
+    ver = cfg["ig_ver"]
+    if not (tok and app_id and app_secret):
+        return tok
+
+    dbg = requests.get(
+        f"https://graph.facebook.com/{ver}/debug_token",
+        params={"input_token": tok, "access_token": f"{app_id}|{app_secret}"},
+        timeout=20,
+    )
+    if not dbg.ok:
+        return tok
+    info = dbg.json().get("data", {})
+    exp_ts = info.get("expires_at", 0) or 0
+    if exp_ts == 0:
+        return tok
+
+    days_left = (exp_ts - time.time()) / 86400.0
+    if days_left > 10:
+        return tok
+
+    ex = requests.get(
+        f"https://graph.facebook.com/{ver}/oauth/access_token",
+        params={
+            "grant_type": "fb_exchange_token",
+            "client_id": app_id,
+            "client_secret": app_secret,
+            "fb_exchange_token": tok,
+        },
+        timeout=20,
+    )
+    if ex.ok and ex.json().get("access_token"):
+        new_tok = ex.json()["access_token"]
+        cfg["ig_token"] = new_tok
+        _update_env_key("IG_ACCESS_TOKEN", new_tok)
+        print("[Instagram] Refreshed & persisted 60-day long-lived token in .env.")
+    return cfg["ig_token"]
+
+
+def check_meta_token_expiry(cfg: dict) -> str:
+    ver = cfg["ig_ver"]
+    if cfg["meta_app_id"] and cfg["meta_app_secret"]:
+        dbg = requests.get(
+            f"https://graph.facebook.com/{ver}/debug_token",
+            params={"input_token": cfg["ig_token"], "access_token": f"{cfg['meta_app_id']}|{cfg['meta_app_secret']}"},
+            timeout=20,
+        )
+        if dbg.ok:
+            info = dbg.json().get("data", {})
+            exp_ts = info.get("expires_at", 0) or 0
+            if exp_ts == 0:
+                return f"type={info.get('type', 'UNKNOWN')} expires=NEVER"
+            dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            days = (exp_ts - time.time()) / 86400.0
+            return f"type={info.get('type', 'UNKNOWN')} expires={dt} ({days:.1f} days left)"
+    return "expires=unknown (set META_APP_ID+META_APP_SECRET or use a never-expiring System User token)"
+
+
+def check_status(cfg: dict, live: bool = False) -> int:
+    yt_ready = cfg["yt_secret"].exists() and cfg["yt_token"].exists()
+    ig_ready = bool(cfg["ig_user_id"] and cfg["ig_token"])
+    stage_ready = bool(cfg["netlify_token"] and cfg["netlify_site_id"] and cfg["netlify_base_url"])
+
+    print(f"YouTube client_secret.json : {'OK' if cfg['yt_secret'].exists() else 'MISSING'} ({cfg['yt_secret']})")
+    print(f"YouTube oauth token       : {'OK' if cfg['yt_token'].exists() else 'MISSING'} ({cfg['yt_token']})")
+    print(f"YouTube upload privacy    : {cfg['yt_privacy']}")
+    print(f"Instagram Graph creds     : {'OK' if ig_ready else 'MISSING'} (IG_USER_ID + IG_ACCESS_TOKEN)")
+    print(f"Meta auto-refresh creds   : {'OK' if (cfg['meta_app_id'] and cfg['meta_app_secret']) else 'OPTIONAL/NOT SET'}")
+    print(f"Netlify HTTPS media stage : {'OK' if stage_ready else 'MISSING'} (NETLIFY_AUTH_TOKEN + SITE_ID + PUBLIC_BASE_URL)")
+
+    ok = True
+    if live and yt_ready:
+        try:
+            tok_scopes = json.loads(cfg["yt_token"].read_text()).get("scopes") or YT_SCOPES
+            creds = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
+            if creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+                cfg["yt_token"].write_text(creds.to_json())
+            yt = build("youtube", "v3", credentials=creds)
+            ch = yt.channels().list(part="snippet", mine=True).execute()["items"][0]
+            has_yta = "https://www.googleapis.com/auth/yt-analytics.readonly" in tok_scopes
+            print(f"Live YouTube check        : OK -> {ch['snippet']['title']} ({ch['id']}) [yt-analytics={'YES' if has_yta else 'NO - run auth_youtube.py --reauth'}]")
+        except Exception as exc:
+            ok = False
+            print(f"Live YouTube check        : FAILED -> {exc}")
+
+    if live and ig_ready:
+        try:
+            maybe_exchange_meta_long_lived_token(cfg)
+            r = requests.get(
+                f"https://graph.facebook.com/{cfg['ig_ver']}/{cfg['ig_user_id']}",
+                params={"fields": "id,username", "access_token": cfg["ig_token"]},
+                timeout=20,
+            )
+            if not r.ok:
+                ok = False
+                print(f"Live Instagram check      : FAILED ({r.status_code}) -> {r.text}")
+            else:
+                exp_note = check_meta_token_expiry(cfg)
+                print(f"Live Instagram check      : OK -> @{r.json().get('username')} (id={r.json().get('id')}) [{exp_note}]")
+        except Exception as exc:
+            ok = False
+            print(f"Live Instagram check      : FAILED -> {exc}")
+
+    return 0 if ((yt_ready or ig_ready) and ok) else 1
+
+
+def upload_youtube(
+    cfg: dict,
+    video_path: Path,
+    title: str,
+    description: str,
+    tags: list[str],
+    category_id: str = "22",
+) -> dict:
+    if not cfg["yt_token"].exists():
+        raise RuntimeError(f"Missing YouTube token at {cfg['yt_token']}. Run auth_youtube.py first.")
+
+    tok_scopes = json.loads(cfg["yt_token"].read_text()).get("scopes") or YT_SCOPES
+    creds = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
+    if creds.expired and creds.refresh_token:
+        creds.refresh(Request())
+        cfg["yt_token"].write_text(creds.to_json())
+
+    yt = build("youtube", "v3", credentials=creds)
+    body = {
+        "snippet": {
+            "title": title[:100],
+            "description": description,
+            "tags": tags,
+            "categoryId": category_id,
+        },
+        "status": {
+            "privacyStatus": cfg["yt_privacy"],
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
+    req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
+
+    response = None
+    retries = 0
+    while response is None:
+        try:
+            status, response = req.next_chunk()
+            if status:
+                print(f"[YouTube] Upload progress: {int(status.progress() * 100)}%")
+        except HttpError as err:
+            if err.resp.status in (500, 502, 503, 504) and retries < 4:
+                retries += 1
+                time.sleep(2 ** retries)
+                continue
+            raise
+
+    vid = response["id"]
+    actual_privacy = response.get("status", {}).get("privacyStatus", cfg["yt_privacy"])
+    return {"video_id": vid, "privacy": actual_privacy, "url": f"https://www.youtube.com/shorts/{vid}"}
+
+
+def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool = True) -> tuple[str, str]:
+    """Deploy privacy_site/ + optional media/<file>.mp4 to Netlify (draft=True uses 0 deploy credits)."""
+    if not (cfg["netlify_token"] and cfg["netlify_site_id"] and cfg["netlify_base_url"]):
+        raise RuntimeError("Missing NETLIFY_AUTH_TOKEN, NETLIFY_SITE_ID, or NETLIFY_PUBLIC_BASE_URL in .env")
+
+    site_dir = BASE_DIR / "privacy_site"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if site_dir.exists():
+            for f in site_dir.iterdir():
+                if f.is_file():
+                    zf.write(f, arcname=f.name)
+        if video_path is not None:
+            zf.write(video_path, arcname=f"media/{video_path.name}", compress_type=zipfile.ZIP_STORED)
+
+    headers = {
+        "Authorization": f"Bearer {cfg['netlify_token']}",
+        "Content-Type": "application/zip",
+    }
+    params = {"draft": "true"} if draft else {}
+    resp = requests.post(
+        f"https://api.netlify.com/api/v1/sites/{cfg['netlify_site_id']}/deploys",
+        params=params,
+        headers=headers,
+        data=buf.getvalue(),
+        timeout=120,
+    )
+    resp.raise_for_status()
+    deploy_id = resp.json()["id"]
+
+    for _ in range(30):
+        st = requests.get(
+            f"https://api.netlify.com/api/v1/deploys/{deploy_id}",
+            headers={"Authorization": f"Bearer {cfg['netlify_token']}"},
+            timeout=20,
+        )
+        st.raise_for_status()
+        info = st.json()
+        state = info.get("state")
+        if state == "ready":
+            base_url = (info.get("deploy_ssl_url") or cfg["netlify_base_url"]).rstrip("/")
+            return deploy_id, base_url
+        if state == "error":
+            raise RuntimeError(f"Netlify deploy failed: {info.get('error_message')}")
+        time.sleep(2)
+    raise TimeoutError(f"Netlify deploy {deploy_id} timed out")
+
+
+def stage_public_mp4_netlify(cfg: dict, video_path: Path) -> tuple[str, str]:
+    """
+    Deploy privacy_site/ + media/<filename>.mp4 as a Netlify draft deploy-preview (0 deploy credits)
+    so Meta IG Graph API gets a public HTTPS URL without spending production deploy credits.
+    """
+    deploy_id, deploy_base_url = _deploy_netlify_zip(cfg, video_path, draft=True)
+    public_url = f"{deploy_base_url}/media/{video_path.name}"
+    head = requests.head(public_url, timeout=20, allow_redirects=True)
+    if head.status_code != 200:
+        raise RuntimeError(f"Staged URL returned HTTP {head.status_code}: {public_url}")
+    print(f"[Netlify] Staged 0-credit draft preview HTTPS video: {public_url}")
+    return deploy_id, public_url
+
+
+def cleanup_netlify_media(cfg: dict, deploy_id: str | None = None) -> None:
+    """Delete temporary draft preview deploy via API (0 credits used, production site untouched)."""
+    if not deploy_id:
+        return
+    try:
+        r = requests.delete(
+            f"https://api.netlify.com/api/v1/deploys/{deploy_id}",
+            headers={"Authorization": f"Bearer {cfg['netlify_token']}"},
+            timeout=20,
+        )
+        if r.ok or r.status_code == 204:
+            print(f"[Netlify] Deleted temporary draft preview deploy {deploy_id} (0 credits used).")
+        else:
+            print(f"[Netlify] Warning: draft deploy cleanup returned HTTP {r.status_code}")
+    except Exception as exc:
+        print(f"[Netlify] Warning: cleanup failed (non-fatal): {exc}")
+
+
+def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_comment: str | None = None) -> dict:
+    maybe_exchange_meta_long_lived_token(cfg)
+    if not (cfg["ig_user_id"] and cfg["ig_token"]):
+        raise RuntimeError("Missing IG_USER_ID or IG_ACCESS_TOKEN in .env")
+
+    base = f"https://graph.facebook.com/{cfg['ig_ver']}"
+    create_resp = requests.post(
+        f"{base}/{cfg['ig_user_id']}/media",
+        data={
+            "media_type": "REELS",
+            "video_url": public_video_url,
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": cfg["ig_token"],
+        },
+        timeout=30,
+    )
+    if not create_resp.ok:
+        raise RuntimeError(f"Instagram /media error ({create_resp.status_code}): {create_resp.text}")
+    container_id = create_resp.json()["id"]
+    print(f"[Instagram] Created REELS container: {container_id}")
+
+    for _ in range(36):
+        status_resp = requests.get(
+            f"{base}/{container_id}",
+            params={"fields": "status_code,status", "access_token": cfg["ig_token"]},
+            timeout=20,
+        )
+        status_resp.raise_for_status()
+        data = status_resp.json()
+        code = data.get("status_code")
+        if code == "FINISHED":
+            break
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram container failed: {data}")
+        time.sleep(5)
+    else:
+        raise TimeoutError(f"Instagram container {container_id} did not finish processing within 180s")
+
+    pub_resp = requests.post(
+        f"{base}/{cfg['ig_user_id']}/media_publish",
+        data={"creation_id": container_id, "access_token": cfg["ig_token"]},
+        timeout=30,
+    )
+    pub_resp.raise_for_status()
+    media_id = pub_resp.json()["id"]
+
+    permalink_resp = requests.get(
+        f"{base}/{media_id}",
+        params={"fields": "permalink", "access_token": cfg["ig_token"]},
+        timeout=20,
+    )
+    permalink = permalink_resp.json().get("permalink") if permalink_resp.ok else None
+
+    comment_id = None
+    if first_comment:
+        cm_resp = requests.post(
+            f"{base}/{media_id}/comments",
+            data={"message": first_comment, "access_token": cfg["ig_token"]},
+            timeout=20,
+        )
+        if cm_resp.ok:
+            comment_id = cm_resp.json().get("id")
+        else:
+            print(f"[Instagram] Warning: first comment failed: {cm_resp.text}")
+
+    return {"media_id": media_id, "permalink": permalink, "comment_id": comment_id}
+
+
+def pick_next_queue_item(queue_path: Path) -> tuple[list[dict], int | None]:
+    if not queue_path.exists():
+        return [], None
+    items = json.loads(queue_path.read_text())
+    today = date.today().isoformat()
+    for idx, item in enumerate(items):
+        if item.get("status", "pending") != "pending":
+            continue
+        sched = item.get("scheduled_date")
+        if sched and sched > today:
+            continue
+        return items, idx
+    return items, None
+
+
+def check_duplicate_segment(item: dict) -> None:
+    """Prevent re-posting the same source video or overlapping timestamp range."""
+    vid = str(item.get("source_video_id") or "").strip()
+    if not vid:
+        return
+    hist_path = BASE_DIR / "post_history.json"
+    if not hist_path.exists():
+        return
+    hist = json.loads(hist_path.read_text())
+    s_new = item.get("start_sec")
+    e_new = item.get("end_sec")
+    for h in hist:
+        if str(h.get("source_video_id") or "").strip() != vid:
+            continue
+        s_old, e_old = h.get("start_sec"), h.get("end_sec")
+        if s_new is None or e_new is None or s_old is None or e_old is None:
+            raise RuntimeError(f"Duplicate source_video_id={vid} already logged in post_history.json")
+        if max(float(s_new), float(s_old)) < min(float(e_new), float(e_old)):
+            raise RuntimeError(
+                f"Overlapping segment for {vid}: [{s_new}, {e_new}] overlaps logged [{s_old}, {e_old}]"
+            )
+
+
+def append_history(entry: dict) -> None:
+    hist_path = BASE_DIR / "post_history.json"
+    hist = json.loads(hist_path.read_text()) if hist_path.exists() else []
+    hist.append(entry)
+    hist_path.write_text(json.dumps(hist, indent=2) + "\n")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ClipForge Auto-Poster (YouTube Shorts & Instagram Reels).")
+    ap.add_argument("--check", action="store_true", help="Check configured local credentials")
+    ap.add_argument("--live-check", action="store_true", help="Verify tokens against YouTube & Meta APIs")
+    ap.add_argument("--stats", action="store_true", help="Fetch live YouTube Data+Analytics & IG Insights stats")
+    ap.add_argument("--dry-run", action="store_true", help="Simulate next upload without calling upload APIs")
+    ap.add_argument("--cleanup-deploy-id", default="", help="Delete a specific Netlify draft preview deploy ID")
+    ap.add_argument("--queue", default="queue.json", help="Queue JSON path relative to project")
+    ap.add_argument("--platforms", default="youtube,instagram", help="Comma-separated: youtube,instagram")
+    ap.add_argument("--public-video-url", default="", help="Optional existing public HTTPS .mp4 URL for IG")
+    ap.add_argument("--keep-staged-media", action="store_true", help="Do not clean Netlify draft deploy after IG publish")
+    args = ap.parse_args()
+
+    cfg = load_config()
+    preset = load_preset_defaults()
+
+    if args.cleanup_deploy_id:
+        cleanup_netlify_media(cfg, args.cleanup_deploy_id)
+        return 0
+    if args.stats:
+        from scout_trends import fetch_own_performance_feedback, load_used_segments_and_history
+        _, hist = load_used_segments_and_history()
+        print(json.dumps(fetch_own_performance_feedback(hist, preset=preset), indent=2))
+        return 0
+    if args.check or args.live_check:
+        return check_status(cfg, live=args.live_check)
+
+    queue_path = BASE_DIR / args.queue
+    items, idx = pick_next_queue_item(queue_path)
+    if idx is None:
+        print("No due pending items in queue.json.")
+        return 0
+
+    item = items[idx]
+    video_path = Path(item["video_path"])
+    if not video_path.exists():
+        raise FileNotFoundError(f"Queued video does not exist: {video_path}")
+
+    platforms = {p.strip().lower() for p in args.platforms.split(",") if p.strip()}
+    print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(platforms)}")
+
+    check_duplicate_segment(item)
+
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(platforms), "yt_privacy": cfg["yt_privacy"]}, indent=2))
+        return 0
+
+    results = item.setdefault("results", {
+        "id": item["id"],
+        "source_video_id": item.get("source_video_id", ""),
+        "source_channel_url": item.get("source_channel_url", ""),
+        "start_sec": item.get("start_sec"),
+        "end_sec": item.get("end_sec"),
+        "duration_sec": item.get("duration_sec"),
+        "topic": item.get("topic") or item.get("game", ""),
+        "game": item.get("game", ""),
+        "creator": item.get("creator", ""),
+        "render_mode": item.get("render_mode", ""),
+        "hook1": item.get("hook1", ""),
+        "youtube_title": item.get("youtube_title", ""),
+        "video": str(video_path),
+    })
+
+    errors = []
+
+    if "youtube" in platforms and "youtube" not in results:
+        try:
+            results["youtube"] = upload_youtube(
+                cfg,
+                video_path,
+                item["youtube_title"],
+                item["youtube_description"],
+                item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
+                category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
+            )
+            print(f"[YouTube] Done: {results['youtube']}")
+            queue_path.write_text(json.dumps(items, indent=2) + "\n")
+        except Exception as exc:
+            errors.append(f"youtube: {exc}")
+            print(f"[YouTube] ERROR: {exc}")
+
+    if "instagram" in platforms and "instagram" not in results:
+        staged_deploy_id = None
+        try:
+            pub_url = args.public_video_url
+            if not pub_url:
+                staged_deploy_id, pub_url = stage_public_mp4_netlify(cfg, video_path)
+            results["instagram"] = upload_instagram_reel(
+                cfg,
+                pub_url,
+                item["instagram_caption"],
+                item.get("instagram_first_comment"),
+            )
+            print(f"[Instagram] Done: {results['instagram']}")
+            queue_path.write_text(json.dumps(items, indent=2) + "\n")
+        except Exception as exc:
+            errors.append(f"instagram: {exc}")
+            print(f"[Instagram] ERROR: {exc}")
+        finally:
+            if staged_deploy_id and not args.keep_staged_media:
+                cleanup_netlify_media(cfg, staged_deploy_id)
+
+    results["timestamp"] = datetime.now().isoformat()
+    if all(p in results for p in platforms):
+        item["status"] = "posted"
+        item["posted_at"] = results["timestamp"]
+        queue_path.write_text(json.dumps(items, indent=2) + "\n")
+        append_history(results)
+        return 0
+
+    queue_path.write_text(json.dumps(items, indent=2) + "\n")
+    print(f"Partial failure ({'; '.join(errors)}). Completed platforms saved so retry won't duplicate.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
