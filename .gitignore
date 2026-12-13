@@ -7,6 +7,7 @@ queue.json
 assets/
 clips/
 renders/
+build/
 __pycache__/
 *.pyc
 *.mp4

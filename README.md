@@ -47,7 +47,7 @@ python clipforge.py doctor
 - `.env` from `.env.example`
 - `creators.json` from your chosen preset (add or edit your own channels anytime)
 - Empty `queue.json` and `post_history.json`
-- Personalized `privacy_site/` compliance pages for Google Cloud & Netlify
+- Personalized `build/privacy_site/` compliance pages for Google Cloud & Netlify (rendered from untouched `privacy_site/` templates)
 
 ### 3. Connect YouTube, Instagram & Netlify ($0/mo)
 

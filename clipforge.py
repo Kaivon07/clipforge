@@ -21,12 +21,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
+VALID_PLATFORMS = {"youtube", "instagram"}
 
 
 def _run_module(script_name: str, extra_args: list[str]) -> int:
@@ -49,6 +50,27 @@ def _docker_container_running(container: str) -> bool:
         return False
 
 
+def _check_ffmpeg_version(ffmpeg_out: str) -> tuple[bool, str]:
+    m = re.search(r"ffmpeg version\s+(?:n)?(\d+)\.(\d+)", ffmpeg_out)
+    if not m:
+        return True, ffmpeg_out.strip()
+    major, minor = int(m.group(1)), int(m.group(2))
+    ok = (major, minor) >= (5, 1)
+    return ok, f"{major}.{minor}" + (" (OK, >= 5.1)" if ok else " (TOO OLD: -fps_mode requires FFmpeg >= 5.1)")
+
+
+def _host_ffmpeg_ok() -> tuple[bool, str]:
+    host_ffmpeg = shutil.which("ffmpeg")
+    host_ffprobe = shutil.which("ffprobe")
+    if not (host_ffmpeg and host_ffprobe):
+        return False, "MISSING"
+    try:
+        ver_line = subprocess.check_output([host_ffmpeg, "-version"], text=True, timeout=4).splitlines()[0]
+        return _check_ffmpeg_version(ver_line)
+    except Exception:
+        return False, "ERROR inspecting ffmpeg version"
+
+
 def _resolve_worker() -> tuple[str, str]:
     load_dotenv(BASE_DIR / ".env", override=True)
     mode = os.getenv("CLIPFORGE_WORKER_MODE", "auto").strip().lower()
@@ -58,21 +80,12 @@ def _resolve_worker() -> tuple[str, str]:
         return ("docker" if running else "docker_stopped"), container
     if mode == "local":
         return "local", container
-    # auto: prefer local when host ffmpeg is installed, else Docker if container is running
-    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+    host_ok, _ = _host_ffmpeg_ok()
+    if host_ok:
         return "local", container
     if running:
         return "docker", container
     return "local", container
-
-
-def _check_ffmpeg_version(ffmpeg_out: str) -> tuple[bool, str]:
-    m = re.search(r"ffmpeg version\s+(?:n)?(\d+)\.(\d+)", ffmpeg_out)
-    if not m:
-        return True, ffmpeg_out.strip()
-    major, minor = int(m.group(1)), int(m.group(2))
-    ok = (major, minor) >= (5, 1)
-    return ok, f"{major}.{minor}" + (" (OK, >= 5.1)" if ok else " (TOO OLD: -fps_mode requires FFmpeg >= 5.1)")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -123,13 +136,17 @@ def cmd_init(args: argparse.Namespace) -> int:
             p.write_text("[]\n")
             print(f"[init] Initialized empty {fname}.")
 
-    site_dir = BASE_DIR / "privacy_site"
-    if site_dir.exists():
-        for html in site_dir.glob("*.html"):
+    # Render privacy templates from tracked privacy_site/ into gitignored build/privacy_site/
+    # so repeated `init` runs cleanly re-substitute placeholders without dirtying source templates.
+    tpl_dir = BASE_DIR / "privacy_site"
+    out_site_dir = BASE_DIR / "build" / "privacy_site"
+    if tpl_dir.exists():
+        out_site_dir.mkdir(parents=True, exist_ok=True)
+        for html in tpl_dir.glob("*.html"):
             txt = html.read_text()
             txt = txt.replace("{{BRAND_NAME}}", brand).replace("{{CONTACT_EMAIL}}", email)
-            html.write_text(txt)
-        print(f"[init] Updated privacy_site/ templates for '{brand}' ({email}).")
+            (out_site_dir / html.name).write_text(txt)
+        print(f"[init] Built privacy site in build/privacy_site/ for '{brand}' ({email}).")
 
     print("\nNext steps:")
     print("  1. Save Google OAuth Desktop client JSON to secrets/client_secret.json")
@@ -151,21 +168,19 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     host_ffmpeg = shutil.which("ffmpeg")
     host_ffprobe = shutil.which("ffprobe")
     host_ytdlp = shutil.which("yt-dlp")
-    host_js = shutil.which("deno") or shutil.which("node") or shutil.which("bun")
+    host_deno = shutil.which("deno")
+    host_node = shutil.which("node")
+    host_ff_ok, host_ff_msg = _host_ffmpeg_ok()
 
-    print(f"Host ffmpeg      : {host_ffmpeg or 'MISSING'}")
-    if host_ffmpeg:
-        try:
-            ver_line = subprocess.check_output(["ffmpeg", "-version"], text=True, timeout=4).splitlines()[0]
-            ver_ok, ver_msg = _check_ffmpeg_version(ver_line)
-            print(f"Host ffmpeg ver  : {ver_msg}")
-            if not ver_ok:
-                ok = False
-        except Exception:
-            pass
+    print(f"Host ffmpeg      : {host_ffmpeg or 'MISSING'} [{host_ff_msg}]")
     print(f"Host ffprobe     : {host_ffprobe or 'MISSING'}")
     print(f"Host yt-dlp      : {host_ytdlp or 'MISSING'}")
-    print(f"Host JS runtime  : {host_js or 'MISSING (install Deno for reliable YouTube extraction)'}")
+    if host_deno:
+        print(f"Host JS runtime  : OK (deno at {host_deno})")
+    elif host_node:
+        print(f"Host JS runtime  : WARN (only node found at {host_node}; yt-dlp enables Deno by default — install deno)")
+    else:
+        print("Host JS runtime  : MISSING (install Deno for reliable YouTube extraction)")
     print(f"Docker worker    : {'RUNNING (' + container + ')' if docker_running else 'NOT RUNNING'}")
 
     container_ready = False
@@ -174,7 +189,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             probe = subprocess.check_output(
                 [
                     "docker", "exec", container, "sh", "-c",
-                    "ffmpeg -version | head -n 1; which ffprobe yt-dlp deno node 2>/dev/null || true",
+                    "ffmpeg -version | head -n 1; which ffprobe yt-dlp deno 2>/dev/null || true",
                 ],
                 text=True,
                 timeout=6,
@@ -184,25 +199,36 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             ver_ok, ver_msg = _check_ffmpeg_version(ff_line)
             has_ffprobe = any("ffprobe" in l for l in lines)
             has_ytdlp = any("yt-dlp" in l for l in lines)
-            has_js = any("deno" in l or "node" in l for l in lines)
+            has_deno = any("deno" in l for l in lines)
             print(f"Worker ffmpeg    : {ver_msg}")
             print(f"Worker ffprobe   : {'OK' if has_ffprobe else 'MISSING'}")
             print(f"Worker yt-dlp    : {'OK' if has_ytdlp else 'MISSING'}")
-            print(f"Worker JS engine : {'OK' if has_js else 'MISSING (rebuild Dockerfile to install Deno)'}")
-            container_ready = ver_ok and has_ffprobe and has_ytdlp
+            print(f"Worker Deno      : {'OK' if has_deno else 'MISSING (rebuild Dockerfile to install Deno)'}")
+            container_ready = ver_ok and has_ffprobe and has_ytdlp and has_deno
         except Exception as exc:
             print(f"Worker check     : ERROR -> {exc}")
 
-    host_ready = bool(host_ffmpeg and host_ffprobe and host_ytdlp)
+    host_ready = bool(host_ff_ok and host_ytdlp and host_deno)
     if not container_ready and not host_ready:
-        ok = False
-        print("Media engine     : NEEDS ATTENTION — install ffmpeg (>=5.1) + yt-dlp locally OR run `docker compose up -d`")
+        if host_ff_ok and host_ytdlp and not host_deno:
+            print("Media engine     : WARN — host ffmpeg+yt-dlp found, but Deno is missing for YouTube extraction")
+        else:
+            ok = False
+            print("Media engine     : NEEDS ATTENTION — install ffmpeg (>=5.1) + yt-dlp + deno OR run `docker compose up -d`")
     else:
-        print(f"Media engine     : OK ({'docker worker' if (docker_running and not host_ready) else 'local/docker'})")
+        print(f"Media engine     : OK ({'docker worker' if (docker_running and not host_ff_ok) else 'local/docker'})")
 
-    site_dir = BASE_DIR / "privacy_site"
-    if site_dir.exists() and any("{{BRAND_NAME}}" in p.read_text() or "{{CONTACT_EMAIL}}" in p.read_text() for p in site_dir.glob("*.html")):
-        print("Privacy site     : WARN — unreplaced placeholders in privacy_site/*.html (run `python clipforge.py init`)")
+    built_site = BASE_DIR / "build" / "privacy_site"
+    if not built_site.exists():
+        print("Privacy site     : WARN — not built yet (run `python clipforge.py init --brand <Name> --email <Email>`)")
+    else:
+        texts = "\n".join(p.read_text() for p in built_site.glob("*.html"))
+        if "{{BRAND_NAME}}" in texts or "{{CONTACT_EMAIL}}" in texts:
+            print("Privacy site     : WARN — unreplaced placeholders in build/privacy_site/")
+        elif "MyClipChannel" in texts or "contact@example.com" in texts:
+            print("Privacy site     : WARN — still using default placeholder branding (re-run `clipforge.py init` with your real brand & email)")
+        else:
+            print("Privacy site     : OK (build/privacy_site/)")
 
     for mod in ("googleapiclient", "google_auth_oauthlib", "requests", "dotenv"):
         try:
@@ -253,7 +279,6 @@ def cmd_render(extra_args: list[str]) -> int:
     if worker_mode != "docker":
         return _run_module("render_clip.py", extra_args)
 
-    # Translate path flags cleanly for execution inside clipforge-worker
     mapped: list[str] = []
     i = 0
     out_requested: Path | None = None
@@ -291,6 +316,30 @@ def cmd_render(extra_args: list[str]) -> int:
 
 
 def cmd_queue_add(args: argparse.Namespace) -> int:
+    target_platforms = [p.strip().lower() for p in args.target_platforms.split(",") if p.strip()]
+    if not target_platforms:
+        print("ERROR: --target-platforms cannot be empty (allowed: youtube, instagram).")
+        return 1
+    unknown_plats = [p for p in target_platforms if p not in VALID_PLATFORMS]
+    if unknown_plats:
+        print(f"ERROR: Unsupported platform(s) {unknown_plats}. Allowed: {sorted(VALID_PLATFORMS)}")
+        return 1
+
+    if args.scheduled_date:
+        try:
+            datetime.strptime(args.scheduled_date, "%Y-%m-%d")
+        except ValueError:
+            print(f"ERROR: Invalid --scheduled-date '{args.scheduled_date}'. Use strict YYYY-MM-DD format (e.g. 2026-12-25).")
+            return 1
+
+    if "youtube" in target_platforms:
+        if not args.youtube_title.strip() or not args.youtube_description.strip():
+            print("ERROR: --youtube-title and --youtube-description are required when 'youtube' is in --target-platforms.")
+            return 1
+    if "instagram" in target_platforms and not args.instagram_caption.strip():
+        print("ERROR: --instagram-caption is required when 'instagram' is in --target-platforms.")
+        return 1
+
     video_path = Path(args.video)
     abs_video = (BASE_DIR / video_path).resolve() if not video_path.is_absolute() else video_path.resolve()
     if not abs_video.exists():
@@ -303,18 +352,17 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
         print(f"ERROR: Queue item with id '{args.id}' already exists in queue.json.")
         return 1
 
-    target_platforms = [p.strip().lower() for p in args.target_platforms.split(",") if p.strip()]
     entry: dict = {
         "id": args.id,
         "status": "pending",
         "scheduled_date": args.scheduled_date,
         "video_path": str(abs_video),
         "target_platforms": target_platforms,
-        "youtube_title": args.youtube_title,
-        "youtube_description": args.youtube_description,
+        "youtube_title": args.youtube_title.strip(),
+        "youtube_description": args.youtube_description.strip(),
         "youtube_tags": [t.strip() for t in args.youtube_tags.split(",") if t.strip()],
-        "instagram_caption": args.instagram_caption,
-        "instagram_first_comment": args.instagram_first_comment,
+        "instagram_caption": args.instagram_caption.strip(),
+        "instagram_first_comment": args.instagram_first_comment.strip(),
     }
     if args.source_video_id:
         entry["source_video_id"] = args.source_video_id
@@ -341,7 +389,7 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
 
     items.append(entry)
     queue_path.write_text(json.dumps(items, indent=2) + "\n")
-    print(f"[queue-add] Added '{args.id}' to {queue_path.name} (scheduled={args.scheduled_date or 'immediate'}).")
+    print(f"[queue-add] Added '{args.id}' to {queue_path.name} (platforms={target_platforms}, scheduled={args.scheduled_date or 'immediate'}).")
     return 0
 
 
@@ -366,14 +414,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="ClipForge CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize .env, creators.json preset, queue/history, and privacy_site templates")
+    p_init = sub.add_parser("init", help="Initialize .env, creators.json preset, queue/history, and build/privacy_site/")
     p_init.add_argument("--preset", choices=["gaming", "podcast"], default="gaming")
     p_init.add_argument("--brand", default="")
     p_init.add_argument("--email", default="")
     p_init.add_argument("--non-interactive", action="store_true")
     p_init.add_argument("--force", action="store_true")
 
-    sub.add_parser("doctor", help="Check local/Docker tools, FFmpeg version, Deno, and API credentials")
+    sub.add_parser("doctor", help="Check local/Docker tools, FFmpeg version, Deno, IG version, and credentials")
     sub.add_parser("auth", add_help=False, help="Run YouTube Data + Analytics OAuth flow")
     sub.add_parser("scout", add_help=False, help="Run official-source trend scout + stats adaptation")
     sub.add_parser("render", add_help=False, help="Render 1080x1920 60fps vertical Short/Reel (local or Docker worker)")
@@ -387,7 +435,7 @@ def main() -> int:
     p_qa.add_argument("--instagram-caption", default="")
     p_qa.add_argument("--instagram-first-comment", default="")
     p_qa.add_argument("--target-platforms", default="youtube,instagram")
-    p_qa.add_argument("--scheduled-date", default="")
+    p_qa.add_argument("--scheduled-date", default="", help="Optional YYYY-MM-DD schedule date")
     p_qa.add_argument("--source-video-id", default="")
     p_qa.add_argument("--source-channel-url", default="")
     p_qa.add_argument("--start-sec", type=float, default=None)

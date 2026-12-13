@@ -157,6 +157,10 @@ def check_status(cfg: dict, live: bool = False) -> int:
     print(f"YouTube oauth token       : {'OK' if cfg['yt_token'].exists() else 'MISSING'} ({cfg['yt_token']})")
     print(f"YouTube upload privacy    : {cfg['yt_privacy']}")
     print(f"Instagram Graph creds     : {'OK' if ig_ready else 'MISSING'} (IG_USER_ID + IG_ACCESS_TOKEN)")
+    print(f"Instagram Graph version   : {cfg['ig_ver']}")
+    m_ver = re.match(r"v(\d+)", cfg["ig_ver"])
+    if m_ver and int(m_ver.group(1)) < 22:
+        print(f"WARN IG_GRAPH_VERSION     : '{cfg['ig_ver']}' is scheduled for removal Jan 21, 2027 — set IG_GRAPH_VERSION=v27.0 in .env")
     print(f"Meta auto-refresh creds   : {'OK' if (cfg['meta_app_id'] and cfg['meta_app_secret']) else 'OPTIONAL/NOT SET'}")
     print(f"Netlify HTTPS media stage : {'OK' if stage_ready else 'MISSING'} (NETLIFY_AUTH_TOKEN + SITE_ID + PUBLIC_BASE_URL)")
 
@@ -258,7 +262,8 @@ def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool =
     if not (cfg["netlify_token"] and cfg["netlify_site_id"] and cfg["netlify_base_url"]):
         raise RuntimeError("Missing NETLIFY_AUTH_TOKEN, NETLIFY_SITE_ID, or NETLIFY_PUBLIC_BASE_URL in .env")
 
-    site_dir = BASE_DIR / "privacy_site"
+    built_site = BASE_DIR / "build" / "privacy_site"
+    site_dir = built_site if built_site.exists() else (BASE_DIR / "privacy_site")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if site_dir.exists():
@@ -480,6 +485,7 @@ def main() -> int:
     ap.add_argument("--queue", default="queue.json", help="Queue JSON path relative to project")
     ap.add_argument("--platforms", default="youtube,instagram", help="Comma-separated: youtube,instagram")
     ap.add_argument("--mark-posted", action="store_true", help="Mark item posted even if only a subset of target_platforms ran")
+    ap.add_argument("--allow-privacy-mismatch", action="store_true", help="Allow finalizing an item even if YouTube forced a different privacy status")
     ap.add_argument("--public-video-url", default="", help="Optional existing public HTTPS .mp4 URL for IG")
     ap.add_argument("--keep-staged-media", action="store_true", help="Do not clean Netlify draft deploy after IG publish")
     args = ap.parse_args()
@@ -545,12 +551,14 @@ def main() -> int:
             )
             results["youtube"] = yt_res
             print(f"[YouTube] Done: {results['youtube']}")
-            if yt_res.get("privacy_mismatch"):
-                errors.append(f"youtube privacy mismatch ({yt_res['privacy_mismatch']})")
             queue_path.write_text(json.dumps(items, indent=2) + "\n")
         except Exception as exc:
             errors.append(f"youtube: {exc}")
             print(f"[YouTube] ERROR: {exc}")
+
+    yt_mismatch = (results.get("youtube") or {}).get("privacy_mismatch")
+    if yt_mismatch and not args.allow_privacy_mismatch:
+        errors.append(f"youtube privacy mismatch ({yt_mismatch})")
 
     if "instagram" in platforms and "instagram" not in results:
         staged_deploy_id = None

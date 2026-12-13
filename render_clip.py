@@ -30,6 +30,11 @@ def resolve_fonts_dir(cli_dir: str) -> str:
     return "/usr/share/fonts"
 
 
+def _escape_ffmpeg_filter_path(path_val: str | Path) -> str:
+    """Escape drive colons and backslashes for FFmpeg filter options (Windows + POSIX safe)."""
+    return str(path_val).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
 def run(cmd: list) -> None:
     subprocess.run([str(x) for x in cmd], check=True)
 
@@ -248,6 +253,8 @@ def main() -> None:
         cap_font=args.cap_font,
     )
 
+    esc_ass = _escape_ffmpeg_filter_path(ass)
+    esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
     trim_v = f"trim=start={args.start:.3f}:duration={args.dur:.3f},setpts=PTS-STARTPTS,fps={target_fps}"
     if args.mode == "blur_card":
         fg_h = 1140
@@ -257,7 +264,7 @@ def main() -> None:
             f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
             f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
             f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{fg_h},setsar=1[fg2];"
-            f"[bg2][fg2]overlay=0:{y_pos},ass={ass}:fontsdir={fonts_dir},setsar=1,format=yuv420p[v];"
+            f"[bg2][fg2]overlay=0:{y_pos},ass='{esc_ass}':fontsdir='{esc_fonts}',setsar=1,format=yuv420p[v];"
             f"[0:a]atrim=start={args.start:.3f}:duration={args.dur:.3f},asetpts=PTS-STARTPTS,"
             f"aresample=async=1:first_pts=0,afade=t=in:st=0:d=0.04,afade=t=out:st={max(0.1, args.dur - 0.08):.3f}:d=0.08,"
             f"dynaudnorm=f=150:g=15[a]"
@@ -273,7 +280,7 @@ def main() -> None:
             f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h},setsar=1[topcam];"
             f"[gp]{args.crop},scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h},setsar=1[bot];"
             f"[topcam][bot]vstack=inputs=2,drawbox=x=0:y={seam_y}:w=1080:h=6:color=white@0.85:t=fill,"
-            f"ass={ass}:fontsdir={fonts_dir},setsar=1,format=yuv420p[v];"
+            f"ass='{esc_ass}':fontsdir='{esc_fonts}',setsar=1,format=yuv420p[v];"
             f"[0:a]atrim=start={args.start:.3f}:duration={args.dur:.3f},asetpts=PTS-STARTPTS,"
             f"aresample=async=1:first_pts=0,afade=t=in:st=0:d=0.04,afade=t=out:st={max(0.1, args.dur - 0.08):.3f}:d=0.08,"
             f"dynaudnorm=f=150:g=15[a]"
