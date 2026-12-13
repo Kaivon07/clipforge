@@ -771,10 +771,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         pass
 
+    def _send_security_headers(self, *, is_html: bool = False) -> None:
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if is_html:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "img-src 'self' data:; media-src 'self'; connect-src 'self'; "
+                "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            )
+        else:
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+
     def _send_json(self, code: int, payload: dict) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -798,6 +815,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers()
                     self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                     self.send_header("Content-Length", str(chunk_len))
                     self.end_headers()
@@ -815,32 +834,56 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.send_header("Content-Length", str(size))
         self.end_headers()
         with path.open("rb") as fh:
             shutil.copyfileobj(fh, self.wfile)
 
-    def _require_trusted_request(self) -> bool:
-        """Enforce localhost Host header, same-origin Origin/Referer, and per-run X-ClipForge-Token."""
+    def _allowed_origins(self) -> tuple[set[str], set[str]]:
         port = self.server.server_address[1]
-        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        origins = {f"http://{h}" for h in hosts}
+        return hosts, origins
+
+    def _require_trusted_host(self) -> bool:
+        """Reject non-localhost Host headers on all endpoints to block DNS rebinding."""
+        allowed_hosts, _ = self._allowed_origins()
         host_hdr = (self.headers.get("Host") or "").strip().lower()
         if host_hdr not in allowed_hosts:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Blocked untrusted Host header: {host_hdr}"})
             return False
+        return True
+
+    def _require_same_origin(self) -> bool:
+        """Enforce localhost Host + same-origin Origin/Referer/Sec-Fetch-Site."""
+        if not self._require_trusted_host():
+            return False
+        _, allowed_origins = self._allowed_origins()
 
         origin = (self.headers.get("Origin") or "").strip().lower()
-        if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+        if origin and origin not in allowed_origins:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Blocked cross-origin request: {origin}"})
             return False
 
         referer = (self.headers.get("Referer") or "").strip()
         if not origin and referer:
             rp = urlparse(referer)
-            if f"{rp.scheme}://{rp.netloc}".lower() not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+            if f"{rp.scheme}://{rp.netloc}".lower() not in allowed_origins:
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Blocked cross-site Referer"})
                 return False
 
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site not in {"same-origin", "none"}:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Blocked cross-site Sec-Fetch-Site: {fetch_site}"})
+            return False
+        return True
+
+    def _require_trusted_request(self) -> bool:
+        """Enforce localhost Host, same-origin checks, and per-run X-ClipForge-Token."""
+        if not self._require_same_origin():
+            return False
         expected = getattr(self.server, "csrf_token", "") or ""
         provided = self.headers.get("X-ClipForge-Token") or ""
         if not expected or not hmac.compare_digest(expected, provided):
@@ -861,6 +904,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return out
 
     def do_GET(self) -> None:
+        if not self._require_trusted_host():
+            return
         base_dir = self.server.base_dir  # type: ignore[attr-defined]
         parsed = urlparse(self.path)
         req_path = unquote(parsed.path)
@@ -871,6 +916,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(is_html=True)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -883,6 +929,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if req_path.startswith("/media/"):
+            if not self._require_same_origin():
+                return
             target = _safe_child(base_dir / "clips", req_path[len("/media/"):])
             if target:
                 self._serve_file(target, "video/mp4")
@@ -891,6 +939,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if req_path.startswith("/verify/"):
+            if not self._require_same_origin():
+                return
             target = _safe_child(base_dir / "clips" / "_verify", req_path[len("/verify/"):])
             if target:
                 self._serve_file(target, "image/jpeg")
