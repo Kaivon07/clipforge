@@ -125,7 +125,15 @@ def run_pipeline(
     if target_dur > 0:
         chosen_dur = float(target_dur)
 
-    disc_res = discovery.run_discovery_cycle(BASE_DIR, seed_channels=channels, queries=queries[:2], perf_feedback=perf, hist=hist)
+    disc_res = discovery.run_discovery_cycle(
+        BASE_DIR,
+        seed_channels=channels,
+        queries=queries[:2],
+        perf_feedback=perf,
+        hist=hist,
+        niche=(preset.get("niche") if preset else "gaming"),
+        min_duration=max(60, int((preset or {}).get("min_source_duration_sec") or 60)),
+    )
 
     if not video_url:
         cand = _pick_source_candidate(disc_res, perf, scout_trends, preset)

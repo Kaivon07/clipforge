@@ -335,14 +335,15 @@ def discover_twitch_rising_and_clips(base_dir: Path, db: dict, limit_games: int 
     return out
 
 
-def discover_youtube_gaming(
+def discover_youtube_creators(
     base_dir: Path,
     db: dict,
     queries: list[str] | None = None,
     official_ids: set[str] | None = None,
+    min_duration: int = 60,
     limit: int = 4,
 ) -> dict:
-    """Discover high-velocity recent gaming VODs/streams via yt-dlp metadata search."""
+    """Discover high-velocity recent creator uploads/VODs in the active niche via yt-dlp."""
     ytdlp_bin = shutil.which("yt-dlp")
     base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
     search_terms = queries or [
@@ -373,7 +374,7 @@ def discover_youtube_gaming(
                 cid = e.get("channel_id") or ""
                 views = int(e.get("view_count") or 0)
                 dur = float(e.get("duration") or 0.0)
-                if dur and dur < 60:  # skip tiny Shorts reposts when searching source VODs
+                if dur and dur < max(60, int(min_duration)):
                     continue
                 is_official = (cid in (official_ids or set())) or not CLIP_REPOST_PENALTY_RE.search(channel)
                 age_hours = 24.0
@@ -409,19 +410,28 @@ def discover_youtube_gaming(
     return {"candidates": candidates[:12]}
 
 
+discover_youtube_gaming = discover_youtube_creators
+
+
 def run_discovery_cycle(
     base_dir: Path,
     seed_channels: list[dict] | None = None,
     queries: list[str] | None = None,
     perf_feedback: dict | None = None,
     hist: list[dict] | None = None,
+    niche: str = "gaming",
+    min_duration: int = 60,
 ) -> dict:
     db = load_creator_db(base_dir, seed_channels=seed_channels)
     if perf_feedback is not None:
         sync_creator_performance(db, perf_feedback, hist or [])
     official_ids = {rec.get("channel_id", "") for rec in db["creators"].values() if rec.get("channel_id")}
-    twitch = discover_twitch_rising_and_clips(base_dir, db)
-    youtube = discover_youtube_gaming(base_dir, db, queries=queries, official_ids=official_ids)
+    twitch = (
+        discover_twitch_rising_and_clips(base_dir, db)
+        if niche == "gaming"
+        else {"enabled": False, "note": f"Twitch discovery skipped for niche='{niche}'", "top_games": [], "rising_streams": [], "trending_clips": []}
+    )
+    youtube = discover_youtube_creators(base_dir, db, queries=queries, official_ids=official_ids, min_duration=min_duration)
     save_creator_db(base_dir, db)
 
     ranked_creators = sorted(
@@ -434,6 +444,8 @@ def run_discovery_cycle(
         reverse=True,
     )
     return {
+        "niche": niche,
+        "min_duration": min_duration,
         "creator_db_count": len(db["creators"]),
         "games_tracked": len(db["games"]),
         "twitch": twitch,

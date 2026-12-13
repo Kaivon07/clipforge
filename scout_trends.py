@@ -1159,7 +1159,15 @@ def main() -> int:
     if args.discover:
         perf = fetch_own_performance_feedback(hist, preset=preset)
         q_strs = [q[1] for q in preset.get("discovery_queries", []) if len(q) >= 2]
-        res = discovery.run_discovery_cycle(BASE_DIR, seed_channels=channels, queries=q_strs, perf_feedback=perf, hist=hist)
+        res = discovery.run_discovery_cycle(
+            BASE_DIR,
+            seed_channels=channels,
+            queries=q_strs,
+            perf_feedback=perf,
+            hist=hist,
+            niche=preset.get("niche", "gaming"),
+            min_duration=max(60, min_dur),
+        )
         print(json.dumps(res, indent=2))
         return 0
 
