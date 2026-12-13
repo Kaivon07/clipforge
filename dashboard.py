@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-ClipForge Local Web Dashboard — Zero-dependency UI for reviewing rendered clips,
-3-frame QA previews, queue management, live YT Analytics + IG Insights, and setup checks.
+ClipForge Local Studio Dashboard — Zero-dependency, SupoClip-inspired local UI for reviewing
+rendered 9:16 clips, 3-frame QA lightboxes, queue management, live YouTube Analytics + IG Insights,
+and guided setup checklists.
 
 Runs strictly on 127.0.0.1 by default:
-  python clipforge.py dashboard [--port 8765] [--no-browser]
+  clipforge dashboard [--port 8765] [--no-browser]
 """
 
 import argparse
@@ -47,6 +48,23 @@ def _safe_child(root: Path, name: str) -> Path | None:
     return cand
 
 
+def _resolve_preset_status(base_dir: Path) -> tuple[str, bool]:
+    creators_path = base_dir / "creators.json"
+    if creators_path.exists():
+        try:
+            niche = str(json.loads(creators_path.read_text()).get("niche") or "").strip()
+            if niche:
+                return niche, True
+        except Exception:
+            pass
+    env_path = base_dir / ".env"
+    if env_path.exists():
+        preset_env = os.getenv("CLIPFORGE_PRESET", "").strip()
+        if preset_env:
+            return preset_env, True
+    return "not configured", False
+
+
 def _collect_state(base_dir: Path) -> dict:
     load_dotenv(base_dir / ".env", override=True)
     clips_dir = base_dir / "clips"
@@ -62,7 +80,11 @@ def _collect_state(base_dir: Path) -> dict:
     for q in queue_items:
         vp = Path(q.get("video_path") or "").name
         if vp:
-            by_video[vp] = {"status": q.get("status", "pending"), "id": q.get("id"), "scheduled_date": q.get("scheduled_date", "")}
+            by_video[vp] = {
+                "status": q.get("status", "pending"),
+                "id": q.get("id"),
+                "scheduled_date": q.get("scheduled_date", ""),
+            }
 
     clips = []
     if clips_dir.exists():
@@ -99,13 +121,15 @@ def _collect_state(base_dir: Path) -> dict:
     ig_ver = os.getenv("IG_GRAPH_VERSION", "v27.0").strip()
     m_ver = re.match(r"v(\d+)", ig_ver)
     ig_ver_ok = not (m_ver and int(m_ver.group(1)) < 22)
+    preset_label, preset_configured = _resolve_preset_status(base_dir)
 
     checks = {
         "env_exists": (base_dir / ".env").exists(),
-        "preset": os.getenv("CLIPFORGE_PRESET", "gaming").strip(),
+        "preset": preset_label,
+        "preset_configured": preset_configured,
         "youtube_secret": yt_secret.exists(),
         "youtube_token": yt_token.exists(),
-        "youtube_privacy": os.getenv("YOUTUBE_PRIVACY", "private").strip(),
+        "youtube_privacy": os.getenv("YOUTUBE_PRIVACY", "public").strip(),
         "instagram_ready": bool(os.getenv("IG_USER_ID", "").strip() and os.getenv("IG_ACCESS_TOKEN", "").strip()),
         "ig_graph_version": ig_ver,
         "ig_graph_version_ok": ig_ver_ok,
@@ -130,92 +154,218 @@ def _collect_state(base_dir: Path) -> dict:
 
 
 HTML_PAGE = r"""<!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="cf-token" content="__CF_CSRF_TOKEN__" />
-  <title>ClipForge Dashboard</title>
+  <title>ClipForge Studio</title>
   <style>
     :root {
-      --bg: #0b0d12; --panel: #131722; --card: #1a2030; --border: #2a3247;
-      --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e;
-      --warn: #f59e0b; --err: #ef4444;
+      --bg: #fafaf9; --sidebar: #f4f4f5; --surface: #ffffff; --surface-2: #f5f5f4;
+      --border: #e7e5e4; --text: #1c1917; --muted: #78716c;
+      --brand: #ea580c; --brand-hover: #c2410c; --brand-soft: rgba(234,88,12,0.12);
+      --ok: #16a34a; --ok-soft: rgba(22,163,74,0.12);
+      --warn: #d97706; --warn-soft: rgba(217,119,6,0.12);
+      --err: #dc2626; --err-soft: rgba(220,38,38,0.12);
+      --shadow: 0 1px 3px rgba(0,0,0,0.06), 0 8px 24px rgba(0,0,0,0.04);
+      --radius: 14px;
+    }
+    html.dark {
+      --bg: #0c0d10; --sidebar: #111318; --surface: #171a21; --surface-2: #1e222b;
+      --border: #272c38; --text: #f5f5f4; --muted: #9ca3af;
+      --brand: #f97316; --brand-hover: #ea580c; --brand-soft: rgba(249,115,22,0.14);
+      --ok: #22c55e; --ok-soft: rgba(34,197,94,0.14);
+      --warn: #fbbf24; --warn-soft: rgba(251,191,36,0.14);
+      --err: #f87171; --err-soft: rgba(248,113,113,0.14);
+      --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 12px 28px rgba(0,0,0,0.35);
     }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
-    header { position: sticky; top: 0; z-index: 20; background: rgba(11,13,18,.94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); padding: .9rem 1.5rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; }
-    .brand { display: flex; align-items: center; gap: .75rem; font-weight: 700; font-size: 1.15rem; }
-    .pill { font-size: .75rem; padding: .2rem .6rem; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); }
-    .pill.ok { color: #86efac; border-color: rgba(34,197,94,.4); background: rgba(34,197,94,.12); }
-    .pill.warn { color: #fcd34d; border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.12); }
-    .tabs { display: flex; gap: .5rem; padding: 1rem 1.5rem 0; border-bottom: 1px solid var(--border); background: var(--panel); }
-    .tab { border: 0; background: transparent; color: var(--muted); font-size: .92rem; font-weight: 600; padding: .7rem 1rem; cursor: pointer; border-bottom: 2px solid transparent; }
-    .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
-    main { max-width: 1280px; margin: 0 auto; padding: 1.5rem; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 1.15rem; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 1rem; display: flex; flex-direction: column; gap: .75rem; }
-    video { width: 100%; max-height: 440px; border-radius: 8px; background: #000; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .shell { display: grid; grid-template-columns: 256px 1fr; min-height: 100vh; }
+    @media (max-width: 900px) { .shell { grid-template-columns: 1fr; } .sidebar { display: none; } }
+
+    .sidebar {
+      background: var(--sidebar); border-right: 1px solid var(--border);
+      padding: 1.25rem 1rem; display: flex; flex-direction: column; gap: 1.25rem;
+      position: sticky; top: 0; height: 100vh;
+    }
+    .logo { display: flex; align-items: center; gap: .7rem; padding: .25rem .4rem; font-weight: 700; font-size: 1.08rem; letter-spacing: -0.02em; }
+    .logo-mark {
+      width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(135deg, var(--brand), #fb923c);
+      display: grid; place-items: center; color: #fff; font-weight: 800; box-shadow: 0 4px 12px var(--brand-soft);
+    }
+    .nav { display: flex; flex-direction: column; gap: .3rem; }
+    .nav-btn {
+      width: 100%; display: flex; align-items: center; justify-content: space-between;
+      border: 0; background: transparent; color: var(--muted); padding: .65rem .8rem;
+      border-radius: 10px; font-weight: 600; font-size: .88rem; cursor: pointer; transition: .15s ease;
+    }
+    .nav-btn:hover { background: var(--surface-2); color: var(--text); }
+    .nav-btn.active { background: var(--brand-soft); color: var(--brand); }
+    .nav-left { display: flex; align-items: center; gap: .65rem; }
+    .nav-count { font-size: .75rem; padding: .1rem .45rem; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); }
+    .sidebar-foot { margin-top: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: .85rem; display: flex; flex-direction: column; gap: .55rem; }
+    .progress-track { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--brand), #22c55e); border-radius: 999px; transition: width .25s ease; }
+
+    .main-col { display: flex; flex-direction: column; min-width: 0; }
+    .topbar {
+      position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--bg) 86%, transparent);
+      backdrop-filter: blur(12px); border-bottom: 1px solid var(--border);
+      padding: .9rem 1.75rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .9rem;
+    }
+    .page-title { font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; }
+    .pills { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: .38rem; font-size: .75rem; font-weight: 600;
+      padding: .25rem .65rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+    }
+    .pill .dot { width: 7px; height: 7px; border-radius: 999px; background: currentColor; }
+    .pill.ok { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+    .pill.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+    .pill.neutral { color: var(--text); background: var(--surface-2); }
+
+    .actions { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+    button {
+      display: inline-flex; align-items: center; gap: .4rem; font: inherit; font-weight: 600; font-size: .84rem;
+      border: 0; border-radius: 10px; padding: .52rem .9rem; cursor: pointer; transition: .15s ease;
+    }
+    button.primary { background: var(--brand); color: #fff; box-shadow: 0 2px 10px var(--brand-soft); }
+    button.primary:hover { background: var(--brand-hover); }
+    button.ghost { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+    button.ghost:hover { background: var(--surface-2); }
+    button.danger { background: var(--err-soft); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 35%, transparent); }
+    button:disabled { opacity: .48; cursor: not-allowed; }
+
+    .content { max-width: 1240px; width: 100%; margin: 0 auto; padding: 1.5rem 1.75rem 2.5rem; }
+    .mobile-tabs { display: none; gap: .4rem; margin-bottom: 1rem; flex-wrap: wrap; }
+    @media (max-width: 900px) { .mobile-tabs { display: flex; } }
+
+    .hero-empty {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 2rem; box-shadow: var(--shadow); display: grid; grid-template-columns: 1.3fr 1fr; gap: 1.5rem; align-items: center;
+    }
+    @media (max-width: 820px) { .hero-empty { grid-template-columns: 1fr; } }
+    .hero-empty h2 { margin: 0 0 .45rem; font-size: 1.25rem; letter-spacing: -0.02em; }
+    .muted { color: var(--muted); font-size: .86rem; line-height: 1.5; }
+    .code-box {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: .75rem .9rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem;
+      display: flex; align-items: center; justify-content: space-between; gap: .6rem; overflow-x: auto;
+    }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 1.15rem; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 1rem; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: .8rem; transition: transform .15s ease, border-color .15s ease;
+    }
+    .card:hover { border-color: color-mix(in srgb, var(--brand) 45%, var(--border)); }
+    .video-wrap { position: relative; border-radius: 10px; overflow: hidden; background: #000; aspect-ratio: 9 / 16; max-height: 410px; width: 100%; }
+    video { width: 100%; height: 100%; object-fit: contain; display: block; }
     .frames { display: grid; grid-template-columns: repeat(3, 1fr); gap: .4rem; }
-    .frames img { width: 100%; border-radius: 6px; border: 1px solid var(--border); cursor: pointer; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
-    .muted { color: var(--muted); font-size: .86rem; }
-    button, .btn { background: var(--accent); color: #082f49; border: 0; border-radius: 8px; padding: .5rem .85rem; font-weight: 600; font-size: .86rem; cursor: pointer; }
-    button.sec { background: #263047; color: var(--text); }
-    button.danger { background: rgba(239,68,68,.2); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    input, textarea { width: 100%; background: #0e131f; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: .55rem .7rem; font: inherit; font-size: .9rem; }
-    label { display: block; font-size: .8rem; color: var(--muted); margin-bottom: .25rem; }
-    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; align-items: center; justify-content: center; padding: 1rem; z-index: 50; }
+    .frame-btn { padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface-2); cursor: pointer; position: relative; }
+    .frame-btn img { width: 100%; display: block; aspect-ratio: 9/16; object-fit: cover; }
+    .frame-tag { position: absolute; bottom: 4px; left: 4px; font-size: .66rem; font-weight: 700; padding: .1rem .35rem; border-radius: 4px; background: rgba(0,0,0,.72); color: #fff; }
+
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: .95rem; margin-bottom: 1.25rem; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem 1.1rem; box-shadow: var(--shadow); }
+    .kpi .val { font-size: 1.65rem; font-weight: 800; letter-spacing: -0.03em; margin-top: .25rem; }
+    .bar-track { height: 7px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin-top: .35rem; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--brand), #fb923c); }
+
+    .step-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 1rem 1.15rem; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: .55rem;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+    input, textarea {
+      width: 100%; background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+      border-radius: 9px; padding: .58rem .75rem; font: inherit; font-size: .88rem;
+    }
+    label { display: block; font-size: .78rem; font-weight: 600; color: var(--muted); margin-bottom: .25rem; }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.72); backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center; padding: 1rem; z-index: 60; }
     .modal-bg.open { display: flex; }
-    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; max-width: 560px; width: 100%; padding: 1.25rem; display: flex; flex-direction: column; gap: .8rem; max-height: 92vh; overflow-y: auto; }
-    pre { background: #090c12; border: 1px solid var(--border); border-radius: 8px; padding: .8rem; font-size: .82rem; overflow-x: auto; white-space: pre-wrap; margin: 0; }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: .9rem; margin-bottom: 1.2rem; }
-    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: .9rem 1rem; }
-    .kpi .val { font-size: 1.5rem; font-weight: 700; margin-top: .25rem; }
-    .hidden { display: none; }
-    a { color: var(--accent); }
+    .modal {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      max-width: 560px; width: 100%; padding: 1.3rem; display: flex; flex-direction: column; gap: .85rem; max-height: 92vh; overflow-y: auto; box-shadow: var(--shadow);
+    }
+    pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: .85rem; font-size: .8rem; overflow-x: auto; white-space: pre-wrap; margin: 0; }
+    .hidden { display: none !important; }
+    a { color: var(--brand); text-decoration: none; font-weight: 600; }
+    a:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <span>ClipForge Dashboard</span>
-      <span id="preset-pill" class="pill">preset</span>
-    </div>
-    <div class="row" id="header-pills"></div>
-    <div class="row">
-      <button class="sec" id="btn-refresh">Refresh</button>
-      <button class="sec" id="btn-dry-run">Dry Run Next</button>
-      <button id="btn-publish-next">Publish Next</button>
-    </div>
-  </header>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="logo">
+        <div class="logo-mark">CF</div>
+        <div>
+          <div>ClipForge</div>
+          <div id="preset-sub" class="muted" style="font-size:.73rem;font-weight:500;">preset: checking...</div>
+        </div>
+      </div>
 
-  <nav class="tabs">
-    <button class="tab active" data-tab="clips">Clips Gallery</button>
-    <button class="tab" data-tab="queue">Queue &amp; History</button>
-    <button class="tab" data-tab="stats">Stats &amp; Playbook</button>
-    <button class="tab" data-tab="setup">Setup Checklist</button>
-  </nav>
+      <nav class="nav" id="sidebar-nav">
+        <button class="nav-btn active" data-tab="clips"><span class="nav-left"><span>Clips Gallery</span></span><span class="nav-count" id="cnt-clips">0</span></button>
+        <button class="nav-btn" data-tab="queue"><span class="nav-left"><span>Queue &amp; History</span></span><span class="nav-count" id="cnt-queue">0</span></button>
+        <button class="nav-btn" data-tab="stats"><span class="nav-left"><span>Stats &amp; Playbook</span></span><span class="nav-count" id="cnt-stats">Live</span></button>
+        <button class="nav-btn" data-tab="setup"><span class="nav-left"><span>Setup Checklist</span></span><span class="nav-count" id="cnt-setup">0/6</span></button>
+      </nav>
 
-  <main>
-    <section id="tab-clips"></section>
-    <section id="tab-queue" class="hidden"></section>
-    <section id="tab-stats" class="hidden"></section>
-    <section id="tab-setup" class="hidden"></section>
-  </main>
+      <div class="sidebar-foot">
+        <div class="row"><strong style="font-size:.82rem;">Studio Readiness</strong><span id="setup-pct" class="muted" style="font-size:.76rem;">0/6</span></div>
+        <div class="progress-track"><div id="setup-bar" class="progress-fill" style="width:0%"></div></div>
+        <div id="ws-label" class="muted" style="font-size:.72rem;word-break:break-all;"></div>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="page-title" id="topbar-title">Clips Gallery</div>
+        <div class="pills" id="header-pills"></div>
+        <div class="actions">
+          <button class="ghost" id="btn-theme" title="Toggle light/dark">Theme</button>
+          <button class="ghost" id="btn-refresh">Refresh</button>
+          <button class="ghost" id="btn-dry-run">Dry Run</button>
+          <button class="primary" id="btn-publish-next">Publish Next</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <div class="mobile-tabs" id="mobile-nav">
+          <button class="ghost" data-tab="clips">Clips</button>
+          <button class="ghost" data-tab="queue">Queue</button>
+          <button class="ghost" data-tab="stats">Stats</button>
+          <button class="ghost" data-tab="setup">Setup</button>
+        </div>
+        <section id="tab-clips"></section>
+        <section id="tab-queue" class="hidden"></section>
+        <section id="tab-stats" class="hidden"></section>
+        <section id="tab-setup" class="hidden"></section>
+      </main>
+    </div>
+  </div>
 
   <div id="queue-modal" class="modal-bg">
     <form id="queue-form" class="modal">
       <div class="row">
         <strong style="font-size:1.05rem;">Add Clip to Queue</strong>
-        <button type="button" class="sec" id="btn-close-modal">Close</button>
+        <button type="button" class="ghost" id="btn-close-modal">Close</button>
       </div>
       <input type="hidden" id="f-video-path" />
       <div><label>Clip ID</label><input id="f-id" required /></div>
-      <div><label>Target Platforms (comma-separated: youtube,instagram)</label><input id="f-platforms" value="youtube,instagram" required /></div>
+      <div><label>Target Platforms (youtube, instagram)</label><input id="f-platforms" value="youtube,instagram" required /></div>
       <div><label>Scheduled Date (optional YYYY-MM-DD)</label><input id="f-date" placeholder="Leave blank for immediate" /></div>
-      <div><label>YouTube Title (&lt; 55 chars recommended)</label><input id="f-yt-title" /></div>
+      <div>
+        <div class="row"><label style="margin:0;">YouTube Title (&lt; 55 chars recommended)</label><span id="yt-len" class="muted" style="font-size:.75rem;">0 / 55</span></div>
+        <input id="f-yt-title" style="margin-top:.25rem;" />
+      </div>
       <div><label>YouTube Description</label><textarea id="f-yt-desc" rows="2"></textarea></div>
       <div><label>Instagram Caption</label><textarea id="f-ig-cap" rows="2"></textarea></div>
       <div class="row">
@@ -226,16 +376,26 @@ HTML_PAGE = r"""<!doctype html>
         <div style="flex:1;"><label>Duration (sec)</label><input id="f-dur" type="number" step="0.1" /></div>
         <div style="flex:1;"><label>Hook Text (hook1)</label><input id="f-hook1" /></div>
       </div>
-      <div id="form-error" class="muted" style="color:#fca5a5;"></div>
-      <button type="submit">Add to Queue</button>
+      <div id="form-error" class="muted" style="color:var(--err);"></div>
+      <button class="primary" type="submit">Add to Queue</button>
     </form>
+  </div>
+
+  <div id="lightbox-modal" class="modal-bg">
+    <div class="modal" style="max-width:440px;">
+      <div class="row">
+        <strong id="lb-title">QA Frame</strong>
+        <button type="button" class="ghost" id="btn-close-lb">Close</button>
+      </div>
+      <img id="lb-img" alt="QA Preview" style="width:100%;border-radius:10px;border:1px solid var(--border);" />
+    </div>
   </div>
 
   <div id="log-modal" class="modal-bg">
     <div class="modal">
       <div class="row">
         <strong id="log-title">Command Output</strong>
-        <button type="button" class="sec" id="btn-close-log">Close</button>
+        <button type="button" class="ghost" id="btn-close-log">Close</button>
       </div>
       <pre id="log-body"></pre>
     </div>
@@ -244,6 +404,7 @@ HTML_PAGE = r"""<!doctype html>
   <script>
     let STATE = null;
     let ACTIVE_TAB = "clips";
+    const TAB_TITLES = { clips: "Clips Gallery", queue: "Queue & History", stats: "Stats & Playbook", setup: "Setup Checklist" };
 
     function el(tag, attrs = {}, children = []) {
       const node = document.createElement(tag);
@@ -256,15 +417,24 @@ HTML_PAGE = r"""<!doctype html>
       return node;
     }
 
+    function codeCopyRow(cmdText) {
+      const copyBtn = el("button", { class: "ghost", type: "button", style: "padding:.28rem .6rem;font-size:.74rem;", text: "Copy" });
+      copyBtn.addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(cmdText); copyBtn.textContent = "Copied"; setTimeout(() => copyBtn.textContent = "Copy", 1200); } catch (_) {}
+      });
+      return el("div", { class: "code-box" }, [el("span", { text: cmdText }), copyBtn]);
+    }
+
     function showTab(name) {
       ACTIVE_TAB = name;
-      document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
+      document.getElementById("topbar-title").textContent = TAB_TITLES[name] || "ClipForge Studio";
+      document.querySelectorAll("[data-tab]").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
       ["clips", "queue", "stats", "setup"].forEach(n => {
         document.getElementById("tab-" + n).classList.toggle("hidden", n !== name);
       });
     }
 
-    document.querySelectorAll(".tab").forEach(btn => {
+    document.querySelectorAll("[data-tab]").forEach(btn => {
       btn.addEventListener("click", () => showTab(btn.dataset.tab));
     });
 
@@ -283,41 +453,82 @@ HTML_PAGE = r"""<!doctype html>
       return data;
     }
 
+    function makePill(label, tone) {
+      return el("span", { class: "pill " + tone }, [el("span", { class: "dot" }), el("span", { text: label })]);
+    }
+
+    function computeSetupRows(c) {
+      return [
+        ["Workspace Config (.env)", c.env_exists, "clipforge init", "Creates .env and preset creators.json"],
+        ["OAuth Privacy Site", c.privacy_site_built, "clipforge init --brand \"YourChannel\" --email \"you@domain.com\"", "Generates build/privacy_site/ for Google OAuth"],
+        ["YouTube OAuth & Analytics", c.youtube_secret && c.youtube_token, "clipforge auth --reauth", "Save Google Desktop JSON to secrets/client_secret.json first"],
+        ["Instagram Graph (" + c.ig_graph_version + ")", c.instagram_ready && c.ig_graph_version_ok, "IG_GRAPH_VERSION=v27.0", "Set IG_USER_ID and IG_ACCESS_TOKEN in .env"],
+        ["Netlify Public Staging", c.netlify_ready, "NETLIFY_AUTH_TOKEN / SITE_ID / PUBLIC_BASE_URL", "Deploy build/privacy_site/ once to production"],
+        ["Media Worker (FFmpeg + Deno)", c.host_ffmpeg && c.host_deno, "docker compose up -d", "Install ffmpeg>=5.1 + deno locally or run Docker worker"],
+      ];
+    }
+
     function renderHeader() {
       const c = STATE.checks;
-      document.getElementById("preset-pill").textContent = "preset: " + c.preset;
+      document.getElementById("preset-sub").textContent = "preset: " + c.preset;
+      document.getElementById("ws-label").textContent = STATE.workspace;
+
       const pills = document.getElementById("header-pills");
       pills.textContent = "";
-      const entries = [
-        ["YouTube OAuth", c.youtube_secret && c.youtube_token],
-        ["Instagram (" + c.ig_graph_version + ")", c.instagram_ready && c.ig_graph_version_ok],
-        ["Netlify", c.netlify_ready],
-      ];
-      for (const [label, ok] of entries) {
-        pills.appendChild(el("span", { class: "pill " + (ok ? "ok" : "warn"), text: label + (ok ? " OK" : " Needs Setup") }));
-      }
+      pills.appendChild(makePill("Preset: " + c.preset, c.preset_configured ? "ok" : "neutral"));
+      pills.appendChild(makePill("YouTube", (c.youtube_secret && c.youtube_token) ? "ok" : "warn"));
+      pills.appendChild(makePill("Instagram " + c.ig_graph_version, (c.instagram_ready && c.ig_graph_version_ok) ? "ok" : "warn"));
+      pills.appendChild(makePill("Netlify", c.netlify_ready ? "ok" : "warn"));
+
+      const setupRows = computeSetupRows(c);
+      const done = setupRows.filter(r => r[1]).length;
+      document.getElementById("cnt-clips").textContent = String(STATE.clips.length);
+      document.getElementById("cnt-queue").textContent = String(STATE.queue.length);
+      document.getElementById("cnt-setup").textContent = done + "/" + setupRows.length;
+      document.getElementById("setup-pct").textContent = done + "/" + setupRows.length + " ready";
+      document.getElementById("setup-bar").style.width = Math.round((done / setupRows.length) * 100) + "%";
     }
 
     function renderClips() {
       const host = document.getElementById("tab-clips");
       host.textContent = "";
       if (!STATE.clips.length) {
-        host.appendChild(el("div", { class: "card" }, [
-          el("strong", { text: "No rendered clips found in clips/ yet." }),
-          el("div", { class: "muted", text: "Render a clip via `clipforge render --src ... --out clips/my_clip.mp4` or ask your AI assistant to scout and render one for you." }),
+        const goSetup = el("button", { class: "primary", text: "Open Setup Checklist" });
+        goSetup.addEventListener("click", () => showTab("setup"));
+        host.appendChild(el("div", { class: "hero-empty" }, [
+          el("div", {}, [
+            el("h2", { text: "No rendered clips in clips/ yet" }),
+            el("div", { class: "muted", text: "Scout an official creator VOD, extract transcript & audio peaks, and render a 1080x1920 60fps clip with burned word captions. Rendered MP4s and 3-frame QA strips will appear here automatically." }),
+            el("div", { style: "margin-top:1rem;display:flex;gap:.6rem;flex-wrap:wrap;" }, [goSetup]),
+          ]),
+          el("div", { style: "display:flex;flex-direction:column;gap:.55rem;" }, [
+            el("strong", { style: "font-size:.84rem;", text: "Quick Commands" }),
+            codeCopyRow("clipforge scout"),
+            codeCopyRow("clipforge render --src assets/raw.mp4 --start 4 --dur 20 --hook1 \"WAIT FOR IT\" --out clips/demo.mp4"),
+          ]),
         ]));
         return;
       }
+
       const grid = el("div", { class: "grid" });
       for (const clip of STATE.clips) {
         const frames = el("div", { class: "frames" });
-        for (const src of clip.verify_frames) {
-          const img = el("img", { src, alt: "QA frame" });
-          img.addEventListener("click", () => window.open(src, "_blank"));
-          frames.appendChild(img);
-        }
-        const badgeCls = clip.queue_status === "posted" ? "ok" : (clip.queue_status === "pending" ? "warn" : "");
-        const qBtn = el("button", { text: clip.queue_status === "unqueued" ? "Queue Clip" : "Queued (" + clip.queue_status + ")" });
+        const labels = ["Start", "Mid", "End"];
+        clip.verify_frames.forEach((src, i) => {
+          const fb = el("button", { class: "frame-btn", type: "button" }, [
+            el("img", { src, alt: "QA frame" }),
+            el("span", { class: "frame-tag", text: labels[i] || ("F" + (i + 1)) }),
+          ]);
+          fb.addEventListener("click", () => {
+            document.getElementById("lb-title").textContent = clip.filename + " — " + (labels[i] || "Frame");
+            document.getElementById("lb-img").src = src;
+            document.getElementById("lightbox-modal").classList.add("open");
+          });
+          frames.appendChild(fb);
+        });
+
+        const tone = clip.queue_status === "posted" ? "ok" : (clip.queue_status === "pending" ? "warn" : "neutral");
+        const qBtn = el("button", { class: clip.queue_status === "unqueued" ? "primary" : "ghost", text: clip.queue_status === "unqueued" ? "Queue Clip" : "Queued (" + clip.queue_status + ")" });
         if (clip.queue_status !== "unqueued") qBtn.disabled = true;
         qBtn.addEventListener("click", () => {
           document.getElementById("f-video-path").value = clip.video_path;
@@ -325,15 +536,16 @@ HTML_PAGE = r"""<!doctype html>
           document.getElementById("form-error").textContent = "";
           document.getElementById("queue-modal").classList.add("open");
         });
+
         grid.appendChild(el("div", { class: "card" }, [
           el("div", { class: "row" }, [
-            el("strong", { text: clip.filename }),
-            el("span", { class: "pill " + badgeCls, text: clip.queue_status }),
+            el("strong", { style: "font-size:.92rem;word-break:break-all;", text: clip.filename }),
+            makePill(clip.queue_status, tone),
           ]),
-          el("video", { controls: "", preload: "metadata", playsinline: "", src: clip.media_url }),
+          el("div", { class: "video-wrap" }, [el("video", { controls: "", preload: "metadata", playsinline: "", src: clip.media_url })]),
           clip.verify_frames.length ? frames : el("div", { class: "muted", text: "No QA frames found in clips/_verify/." }),
-          el("div", { class: "row muted" }, [
-            el("span", { text: clip.size_mb + " MB · " + clip.modified_at }),
+          el("div", { class: "row" }, [
+            el("span", { class: "muted", text: clip.size_mb + " MB · " + clip.modified_at }),
             qBtn,
           ]),
         ]));
@@ -344,30 +556,28 @@ HTML_PAGE = r"""<!doctype html>
     function renderQueue() {
       const host = document.getElementById("tab-queue");
       host.textContent = "";
-      host.appendChild(el("h3", { text: "Queue (" + STATE.queue.length + ")" }));
+      host.appendChild(el("h3", { style: "margin:0 0 .85rem;", text: "Pending & Scheduled Queue (" + STATE.queue.length + ")" }));
       if (!STATE.queue.length) {
-        host.appendChild(el("div", { class: "card muted", text: "queue.json is empty." }));
+        host.appendChild(el("div", { class: "card muted", text: "queue.json is empty. Render a clip and click Queue Clip, or run `clipforge queue-add`." }));
       } else {
         const list = el("div", { class: "grid" });
-        STATE.queue.forEach((item, idx) => {
+        for (const item of STATE.queue) {
           const st = item.status || "pending";
           const card = el("div", { class: "card" }, [
             el("div", { class: "row" }, [
               el("strong", { text: item.id || "(no id)" }),
-              el("span", { class: "pill " + (st === "posted" ? "ok" : "warn"), text: st }),
+              makePill(st, st === "posted" ? "ok" : "warn"),
             ]),
             el("div", { class: "muted", text: "YT: " + (item.youtube_title || "-") }),
             el("div", { class: "muted", text: "Schedule: " + (item.scheduled_date || "immediate") + " · Platforms: " + (item.target_platforms || ["youtube","instagram"]).join(", ") }),
           ]);
-          if (item.last_error) {
-            card.appendChild(el("div", { class: "muted", text: "Error: " + item.last_error, style: "color:#fca5a5;" }));
-          }
+          if (item.last_error) card.appendChild(el("div", { class: "muted", style: "color:var(--err);", text: "Error: " + item.last_error }));
           const ytUrl = item.results && item.results.youtube && item.results.youtube.url;
           const igUrl = item.results && item.results.instagram && item.results.instagram.permalink;
           if (ytUrl || igUrl) {
             const links = el("div", { class: "row" });
-            if (ytUrl) links.appendChild(el("a", { href: ytUrl, target: "_blank", text: "YouTube Short" }));
-            if (igUrl) links.appendChild(el("a", { href: igUrl, target: "_blank", text: "Instagram Reel" }));
+            if (ytUrl) links.appendChild(el("a", { href: ytUrl, target: "_blank", text: "Open YouTube Short ↗" }));
+            if (igUrl) links.appendChild(el("a", { href: igUrl, target: "_blank", text: "Open Instagram Reel ↗" }));
             card.appendChild(links);
           }
           if (st === "pending") {
@@ -379,22 +589,21 @@ HTML_PAGE = r"""<!doctype html>
             card.appendChild(el("div", { class: "row" }, [delBtn]));
           }
           list.appendChild(card);
-        });
+        }
         host.appendChild(list);
       }
 
-      host.appendChild(el("h3", { text: "Post History (" + STATE.history.length + ")", style: "margin-top:1.75rem;" }));
+      host.appendChild(el("h3", { style: "margin:1.75rem 0 .85rem;", text: "Post History (" + STATE.history.length + ")" }));
       if (!STATE.history.length) {
-        host.appendChild(el("div", { class: "card muted", text: "No completed posts logged yet." }));
+        host.appendChild(el("div", { class: "card muted", text: "No completed uploads logged yet." }));
       } else {
         const hGrid = el("div", { class: "grid" });
         for (const h of [...STATE.history].reverse().slice(0, 12)) {
-          const card = el("div", { class: "card" }, [
+          hGrid.appendChild(el("div", { class: "card" }, [
             el("strong", { text: h.id || "-" }),
             el("div", { class: "muted", text: (h.creator || "Unknown") + " · " + (h.topic || h.game || "") + (h.duration_sec ? " · " + h.duration_sec + "s" : "") }),
             el("div", { class: "muted", text: h.timestamp || "" }),
-          ]);
-          hGrid.appendChild(card);
+          ]));
         }
         host.appendChild(hGrid);
       }
@@ -403,10 +612,13 @@ HTML_PAGE = r"""<!doctype html>
     function renderStats() {
       const host = document.getElementById("tab-stats");
       host.textContent = "";
-      const topRow = el("div", { class: "row", style: "margin-bottom:1rem;" }, [
-        el("strong", { text: "YouTube Analytics v2 + Instagram Insights" }),
+      const topRow = el("div", { class: "row", style: "margin-bottom:1.1rem;" }, [
+        el("div", {}, [
+          el("strong", { style: "font-size:1rem;", text: "Retention & Engagement Intelligence" }),
+          el("div", { class: "muted", text: "Pulls 30-day YouTube Analytics v2 + Instagram Insights and computes empirical lift baselines." }),
+        ]),
       ]);
-      const fetchBtn = el("button", { text: "Fetch Live Stats Now" });
+      const fetchBtn = el("button", { class: "primary", text: "Fetch Live Stats" });
       fetchBtn.addEventListener("click", async () => {
         fetchBtn.disabled = true;
         fetchBtn.textContent = "Fetching...";
@@ -417,7 +629,7 @@ HTML_PAGE = r"""<!doctype html>
           showLog("Stats Error", err.message);
         } finally {
           fetchBtn.disabled = false;
-          fetchBtn.textContent = "Fetch Live Stats Now";
+          fetchBtn.textContent = "Fetch Live Stats";
         }
       });
       topRow.appendChild(fetchBtn);
@@ -425,70 +637,65 @@ HTML_PAGE = r"""<!doctype html>
 
       const s = STATE.stats_cache;
       if (!s) {
-        host.appendChild(el("div", { class: "card muted", text: "Click 'Fetch Live Stats Now' to pull live YouTube Analytics retention & Instagram Insights." }));
+        host.appendChild(el("div", { class: "card muted", text: "No live snapshot cached yet. Connect YouTube + Instagram, then click Fetch Live Stats." }));
         return;
       }
 
       const pb = s.adaptation_playbook || {};
       const base = pb.channel_baselines || {};
-      const kpis = el("div", { class: "kpis" }, [
+      host.appendChild(el("div", { class: "kpis" }, [
         el("div", { class: "kpi" }, [el("div", { class: "muted", text: "YT Avg Views" }), el("div", { class: "val", text: String(s.yt_avg_views_recent ?? "-") })]),
-        el("div", { class: "kpi" }, [el("div", { class: "muted", text: "YT Avg Retention" }), el("div", { class: "val", text: s.yt_avg_retention_pct != null ? s.yt_avg_retention_pct + "%" : "-" })]),
+        el("div", { class: "kpi" }, [el("div", { class: "muted", text: "YT Median Retention" }), el("div", { class: "val", text: base.median_yt_retention_pct != null ? base.median_yt_retention_pct + "%" : "-" })]),
         el("div", { class: "kpi" }, [el("div", { class: "muted", text: "IG Avg Views" }), el("div", { class: "val", text: String(s.ig_avg_views_recent ?? "-") })]),
-        el("div", { class: "kpi" }, [el("div", { class: "muted", text: "Target Duration" }), el("div", { class: "val", text: pb.target_duration_sec || "-" })]),
-      ]);
-      host.appendChild(kpis);
+        el("div", { class: "kpi" }, [el("div", { class: "muted", text: "Target Cut Length" }), el("div", { class: "val", text: pb.target_duration_sec || "-" })]),
+      ]));
 
       const card = el("div", { class: "card" }, [
-        el("strong", { text: "Detected Trends & Next-Clip Adaptation" }),
-        el("div", { class: "muted", text: "YT Analytics: " + s.yt_analytics_enabled + " · IG Insights: " + s.ig_insights_enabled + " · Median YT retention: " + (base.median_yt_retention_pct ?? "-") + "%" }),
+        el("div", { class: "row" }, [
+          el("strong", { text: "Adaptation Playbook" }),
+          el("div", { class: "pills" }, [
+            makePill("YT Analytics", s.yt_analytics_enabled ? "ok" : "warn"),
+            makePill("IG Insights", s.ig_insights_enabled ? "ok" : "warn"),
+          ]),
+        ]),
       ]);
-      for (const tr of (s.trends_detected || [])) {
-        card.appendChild(el("div", { text: "• " + tr }));
-      }
-      for (const ad of (pb.adaptation_rules_for_next_clip || [])) {
-        card.appendChild(el("div", { class: "muted", text: "→ " + ad }));
-      }
+      for (const tr of (s.trends_detected || [])) card.appendChild(el("div", { text: "• " + tr }));
+      for (const ad of (pb.adaptation_rules_for_next_clip || [])) card.appendChild(el("div", { class: "muted", text: "→ " + ad }));
       host.appendChild(card);
 
-      if ((s.matched_clip_performance || []).length) {
-        const mGrid = el("div", { class: "grid", style: "margin-top:1rem;" });
-        for (const m of s.matched_clip_performance.slice(0, 6)) {
-          mGrid.appendChild(el("div", { class: "card" }, [
-            el("div", { class: "row" }, [
-              el("strong", { text: m.id || "-" }),
-              el("span", { class: "pill ok", text: "score " + (m.composite_score ?? "-") }),
+      if ((s.duration_bucket_performance || []).length) {
+        const bWrap = el("div", { class: "card", style: "margin-top:1rem;" }, [el("strong", { text: "Duration Bucket Comparison" })]);
+        const maxSc = Math.max(1, ...s.duration_bucket_performance.map(x => x.weighted_composite_score || 0));
+        for (const d of s.duration_bucket_performance) {
+          const pct = Math.min(100, Math.round(((d.weighted_composite_score || 0) / maxSc) * 100));
+          bWrap.appendChild(el("div", {}, [
+            el("div", { class: "row muted" }, [
+              el("span", { text: d.duration_bucket + " (n=" + d.clips + ", " + d.confidence + " confidence)" }),
+              el("span", { text: "score " + d.weighted_composite_score + " · ret " + (d.avg_yt_retention_pct ?? "-") + "%" }),
             ]),
-            el("div", { class: "muted", text: (m.creator || "-") + " · " + (m.duration_bucket || "-") }),
-            el("div", { class: "muted", text: "YT views: " + m.yt_views + " (" + (m.yt_avg_view_pct ?? "-") + "% ret) · IG views: " + (m.ig_views ?? "-") + " · Saves+Shares: " + m.total_saves_plus_shares }),
+            el("div", { class: "bar-track" }, [el("div", { class: "bar-fill", style: "width:" + pct + "%" })]),
           ]));
         }
-        host.appendChild(mGrid);
+        host.appendChild(bWrap);
       }
     }
 
     function renderSetup() {
       const host = document.getElementById("tab-setup");
       host.textContent = "";
-      const c = STATE.checks;
-      const rows = [
-        [".env created", c.env_exists, "Run `clipforge init` to generate .env"],
-        ["Privacy site built (build/privacy_site/)", c.privacy_site_built, "Run `clipforge init --brand ... --email ...`"],
-        ["YouTube OAuth JSON & Token", c.youtube_secret && c.youtube_token, "Save secrets/client_secret.json and run `clipforge auth --reauth`"],
-        ["Instagram Graph API (" + c.ig_graph_version + ")", c.instagram_ready && c.ig_graph_version_ok, "Set IG_USER_ID, IG_ACCESS_TOKEN, and IG_GRAPH_VERSION=v27.0"],
-        ["Netlify Staging Env", c.netlify_ready, "Set NETLIFY_AUTH_TOKEN, NETLIFY_SITE_ID, NETLIFY_PUBLIC_BASE_URL"],
-        ["Host FFmpeg / Deno", c.host_ffmpeg && c.host_deno, "Install ffmpeg>=5.1 + deno OR run `docker compose up -d`"],
-      ];
-      const card = el("div", { class: "card" }, [
-        el("strong", { text: "Workspace: " + STATE.workspace }),
-      ]);
-      for (const [title, ok, hint] of rows) {
-        card.appendChild(el("div", { class: "row" }, [
-          el("span", { text: title }),
-          el("span", { class: "pill " + (ok ? "ok" : "warn"), text: ok ? "OK" : hint }),
+      const rows = computeSetupRows(STATE.checks);
+      const grid = el("div", { class: "grid" });
+      rows.forEach(([title, ok, cmd, desc], idx) => {
+        grid.appendChild(el("div", { class: "step-card" }, [
+          el("div", { class: "row" }, [
+            el("strong", { text: (idx + 1) + ". " + title }),
+            makePill(ok ? "Ready" : "Action Needed", ok ? "ok" : "warn"),
+          ]),
+          el("div", { class: "muted", text: desc }),
+          codeCopyRow(cmd),
         ]));
-      }
-      host.appendChild(card);
+      });
+      host.appendChild(grid);
     }
 
     async function refresh() {
@@ -500,9 +707,16 @@ HTML_PAGE = r"""<!doctype html>
       renderSetup();
     }
 
+    document.getElementById("btn-theme").addEventListener("click", () => {
+      document.documentElement.classList.toggle("dark");
+    });
     document.getElementById("btn-refresh").addEventListener("click", refresh);
     document.getElementById("btn-close-modal").addEventListener("click", () => document.getElementById("queue-modal").classList.remove("open"));
     document.getElementById("btn-close-log").addEventListener("click", () => document.getElementById("log-modal").classList.remove("open"));
+    document.getElementById("btn-close-lb").addEventListener("click", () => document.getElementById("lightbox-modal").classList.remove("open"));
+    document.getElementById("f-yt-title").addEventListener("input", (e) => {
+      document.getElementById("yt-len").textContent = e.target.value.length + " / 55";
+    });
 
     document.getElementById("queue-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -552,7 +766,7 @@ HTML_PAGE = r"""<!doctype html>
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "ClipForgeDashboard/1.0"
+    server_version = "ClipForgeDashboard/1.1"
 
     def log_message(self, format: str, *args) -> None:
         pass
