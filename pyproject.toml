@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clipforge"
+version = "0.2.0"
+description = "Open-source, agent-native 60fps vertical clipper, stats-first retention optimizer, and $0/mo YouTube Shorts + Instagram Reels auto-publisher."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "google-api-python-client>=2.140.0",
+    "google-auth-oauthlib>=1.2.1",
+    "google-auth-httplib2>=0.2.0",
+    "requests>=2.32.0",
+    "python-dotenv>=1.0.1",
+    "yt-dlp[default]>=2025.11.12",
+]
+
+[project.scripts]
+clipforge = "clipforge:main"
+
+[tool.setuptools]
+py-modules = ["clipforge", "auth_youtube", "scout_trends", "render_clip", "autopost"]

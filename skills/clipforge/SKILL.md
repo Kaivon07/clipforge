@@ -10,9 +10,15 @@ description: >-
 
 # ClipForge Agent Playbook
 
-Use this skill inside a ClipForge workspace to scout trends, cut smooth 1080x1920 vertical Shorts/Reels from official original sources, adapt creative choices from live performance stats, and auto-publish at **$0/month** API cost.
+Use this skill inside a ClipForge workspace — or when a non-coder asks you to *"install https://github.com/Kaivon07/clipforge"* — to set up the workspace cleanly, scout trends, cut smooth 1080x1920 vertical Shorts/Reels from official original sources, adapt creative choices from live performance stats, and auto-publish at **$0/month** API cost.
 
-For API & credential setup instructions, see [API & Hosting Setup Guide](./references/setup-apis.md).
+For AI-led non-coder onboarding steps see [`AGENTS.md`](../../AGENTS.md), and for exact API setup screens see [API & Hosting Setup Guide](./references/setup-apis.md).
+
+## 0. First-Time Setup (When User Has Not Initialized Yet)
+
+1. Run `./install.sh` (or `pip install -e .`) and `clipforge doctor` (`docker compose up -d --build` if Docker is available and host tools are missing).
+2. Ask the user in plain English (no code jargon): preset (`gaming` vs `podcast` vs custom creators), target platforms (`youtube`, `instagram`, or both), channel/brand name & email (for `build/privacy_site/`).
+3. Run `clipforge init --preset <gaming|podcast> --brand "<Name>" --email "<Email>" --non-interactive` and guide them through connecting YouTube, Instagram, and Netlify (`clipforge guide`).
 
 ## 1. Check Setup & Live Stats First
 

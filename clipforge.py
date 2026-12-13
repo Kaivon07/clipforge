@@ -26,12 +26,17 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-BASE_DIR = Path(__file__).resolve().parent
+PKG_DIR = Path(__file__).resolve().parent
+BASE_DIR = (
+    Path.cwd()
+    if (not (PKG_DIR / "presets").exists() or (Path.cwd() / ".env").exists() or (Path.cwd() / "creators.json").exists())
+    else PKG_DIR
+)
 VALID_PLATFORMS = {"youtube", "instagram"}
 
 
 def _run_module(script_name: str, extra_args: list[str]) -> int:
-    proc = subprocess.run([sys.executable, str(BASE_DIR / script_name), *extra_args])
+    proc = subprocess.run([sys.executable, str(PKG_DIR / script_name), *extra_args])
     return proc.returncode
 
 
@@ -148,11 +153,55 @@ def cmd_init(args: argparse.Namespace) -> int:
             (out_site_dir / html.name).write_text(txt)
         print(f"[init] Built privacy site in build/privacy_site/ for '{brand}' ({email}).")
 
-    print("\nNext steps:")
-    print("  1. Save Google OAuth Desktop client JSON to secrets/client_secret.json")
-    print("  2. Fill IG_USER_ID, IG_ACCESS_TOKEN, NETLIFY_* in .env")
-    print("  3. Run: python clipforge.py doctor")
-    print("  4. Run: python clipforge.py auth --reauth")
+    print("\nNext steps (run `clipforge guide` anytime for click-by-click instructions):")
+    print("  1. Connect Google / YouTube -> save OAuth JSON to secrets/client_secret.json")
+    print("  2. Connect Meta IG + Netlify -> paste tokens into .env")
+    print("  3. Run: clipforge doctor")
+    print("  4. Run: clipforge auth --reauth")
+    return 0
+
+
+def cmd_guide() -> int:
+    print(
+        """=== ClipForge Beginner Setup Walkthrough ===
+
+1) YOUTUBE SHORTS + RETENTION ANALYTICS (Free Google Cloud Project)
+   a. Go to https://console.cloud.google.com/ and create a new project.
+   b. In APIs & Services -> Library, enable:
+      - YouTube Data API v3
+      - YouTube Analytics API
+   c. Go to Google Auth Platform -> Audience:
+      - Choose External, then click "Publish app" (keeps tokens from expiring every 7 days).
+   d. Go to Google Auth Platform -> Data Access -> Add or remove scopes:
+      - https://www.googleapis.com/auth/youtube.upload
+      - https://www.googleapis.com/auth/youtube.readonly
+      - https://www.googleapis.com/auth/yt-analytics.readonly
+   e. Create an OAuth Client ID (Desktop app), download the JSON, and save it to:
+      secrets/client_secret.json
+   f. In YouTube Studio -> Settings -> Upload defaults -> Visibility, set "Public".
+   g. Run: clipforge auth --reauth
+
+2) INSTAGRAM REELS + INSIGHTS (Free Meta Business System User)
+   a. Make sure your Instagram is Professional (Creator/Business) and linked to a Facebook Page.
+   b. Go to https://business.facebook.com/settings/system-users -> create a System User.
+   c. Assign your Facebook Page + Meta App with Full access.
+   d. Click "Generate new token" (Expiration = Never) and check ALL 7 permissions:
+      instagram_content_publish, instagram_basic, instagram_manage_insights,
+      pages_show_list, instagram_manage_comments, business_management, pages_read_engagement
+   e. Put IG_USER_ID and IG_ACCESS_TOKEN in your .env file (keep IG_GRAPH_VERSION=v27.0).
+
+3) FREE PUBLIC VIDEO STAGING ON NETLIFY ($0/mo, 0 Deploy Credits)
+   a. Deploy the generated build/privacy_site/ folder to Netlify once as a production site
+      (so your privacy links work for Google and the site isn't locked private).
+   b. Put NETLIFY_AUTH_TOKEN, NETLIFY_SITE_ID, and NETLIFY_PUBLIC_BASE_URL in .env.
+   c. ClipForge stages temporary MP4s via 0-credit draft previews and auto-deletes them after posting.
+
+4) TEST EVERYTHING
+   clipforge doctor
+   clipforge publish --live-check
+   clipforge stats
+"""
+    )
     return 0
 
 
@@ -411,16 +460,17 @@ def cmd_queue_list() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="ClipForge CLI")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(description="ClipForge CLI — run without args for guided setup.")
+    sub = parser.add_subparsers(dest="command", required=False)
 
-    p_init = sub.add_parser("init", help="Initialize .env, creators.json preset, queue/history, and build/privacy_site/")
+    p_init = sub.add_parser("init", aliases=["setup"], help="Initialize .env, creators.json preset, queue/history, and build/privacy_site/")
     p_init.add_argument("--preset", choices=["gaming", "podcast"], default="gaming")
     p_init.add_argument("--brand", default="")
     p_init.add_argument("--email", default="")
     p_init.add_argument("--non-interactive", action="store_true")
     p_init.add_argument("--force", action="store_true")
 
+    sub.add_parser("guide", help="Print beginner-friendly click-by-click API & hosting setup instructions")
     sub.add_parser("doctor", help="Check local/Docker tools, FFmpeg version, Deno, IG version, and credentials")
     sub.add_parser("auth", add_help=False, help="Run YouTube Data + Analytics OAuth flow")
     sub.add_parser("scout", add_help=False, help="Run official-source trend scout + stats adaptation")
@@ -452,9 +502,29 @@ def main() -> int:
     sub.add_parser("publish", add_help=False, help="Publish next pending queue.json item to YouTube Shorts & Instagram Reels")
 
     args, unknown = parser.parse_known_args()
-    if args.command == "init":
+    if not args.command:
+        if not (BASE_DIR / ".env").exists():
+            print("Welcome to ClipForge! This workspace is not configured yet.\n")
+            print("Quick setup:")
+            print("  1. Run: clipforge init     (interactive preset & branding setup)")
+            print("  2. Run: clipforge guide    (click-by-click YouTube, Instagram & Netlify setup)")
+            print("  3. Run: clipforge doctor   (verify tools & credentials)\n")
+        parser.print_help()
+        return 0
+
+    if args.command in ("scout", "stats", "publish") and not (BASE_DIR / ".env").exists() and sys.stdin.isatty():
+        ans = input("ClipForge is not set up in this folder yet. Launch interactive setup now? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            wiz = argparse.Namespace(preset="gaming", preset_explicit=False, brand="", email="", non_interactive=False, force=False)
+            cmd_init(wiz)
+            cmd_guide()
+            return 0
+
+    if args.command in ("init", "setup"):
         args.preset_explicit = "--preset" in sys.argv
         return cmd_init(args)
+    if args.command == "guide":
+        return cmd_guide()
     if args.command == "doctor":
         return cmd_doctor(args)
     if args.command == "auth":

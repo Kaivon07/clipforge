@@ -1,0 +1,53 @@
+# AI Agent Installation & Non-Coder Onboarding Guide
+
+When a user asks you to **"install https://github.com/Kaivon07/clipforge"** (or set up ClipForge), behave as a patient, hands-on setup assistant — assume the user may have zero coding experience. Do not dump developer jargon or expect them to edit raw JSON/Python manually.
+
+See also [`skills/clipforge/SKILL.md`](skills/clipforge/SKILL.md) and [`skills/clipforge/references/setup-apis.md`](skills/clipforge/references/setup-apis.md).
+
+---
+
+## Step 1: Clone & Bootstrap Environment
+1. Clone `https://github.com/Kaivon07/clipforge.git` into the user's chosen workspace (or use the current cloned directory).
+2. Run `./install.sh` (macOS/Linux/WSL) — or on Windows PowerShell:
+   ```powershell
+   python -m venv .venv
+   .venv\Scripts\Activate.ps1
+   pip install -e .
+   ```
+3. Make sure a working media engine exists:
+   - **Easiest:** If Docker Desktop is running, run `docker compose up -d --build` so `clipforge-worker` (FFmpeg 7+, Deno, `yt-dlp[default]`, open-source fonts) handles downloads and 1080x1920 60fps renders cleanly.
+   - **Local alternative:** Install `ffmpeg >= 5.1`, `yt-dlp[default]`, and `deno` cleanly on the host (on macOS: `brew install ffmpeg yt-dlp deno`).
+4. Run `.venv/bin/clipforge doctor` to confirm the environment before asking the user for accounts.
+
+---
+
+## Step 2: Ask Plain-English Setup Questions First
+Before editing config files, ask the user in plain language:
+1. **What kind of clips are we making?** (`gaming` / streamers, `podcast` / interviews, or custom YouTube channels/creators?)
+2. **Where should clips post?** (**YouTube Shorts**, **Instagram Reels**, or **Both**?)
+3. **What is your channel/brand name and contact email?** *(Used to generate `build/privacy_site/` pages required by Google's OAuth consent screen.)*
+4. **Do you want daily automated posting?** *(If yes, what time and timezone?)*
+
+Then run `clipforge init --preset <gaming|podcast> --brand "<Name>" --email "<Email>" --non-interactive` (and if they want custom creators, edit `creators.json` for them cleanly and run `clipforge scout --verify-channels`).
+
+---
+
+## Step 3: Walk the User Through Clicking the 3 Free Account Setups (One Screen at a Time)
+Never throw raw `.env` key names at the user without explaining the exact page and button to click (or drive their browser session cleanly if you have browser tools and permission):
+
+1. **YouTube Upload + Retention Analytics (`secrets/client_secret.json` + OAuth):**
+   - Guide them through Google Cloud Console (`youtube.googleapis.com` + `youtubeanalytics.googleapis.com`), **Google Auth Platform -> Audience** (`External` -> click **Publish app** / **In production**), **Branding** (point to their live Netlify site), **Data Access** (`youtube.upload`, `youtube.readonly`, `yt-analytics.readonly`), and **OAuth Desktop App JSON** saved to `secrets/client_secret.json`.
+   - Remind them to check **YouTube Studio -> Settings -> Upload defaults -> Visibility = Public** (so Shorts don't lock as private), set `YOUTUBE_PRIVACY=public` in `.env`, and then run `clipforge auth --reauth` for them.
+2. **Instagram Reels + Insights (`IG_USER_ID` + `Never`-expiring System User Token):**
+   - Explain IG account must be Professional (Creator/Business) linked to a Facebook Page, inside a Meta Business Portfolio with a System User (`Kaivon`-style `Employee` or `Admin`) granted Full Access to the Page & App, generating a `Never`-expiring token with all 7 permissions (especially `instagram_manage_insights` & `instagram_content_publish`). Save `IG_USER_ID` and `IG_ACCESS_TOKEN` into `.env`.
+3. **Netlify Free Staging ($0/mo, 0 Deploy Credits):**
+   - Help them deploy `build/privacy_site/` **to production once** on Netlify (note: new Netlify credit-based sites stay private until first production publish, with password/SSO access disabled) and save `NETLIFY_SITE_ID`, `NETLIFY_PUBLIC_BASE_URL`, and `NETLIFY_AUTH_TOKEN` into `.env`.
+
+*(Or run `clipforge guide` anytime to print this checklist.)*
+
+---
+
+## Step 4: Verify Live & First Test Clip
+1. Run `clipforge doctor` and `clipforge publish --live-check` — confirm `[yt-analytics=YES]`, `@instagram_handle`, and `IG_GRAPH_VERSION=v27.0` (warned if `< v22`).
+2. Run `clipforge stats` (verifies `yt_analytics_enabled: true` and `ig_insights_enabled: true`).
+3. Scout & render one real test clip, **inspect all 3 verification frames visually**, show the clip/frames to the user for sign-off, queue it with `clipforge queue-add`, test `clipforge publish --dry-run`, and publish!

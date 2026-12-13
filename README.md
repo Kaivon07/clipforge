@@ -16,31 +16,43 @@ Built for creators, editors, and AI coding agents in the clipping industry who w
 
 ---
 
-## Quickstart
+## Zero-Coding 1-Prompt AI Setup (Fastest Way)
 
-### 1. Install dependencies
+Don't want to touch code or config files yourself? Open **Antigravity**, **Claude Code**, **Cursor**, or **Codex** and paste:
 
-**Requirements:** Python 3.10+, **FFmpeg >= 5.1** (needed for `-fps_mode`), and **yt-dlp[default] + Deno** (or use the bundled Docker worker).
+> **"Install https://github.com/Kaivon07/clipforge and guide me step-by-step through setting it up."**
+
+ClipForge includes root AI onboarding guides ([`AGENTS.md`](AGENTS.md), [`CLAUDE.md`](CLAUDE.md)) and an installable skill (`skills/clipforge/`), so your AI assistant will automatically run the installer, ask a few plain-English questions, create your config/privacy pages, and walk you click-by-click through connecting YouTube, Instagram, and Netlify.
+
+---
+
+## Quickstart (Manual Terminal)
+
+### 1. One-Command Bootstrap
+
+**Requirements:** Python 3.10+, **FFmpeg >= 5.1** (`-fps_mode`), and **yt-dlp[default] + Deno** (or Docker Desktop).
 
 ```bash
 git clone https://github.com/Kaivon07/clipforge.git
 cd clipforge
+./install.sh
+```
+
+Or install manually (macOS / Linux / WSL / Windows):
+
+```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -e .
+docker compose up -d             # optional: runs FFmpeg + Deno + yt-dlp in Docker
 ```
 
-Install `ffmpeg`, `yt-dlp`, and `deno` locally (e.g. `brew install ffmpeg yt-dlp deno` on macOS), **or** spin up the bundled Docker worker (`clipforge render`, `scout`, and `doctor` use it automatically when host `ffmpeg` isn't present):
+### 2. Guided Setup Wizard & Health Check
 
 ```bash
-docker compose up -d
-```
-
-### 2. Initialize your project & run `doctor`
-
-```bash
-python clipforge.py init --preset gaming   # or --preset podcast
-python clipforge.py doctor
+clipforge init                   # interactive wizard (or simply run: clipforge)
+clipforge guide                  # plain-English click-by-click API setup walkthrough
+clipforge doctor
 ```
 
 `init` creates:
