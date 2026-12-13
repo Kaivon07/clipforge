@@ -25,8 +25,9 @@ See also [`skills/clipforge/SKILL.md`](skills/clipforge/SKILL.md) and [`skills/c
 Before editing config files, ask the user in plain language:
 1. **What kind of clips are we making?** (`gaming` / streamers, `podcast` / interviews, or custom YouTube channels/creators?)
 2. **Where should clips post?** (**YouTube Shorts**, **Instagram Reels**, or **Both**?)
-3. **What is your channel/brand name and contact email?** *(Used to generate `build/privacy_site/` pages required by Google's OAuth consent screen.)*
-4. **Do you want daily automated posting?** *(If yes, what time and timezone?)*
+3. **If using Instagram:** Do you want to create a **dedicated System User restricted strictly to this single Page + App** *(Recommended for isolation)*, or **reuse one System User across multiple Pages/Apps** in your Meta Business Portfolio?
+4. **What is your channel/brand name and contact email?** *(Used to generate `build/privacy_site/` pages required by Google's OAuth consent screen.)*
+5. **Do you want daily automated posting?** *(If yes, what time and timezone?)*
 
 Then run `clipforge init --preset <gaming|podcast> --brand "<Name>" --email "<Email>" --non-interactive` (and if they want custom creators, edit `creators.json` for them cleanly and run `clipforge scout --verify-channels`).
 
@@ -39,7 +40,10 @@ Never throw raw `.env` key names at the user without explaining the exact page a
    - Guide them through Google Cloud Console (`youtube.googleapis.com` + `youtubeanalytics.googleapis.com`), **Google Auth Platform -> Audience** (`External` -> click **Publish app** / **In production**), **Branding** (point to their live Netlify site), **Data Access** (`youtube.upload`, `youtube.readonly`, `yt-analytics.readonly`), and **OAuth Desktop App JSON** saved to `secrets/client_secret.json`.
    - Remind them to check **YouTube Studio -> Settings -> Upload defaults -> Visibility = Public** (so Shorts don't lock as private), set `YOUTUBE_PRIVACY=public` in `.env`, and then run `clipforge auth --reauth` for them.
 2. **Instagram Reels + Insights (`IG_USER_ID` + `Never`-expiring System User Token):**
-   - Explain IG account must be Professional (Creator/Business) linked to a Facebook Page, inside a Meta Business Portfolio with a System User (`Employee` or `Admin`) granted Full Access **only to the single Page & App needed (least privilege — never assign unrelated pages or ad accounts)**, generating a `Never`-expiring token with all 7 permissions (especially `instagram_manage_insights` & `instagram_content_publish`). Save `IG_USER_ID` and `IG_ACCESS_TOKEN` into `.env`.
+   - Explain IG account must be Professional (Creator/Business) linked to a Facebook Page, inside a Meta Business Portfolio with a System User (`Employee` or `Admin`) granted Full Access to your Page & App. Ask the user to choose:
+     - **Option A (Strict Isolation / Recommended):** Assign the System User strictly to the single Facebook Page and single Meta App needed for this channel.
+     - **Option B (Shared Portfolio):** Assign or reuse the System User across multiple Pages/Apps in the same Meta Business Portfolio if managing multiple channels together.
+   - Generate a `Never`-expiring token with all 7 permissions (especially `instagram_manage_insights` & `instagram_content_publish`). Save `IG_USER_ID` and `IG_ACCESS_TOKEN` into `.env`.
 3. **Netlify Free Staging ($0/mo, 0 Deploy Credits):**
    - Help them deploy `build/privacy_site/` **to production once** on Netlify (note: new Netlify credit-based sites stay private until first production publish, with password/SSO access disabled) and save `NETLIFY_SITE_ID`, `NETLIFY_PUBLIC_BASE_URL`, and `NETLIFY_AUTH_TOKEN` into `.env`.
 

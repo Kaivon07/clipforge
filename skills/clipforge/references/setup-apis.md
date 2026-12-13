@@ -21,7 +21,9 @@
 ## 2. Instagram Graph API (`Never`-Expiring System User Token)
 
 1. Convert your Instagram account to **Professional (Creator or Business)** and link it to a Facebook Page inside your Meta Business Portfolio.
-2. In **Meta Business Settings -> Users -> System Users**, create a System User (`Employee` or `Admin`) and assign Full Access **exclusively to the single Facebook Page and single Meta App you need** (least privilege — leave all other business assets unassigned).
+2. In **Meta Business Settings -> Users -> System Users**, create a System User (`Employee` or `Admin`) and assign Full Access to both your **Facebook Page** and your **Meta App** (with Instagram Graph API added):
+   - **Option A (Strict Isolation):** Assign only this single Facebook Page and single Meta App to the System User.
+   - **Option B (Shared Portfolio):** Assign or reuse one System User across multiple Pages/Apps if you manage several channels under the same Business Portfolio.
 3. Click **Generate new token** with Expiration = **`Never`** and select all 7 permissions:
    - `instagram_content_publish`
    - `instagram_basic`

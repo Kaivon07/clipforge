@@ -184,7 +184,9 @@ def cmd_guide() -> int:
 2) INSTAGRAM REELS + INSIGHTS (Free Meta Business System User)
    a. Make sure your Instagram is Professional (Creator/Business) and linked to a Facebook Page.
    b. Go to https://business.facebook.com/settings/system-users -> create a System User.
-   c. Assign your Facebook Page + Meta App with Full access.
+   c. Assign your Facebook Page + Meta App with Full access:
+      - Option A (Recommended isolation): assign strictly this 1 Page + 1 App.
+      - Option B (Shared portfolio): assign multiple Pages/Apps if managing multiple channels.
    d. Click "Generate new token" (Expiration = Never) and check ALL 7 permissions:
       instagram_content_publish, instagram_basic, instagram_manage_insights,
       pages_show_list, instagram_manage_comments, business_management, pages_read_engagement
