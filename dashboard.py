@@ -187,13 +187,13 @@ HTML_PAGE = r"""<!doctype html>
       -webkit-font-smoothing: antialiased;
     }
     .shell { display: grid; grid-template-columns: 256px 1fr; min-height: 100vh; }
-    @media (max-width: 900px) { .shell { grid-template-columns: 1fr; } .sidebar { display: none; } }
 
     .sidebar {
       background: var(--sidebar); border-right: 1px solid var(--border);
       padding: 1.25rem 1rem; display: flex; flex-direction: column; gap: 1.25rem;
       position: sticky; top: 0; height: 100vh;
     }
+    @media (max-width: 900px) { .shell { grid-template-columns: 1fr; } .sidebar { display: none; } }
     .logo { display: flex; align-items: center; gap: .7rem; padding: .25rem .4rem; font-weight: 700; font-size: 1.08rem; letter-spacing: -0.02em; }
     .logo-mark {
       width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(135deg, var(--brand), #fb923c);
