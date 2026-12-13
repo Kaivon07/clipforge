@@ -476,6 +476,8 @@ def main() -> int:
     sub.add_parser("doctor", help="Check local/Docker tools, FFmpeg version, Deno, IG version, and credentials")
     sub.add_parser("auth", add_help=False, help="Run YouTube Data + Analytics OAuth flow")
     sub.add_parser("scout", add_help=False, help="Run official-source trend scout + stats adaptation")
+    sub.add_parser("discover", add_help=False, help="Discover rising Twitch/YouTube creators & update creators_db.json")
+    sub.add_parser("pipeline", add_help=False, help="End-to-end scout -> multi-signal highlight -> render -> queue pipeline")
     sub.add_parser("render", add_help=False, help="Render 1080x1920 60fps vertical Short/Reel (local or Docker worker)")
 
     p_qa = sub.add_parser("queue-add", help="Validate and add a clip entry to queue.json")
@@ -535,6 +537,10 @@ def main() -> int:
         return _run_module("auth_youtube.py", unknown)
     if args.command == "scout":
         return _run_module("scout_trends.py", unknown)
+    if args.command == "discover":
+        return _run_module("scout_trends.py", ["--discover", *unknown])
+    if args.command == "pipeline":
+        return _run_module("pipeline.py", unknown)
     if args.command == "render":
         return cmd_render(unknown)
     if args.command == "queue-add":

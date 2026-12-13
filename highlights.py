@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+Multi-Signal Highlight Detection Fusion & Analytics Breakdown Helpers.
+
+Combines up to 4 independent retention signals without running heavy local ML:
+  1. YouTube "Most Replayed" heatmap spikes (crowd replay curve)
+  2. Live-chat replay burst velocity + hype emote density (.live_chat.json)
+  3. Transcript setup->payoff retention scoring (.en.json3)
+  4. Local FFmpeg audio RMS reaction spikes (optional local media)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import statistics
+from collections import defaultdict
+from pathlib import Path
+from typing import Callable
+
+CHAT_REACTION_RE = re.compile(
+    r"\b(w|l|kekw|omegalul|lul|lulw|pog|poggers|clip|clipped|insane|clutch|no way|omg|bro|lol|cooked|what|crazy|gg)\b",
+    re.I,
+)
+
+
+def _overlaps_used(start_s: float, end_s: float, used_segments: list[list[float]] | None) -> bool:
+    for seg in used_segments or []:
+        if len(seg) >= 2 and max(start_s, float(seg[0])) < min(end_s, float(seg[1])):
+            return True
+    return False
+
+
+def extract_heatmap_peaks(
+    heatmap: list[dict] | None,
+    used_segments: list[list[float]] | None = None,
+    window_sec: float = 20.0,
+) -> list[dict]:
+    """Rank YouTube 'Most Replayed' heatmap segments into target clip windows."""
+    if not heatmap:
+        return []
+    win = max(10.0, float(window_sec))
+    scored: list[dict] = []
+    for entry in heatmap:
+        val = float(entry.get("value") or 0.0)
+        if val < 0.25:
+            continue
+        seg_s = float(entry.get("start_time") or 0.0)
+        seg_e = float(entry.get("end_time") or (seg_s + 5.0))
+        mid = (seg_s + seg_e) / 2.0
+        # Center clip window slightly earlier so viewer gets setup before peak
+        clip_s = max(0.0, round(mid - win * 0.6, 1))
+        clip_e = round(clip_s + win, 1)
+        if _overlaps_used(clip_s, clip_e, used_segments):
+            continue
+        scored.append({
+            "start_sec": int(round(clip_s)),
+            "end_sec": int(round(clip_e)),
+            "duration_sec": round(win, 1),
+            "replay_value": round(val, 3),
+            "score": round(min(100.0, val * 100.0), 1),
+        })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    top: list[dict] = []
+    for cand in scored:
+        if all(abs(cand["start_sec"] - p["start_sec"]) >= 20 for p in top):
+            top.append(cand)
+        if len(top) >= 5:
+            break
+    return top
+
+
+def score_live_chat_bursts(
+    raw_chat_text: str,
+    used_segments: list[list[float]] | None = None,
+    window_sec: float = 20.0,
+) -> list[dict]:
+    """Detect audience chat velocity bursts + reaction emotes in .live_chat.json NDJSON."""
+    if not raw_chat_text or not raw_chat_text.strip():
+        return []
+
+    bins: dict[int, int] = defaultdict(int)
+    emote_bins: dict[int, int] = defaultdict(int)
+    max_sec = 0
+
+    for line in raw_chat_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        action = obj.get("replayChatItemAction") or {}
+        offset_ms = action.get("videoOffsetTimeMsec")
+        if offset_ms is None:
+            continue
+        try:
+            sec = max(0, int(int(offset_ms) // 1000))
+        except Exception:
+            continue
+        max_sec = max(max_sec, sec)
+        bins[sec] += 1
+
+        msg_text = ""
+        for sub in action.get("actions") or []:
+            renderer = ((sub.get("addChatItemAction") or {}).get("item") or {}).get("liveChatTextMessageRenderer") or {}
+            runs = (renderer.get("message") or {}).get("runs") or []
+            if runs:
+                msg_text = " ".join(str(r.get("text") or r.get("emoji", {}).get("shortcuts", [""])[0] or "") for r in runs)
+                break
+        if msg_text and CHAT_REACTION_RE.search(msg_text):
+            emote_bins[sec] += len(CHAT_REACTION_RE.findall(msg_text))
+
+    if max_sec < 10 or not bins:
+        return []
+
+    dense = [bins.get(s, 0) for s in range(max_sec + 1)]
+    non_zero = [c for c in dense if c > 0]
+    med_rate = statistics.median(non_zero) if non_zero else 1.0
+    med_rate = max(0.5, float(med_rate))
+
+    w_len = max(8, int(round(window_sec)))
+    scored: list[dict] = []
+    for s in range(0, max(1, max_sec - w_len + 1), 5):
+        if _overlaps_used(float(s), float(s + w_len), used_segments):
+            continue
+        msg_count = sum(bins.get(t, 0) for t in range(s, s + w_len))
+        if msg_count < 5:
+            continue
+        react_hits = sum(emote_bins.get(t, 0) for t in range(s, s + w_len))
+        rate = msg_count / float(w_len)
+        vel_ratio = round(rate / med_rate, 2)
+        if vel_ratio < 1.6 and react_hits < 3:
+            continue
+        score = round(min(100.0, vel_ratio * 22.0 + react_hits * 4.5 + min(20.0, msg_count * 0.5)), 1)
+        scored.append({
+            "start_sec": s,
+            "end_sec": s + w_len,
+            "duration_sec": float(w_len),
+            "msg_count": msg_count,
+            "reaction_hits": react_hits,
+            "velocity_ratio": vel_ratio,
+            "score": score,
+        })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    top: list[dict] = []
+    for cand in scored:
+        if all(abs(cand["start_sec"] - p["start_sec"]) >= 20 for p in top):
+            top.append(cand)
+        if len(top) >= 5:
+            break
+    return top
+
+
+def fuse_highlight_signals(
+    heatmap_peaks: list[dict] | None = None,
+    chat_peaks: list[dict] | None = None,
+    transcript_peaks: list[dict] | None = None,
+    audio_peaks: list[dict] | None = None,
+    window_sec: float = 20.0,
+) -> list[dict]:
+    """Cluster nearby signal peaks and boost windows confirmed by 2+ independent signals."""
+    pool: list[tuple[str, dict]] = []
+    for item in heatmap_peaks or []:
+        pool.append(("heatmap", item))
+    for item in chat_peaks or []:
+        pool.append(("live_chat", item))
+    for item in transcript_peaks or []:
+        pool.append(("transcript", item))
+    for item in audio_peaks or []:
+        pool.append(("audio", item))
+
+    if not pool:
+        return []
+
+    # Sort best individual signal candidates first, then cluster within +-12s
+    pool.sort(key=lambda pair: float(pair[1].get("score") or 0.0), reverse=True)
+    clusters: list[dict] = []
+
+    for sig_name, cand in pool:
+        cs = int(cand.get("start_sec") or 0)
+        ce = int(cand.get("end_sec") or (cs + int(round(window_sec))))
+        cscore = float(cand.get("score") or 0.0)
+        placed = False
+        for cl in clusters:
+            if abs(cs - cl["start_sec"]) <= 12:
+                if sig_name not in cl["signals_matched"]:
+                    cl["signals_matched"].append(sig_name)
+                    cl["raw_scores"][sig_name] = round(cscore, 1)
+                if sig_name == "transcript" and cand.get("snippet"):
+                    cl["snippet"] = cand["snippet"]
+                    cl["start_sec"] = cs  # prefer pause-aligned speech boundaries
+                    cl["end_sec"] = ce
+                elif sig_name == "heatmap" and "transcript" not in cl["signals_matched"]:
+                    cl["start_sec"] = cs
+                    cl["end_sec"] = ce
+                placed = True
+                break
+        if not placed:
+            clusters.append({
+                "start_sec": cs,
+                "end_sec": ce,
+                "duration_sec": round(float(ce - cs), 1),
+                "signals_matched": [sig_name],
+                "raw_scores": {sig_name: round(cscore, 1)},
+                "snippet": cand.get("snippet", ""),
+            })
+
+    for cl in clusters:
+        base_avg = sum(cl["raw_scores"].values()) / max(1, len(cl["raw_scores"]))
+        agreement_bonus = (len(cl["signals_matched"]) - 1) * 18.0
+        cl["signal_agreement_count"] = len(cl["signals_matched"])
+        cl["score"] = round(base_avg + agreement_bonus, 1)
+
+    clusters.sort(key=lambda x: (x["signal_agreement_count"], x["score"]), reverse=True)
+    return clusters[:8]
+
+
+def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic") -> dict:
+    """Compare hook styles, games/topics, and YouTube vs Instagram split lift."""
+    hook_groups: dict[str, list[dict]] = {
+        "question_hook": [],
+        "number_or_stat_hook": [],
+        "exclamation_or_caps_hook": [],
+        "no_hook_text": [],
+    }
+    topic_split: dict[str, list[dict]] = defaultdict(list)
+
+    yt_wins = 0
+    ig_wins = 0
+    both_measured = 0
+
+    for m in matched_clips:
+        h1 = (m.get("hook1") or "").strip()
+        yt_t = (m.get("yt_title") or "").strip()
+        probe_t = h1 or yt_t
+        if not h1:
+            hook_groups["no_hook_text"].append(m)
+        elif "?" in probe_t:
+            hook_groups["question_hook"].append(m)
+        elif re.search(r"\d", probe_t):
+            hook_groups["number_or_stat_hook"].append(m)
+        else:
+            hook_groups["exclamation_or_caps_hook"].append(m)
+
+        t_name = (m.get(topic_field) or "General").strip() or "General"
+        topic_split[t_name].append(m)
+
+        yv = m.get("yt_views") or 0
+        iv = m.get("ig_views")
+        if iv is not None and (yv > 0 or iv > 0):
+            both_measured += 1
+            if iv > yv:
+                ig_wins += 1
+            elif yv > iv:
+                yt_wins += 1
+
+    def _agg_rows(rows: list[dict]) -> dict:
+        if not rows:
+            return {"clips": 0, "avg_yt_views": None, "avg_ig_views": None, "avg_yt_retention_pct": None, "avg_composite_score": None}
+        rets = [r["yt_avg_view_pct"] for r in rows if r.get("yt_avg_view_pct") is not None]
+        igs = [r["ig_views"] for r in rows if r.get("ig_views") is not None]
+        return {
+            "clips": len(rows),
+            "avg_yt_views": round(sum(r["yt_views"] for r in rows) / len(rows), 1),
+            "avg_ig_views": round(sum(igs) / len(igs), 1) if igs else None,
+            "avg_yt_retention_pct": round(sum(rets) / len(rets), 1) if rets else None,
+            "avg_composite_score": round(sum(r["composite_score"] for r in rows) / len(rows), 1),
+        }
+
+    hook_style_performance = {k: _agg_rows(v) for k, v in hook_groups.items()}
+
+    game_comparison = []
+    for t_name, rows in topic_split.items():
+        stats = _agg_rows(rows)
+        y_avg = stats["avg_yt_views"] or 0.0
+        i_avg = stats["avg_ig_views"] or 0.0
+        winner = "tie" if abs(y_avg - i_avg) < 1.0 else ("instagram" if i_avg > y_avg else "youtube")
+        game_comparison.append({
+            topic_field: t_name,
+            **stats,
+            "total_saves_plus_shares": sum(r.get("total_saves_plus_shares") or 0 for r in rows),
+            "winning_platform": winner,
+        })
+    game_comparison.sort(key=lambda x: (x["avg_composite_score"] or 0.0, x["total_saves_plus_shares"]), reverse=True)
+
+    platform_split = {
+        "both_platforms_measured_clips": both_measured,
+        "youtube_led_clips": yt_wins,
+        "instagram_led_clips": ig_wins,
+    }
+    return {
+        "hook_style_performance": hook_style_performance,
+        "platform_split_performance": platform_split,
+        "game_or_topic_comparison": game_comparison,
+    }

@@ -116,6 +116,19 @@ def _collect_state(base_dir: Path) -> dict:
         except Exception:
             stats_cached = None
 
+    creators_db_path = base_dir / "creators_db.json"
+    creators_db = []
+    if creators_db_path.exists():
+        try:
+            cdb = json.loads(creators_db_path.read_text())
+            creators_db = sorted(
+                (cdb.get("creators") or {}).values(),
+                key=lambda x: (float(x.get("avg_yt_views") or 0) + float(x.get("avg_ig_views") or 0), float(x.get("discovery_score") or 0)),
+                reverse=True,
+            )[:12]
+        except Exception:
+            creators_db = []
+
     yt_secret = base_dir / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json")
     yt_token = base_dir / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json")
     ig_ver = os.getenv("IG_GRAPH_VERSION", "v27.0").strip()
@@ -150,6 +163,7 @@ def _collect_state(base_dir: Path) -> dict:
         "history": hist_items,
         "checks": checks,
         "stats_cache": stats_cached,
+        "creators_db": creators_db,
     }
 
 
@@ -677,6 +691,29 @@ HTML_PAGE = r"""<!doctype html>
           ]));
         }
         host.appendChild(bWrap);
+      }
+
+      if ((s.game_performance || []).length) {
+        const gWrap = el("div", { class: "card", style: "margin-top:1rem;" }, [el("strong", { text: "Topic / Game & IG vs YT Split" })]);
+        for (const g of s.game_performance.slice(0, 8)) {
+          const label = g.game || g.topic || "General";
+          gWrap.appendChild(el("div", { class: "row muted" }, [
+            el("span", { text: label + " (n=" + g.clips + ") · winner: " + (g.winning_platform || "-") }),
+            el("span", { text: "YT avg " + (g.avg_yt_views ?? 0) + " · IG avg " + (g.avg_ig_views ?? "-") + " · saves+shares " + (g.total_saves_plus_shares ?? 0) }),
+          ]));
+        }
+        host.appendChild(gWrap);
+      }
+
+      if ((STATE.creators_db || []).length) {
+        const cWrap = el("div", { class: "card", style: "margin-top:1rem;" }, [el("strong", { text: "Creator Discovery DB (" + STATE.creators_db.length + " tracked)" })]);
+        for (const c of STATE.creators_db) {
+          cWrap.appendChild(el("div", { class: "row muted" }, [
+            el("span", { text: c.creator + " [" + (c.tier || "watchlist") + "]" }),
+            el("span", { text: "perm: " + (c.permission_status || "official_feed") + " · score " + (c.discovery_score ?? "-") }),
+          ]));
+        }
+        host.appendChild(cWrap);
       }
     }
 

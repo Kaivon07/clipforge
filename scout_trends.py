@@ -27,6 +27,9 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
+import discovery
+import highlights
+
 BASE_DIR = Path(__file__).resolve().parent
 HIST_PATH = BASE_DIR / "post_history.json"
 QUEUE_PATH = BASE_DIR / "queue.json"
@@ -459,6 +462,107 @@ def find_transcript_peaks(
 
     top = score_transcript_windows(words, blocked, preset, window_sec=win_sec)
     return {"video_url": video_url, "used_segments": blocked, "scoring_model": "multi_signal_v2", "top_peaks": top}
+
+
+def find_multi_signal_highlights(
+    video_url: str,
+    used_segments: dict[str, list[list[float]]],
+    preset: dict,
+    media_path: str = "",
+    window_sec: float | None = None,
+) -> dict:
+    """
+    Fuse YouTube 'Most Replayed' heatmap + live-chat bursts + transcript retention
+    + optional FFmpeg RMS audio spikes into multi-signal highlight candidates.
+    """
+    if len(video_url) == 11 and "/" not in video_url:
+        video_url = f"https://www.youtube.com/watch?v={video_url}"
+    vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
+    vid_id = vid_match.group(1) if vid_match else ""
+    blocked = used_segments.get(vid_id, [])
+    win_sec = float(window_sec or preset.get("transcript_peak_window_sec") or 20.0)
+
+    mode, container = resolve_worker_mode()
+    meta: dict = {}
+    subs_raw = "{}"
+    chat_raw = ""
+    if mode == "docker":
+        worker_py = (
+            "import json, subprocess, sys; from pathlib import Path; url = sys.argv[1]; "
+            "p = subprocess.run(['yt-dlp','-J','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs','en,live_chat','-o','/tmp/cfms',url], capture_output=True, text=True); "
+            "sf = Path('/tmp/cfms.en.json3'); cf = Path('/tmp/cfms.live_chat.json'); "
+            "print(json.dumps({'meta': json.loads(p.stdout or '{}'), 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf.exists() else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''})); "
+            "sf.unlink(missing_ok=True); cf.unlink(missing_ok=True)"
+        )
+        bundle = json.loads(subprocess.check_output(["docker", "exec", container, "python3", "-c", worker_py, video_url], text=True, timeout=90) or "{}")
+        meta = bundle.get("meta") or {}
+        subs_raw = bundle.get("subs") or "{}"
+        chat_raw = bundle.get("chat") or ""
+    else:
+        ytdlp_bin = shutil.which("yt-dlp")
+        base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
+        tmp_base = Path(tempfile.gettempdir()) / f"cfms_{vid_id or 'local'}"
+        proc = subprocess.run(
+            [*base_cmd, "-J", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", "en,live_chat", "-o", str(tmp_base), video_url],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        try:
+            meta = json.loads(proc.stdout or "{}")
+        except Exception:
+            meta = {}
+        sub_file = Path(f"{tmp_base}.en.json3")
+        chat_file = Path(f"{tmp_base}.live_chat.json")
+        subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file.exists() else "{}"
+        chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""
+        sub_file.unlink(missing_ok=True)
+        chat_file.unlink(missing_ok=True)
+
+    heatmap_peaks = highlights.extract_heatmap_peaks(meta.get("heatmap"), used_segments=blocked, window_sec=win_sec)
+    chat_peaks = highlights.score_live_chat_bursts(chat_raw, used_segments=blocked, window_sec=win_sec)
+
+    words: list[tuple[float, str]] = []
+    for ev in json.loads(subs_raw or "{}").get("events", []):
+        t0, segs = ev.get("tStartMs"), ev.get("segs")
+        if t0 is None or not segs:
+            continue
+        for seg in segs:
+            txt = seg.get("utf8", "").replace("\n", " ").strip()
+            if not txt or (txt.startswith("[") and txt.endswith("]")):
+                continue
+            words.append(((t0 + (seg.get("tOffsetMs") or 0)) / 1000.0, txt))
+    transcript_peaks = score_transcript_windows(words, blocked, preset, window_sec=win_sec) if words else []
+
+    audio_peaks: list[dict] = []
+    if media_path and Path(media_path).exists():
+        audio_res = find_audio_peaks(media_path, preset=preset, window_sec=win_sec)
+        audio_peaks = audio_res.get("top_audio_peaks", [])
+
+    fused = highlights.fuse_highlight_signals(
+        heatmap_peaks=heatmap_peaks,
+        chat_peaks=chat_peaks,
+        transcript_peaks=transcript_peaks,
+        audio_peaks=audio_peaks,
+        window_sec=win_sec,
+    )
+    return {
+        "video_url": video_url,
+        "title": meta.get("title", ""),
+        "channel": meta.get("channel") or meta.get("uploader") or "",
+        "channel_id": meta.get("channel_id") or "",
+        "duration": meta.get("duration") or 0,
+        "used_segments": blocked,
+        "scoring_model": "multi_signal_v3",
+        "signals_available": [
+            name for name, arr in (("heatmap", heatmap_peaks), ("live_chat", chat_peaks), ("transcript", transcript_peaks), ("audio", audio_peaks)) if arr
+        ],
+        "fused_highlights": fused,
+        "heatmap_peaks": heatmap_peaks,
+        "live_chat_bursts": chat_peaks,
+        "transcript_peaks": transcript_peaks,
+        "audio_peaks": audio_peaks,
+    }
 
 
 def _infer_creator(text: str, channels: list[dict]) -> str:
@@ -947,6 +1051,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         trends_detected.append(f"IG Reels average {avg_ig_views} views across {len(ig_with_views)} clips; aim to lift DM shares & saves.")
         adaptations.append("Write IG captions specifically for DM shares/saves paired with stronger opening frame contrast.")
 
+    extra_analytics = highlights.compute_extra_analytics(matched_clips, topic_field=topic_field)
+
     adaptation_playbook = {
         "target_duration_sec": target_duration,
         "channel_baselines": {
@@ -955,6 +1061,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             "avg_ig_views": avg_ig_views,
         },
         "pattern_correlations": pattern_correlations,
+        "hook_style_performance": extra_analytics["hook_style_performance"],
+        "platform_split_performance": extra_analytics["platform_split_performance"],
         "eligible_creators_not_in_last_3": eligible_creators,
         "recommended_creators_priority": [
             c["creator"] for c in creator_rank if c["creator"] in eligible_creators
@@ -963,7 +1071,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         "adaptation_rules_for_next_clip": adaptations,
     }
 
-    return {
+    result = {
         "niche": preset.get("niche", "custom"),
         "yt_analytics_enabled": yt_analytics_enabled,
         "yt_analytics_error": yt_analytics_error,
@@ -975,6 +1083,9 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         "ig_avg_views_recent": avg_ig_views,
         "top_creators_ranked": creator_rank,
         "top_topics_ranked": topic_rank,
+        "game_performance": extra_analytics["game_or_topic_comparison"],
+        "hook_style_performance": extra_analytics["hook_style_performance"],
+        "platform_split_performance": extra_analytics["platform_split_performance"],
         "duration_bucket_performance": duration_perf,
         "render_mode_performance": mode_perf,
         "matched_clip_performance": sorted(
@@ -993,6 +1104,13 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             + (" ".join(adaptations[:2]) if adaptations else "Bias toward high-save/high-share/high-retention clips while rotating creators daily.")
         ),
     }
+    try:
+        db = discovery.load_creator_db(BASE_DIR, seed_channels=channels)
+        discovery.sync_creator_performance(db, result, hist)
+        discovery.save_creator_db(BASE_DIR, db)
+    except Exception:
+        pass
+    return result
 
 
 def main() -> int:
@@ -1000,6 +1118,9 @@ def main() -> int:
     parser.add_argument("--preset", default="", help="Preset name ('gaming', 'podcast') or path to custom preset JSON")
     parser.add_argument("--feed-url", help="Inspect a specific official creator YouTube /videos|/streams or Twitch /videos URL")
     parser.add_argument("--transcript-peaks", help="Score multi-signal retention windows in an official YouTube video")
+    parser.add_argument("--multi-signal", help="Fuse YouTube heatmap, live-chat bursts, transcript & optional --media audio peaks")
+    parser.add_argument("--media", default="", help="Optional local media file path for audio RMS fusion with --multi-signal")
+    parser.add_argument("--discover", action="store_true", help="Discover rising Twitch/YouTube creators & clips and update creators_db.json")
     parser.add_argument("--audio-peaks", help="Score FFmpeg RMS loudness/reaction peaks in a local video/audio file")
     parser.add_argument("--verify-channels", action="store_true", help="Verify preset official_channels return matching YouTube channel IDs")
     parser.add_argument("--performance-stats", action="store_true", help="Fetch live YouTube Data+Analytics & IG Insights stats")
@@ -1033,6 +1154,17 @@ def main() -> int:
 
     if args.performance_stats:
         print(json.dumps(fetch_own_performance_feedback(hist, preset=preset), indent=2))
+        return 0
+
+    if args.discover:
+        perf = fetch_own_performance_feedback(hist, preset=preset)
+        q_strs = [q[1] for q in preset.get("discovery_queries", []) if len(q) >= 2]
+        res = discovery.run_discovery_cycle(BASE_DIR, seed_channels=channels, queries=q_strs, perf_feedback=perf, hist=hist)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.multi_signal:
+        print(json.dumps(find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media), indent=2))
         return 0
 
     if args.transcript_peaks:

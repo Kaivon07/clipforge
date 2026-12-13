@@ -25,6 +25,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY render_clip.py /app/render_clip.py
+COPY crop_profiles.json /app/crop_profiles.json
 
 RUN mkdir -p /app/assets /app/clips /tmp/clipforge_verify
 

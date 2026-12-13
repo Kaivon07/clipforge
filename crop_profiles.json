@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "description": "Per-creator & default layout presets using resolution-independent iw/ih FFmpeg crop expressions.",
+  "defaults": {
+    "split_cam_top_left": {
+      "mode": "split_cam",
+      "cam_height": 760,
+      "cam_crop": "crop=iw*0.26:ih*0.30:iw*0.02:ih*0.03",
+      "crop": "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03"
+    },
+    "split_cam_bottom_left": {
+      "mode": "split_cam",
+      "cam_height": 760,
+      "cam_crop": "crop=iw*0.25:ih*0.28:iw*0.02:ih*0.68",
+      "crop": "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03"
+    },
+    "split_cam_top_right": {
+      "mode": "split_cam",
+      "cam_height": 760,
+      "cam_crop": "crop=iw*0.26:ih*0.30:iw*0.72:ih*0.03",
+      "crop": "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03"
+    },
+    "blur_card_gameplay": {
+      "mode": "blur_card",
+      "cam_height": 760,
+      "cam_crop": "",
+      "crop": "crop=iw*0.86:ih*0.94:iw*0.07:ih*0.03"
+    },
+    "podcast_wide": {
+      "mode": "blur_card",
+      "cam_height": 960,
+      "cam_crop": "",
+      "crop": "crop=iw*0.62:ih*0.92:iw*0.19:ih*0.04"
+    }
+  },
+  "creators": {
+    "CaseOh": {"profile": "split_cam_top_left", "note": "Top-left facecam over fullscreen gameplay"},
+    "Jynxzi": {"profile": "split_cam_top_left", "note": "Top-left facecam over Siege gameplay"},
+    "JasonTheWeen": {"profile": "split_cam_top_left", "note": "Check IRL vs desktop cam before render"},
+    "PlaqueBoyMax": {"profile": "split_cam_top_left", "note": "Check IRL vs desktop cam before render"},
+    "Shroud": {"profile": "split_cam_top_left", "note": "Compact top-left / mid-left cam"},
+    "xQc": {"profile": "split_cam_bottom_left", "note": "Typically bottom-left overlay cam"},
+    "Sketch": {"profile": "split_cam_top_left", "note": "Top-left cam over gameplay"},
+    "Kai Cenat": {"profile": "blur_card_gameplay", "note": "Full-frame IRL/desktop room cam"},
+    "IShowSpeed": {"profile": "blur_card_gameplay", "note": "Full-frame camera / desktop mix"},
+    "Marvel Rivals": {"profile": "blur_card_gameplay"},
+    "VALORANT": {"profile": "blur_card_gameplay"},
+    "Fortnite": {"profile": "blur_card_gameplay"},
+    "Minecraft": {"profile": "blur_card_gameplay"},
+    "PlayStation": {"profile": "blur_card_gameplay"},
+    "Rockstar Games": {"profile": "blur_card_gameplay"}
+  }
+}

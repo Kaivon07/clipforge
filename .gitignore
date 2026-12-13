@@ -2,6 +2,7 @@
 .env
 secrets/
 creators.json
+creators_db.json
 post_history.json
 queue.json
 assets/

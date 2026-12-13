@@ -20,6 +20,149 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+BUILTIN_CROP_DEFAULTS = {
+    "split_cam_top_left": {
+        "mode": "split_cam",
+        "cam_height": 760,
+        "cam_crop": "crop=iw*0.26:ih*0.30:iw*0.02:ih*0.03",
+        "crop": "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03",
+    },
+    "blur_card_gameplay": {
+        "mode": "blur_card",
+        "cam_height": 760,
+        "cam_crop": "",
+        "crop": "crop=iw*0.86:ih*0.94:iw*0.07:ih*0.03",
+    },
+}
+
+
+def load_crop_profile(name: str, profiles_file: str = "") -> dict:
+    """Resolve creator or layout profile from crop_profiles.json (with built-in fallback)."""
+    if not name:
+        return {}
+    candidates = [Path(profiles_file)] if profiles_file else []
+    candidates.append(Path(__file__).resolve().parent / "crop_profiles.json")
+    data: dict = {}
+    for cand in candidates:
+        if cand and cand.exists():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                pass
+    defaults = data.get("defaults") or BUILTIN_CROP_DEFAULTS
+    creators = data.get("creators") or {}
+    low = name.strip().lower()
+    for c_key, c_cfg in creators.items():
+        if c_key.lower() == low:
+            prof_name = c_cfg.get("profile", "")
+            base = dict(defaults.get(prof_name, {}))
+            base.update({k: v for k, v in c_cfg.items() if k in ("mode", "cam_height", "cam_crop", "crop")})
+            return base
+    for d_key, d_cfg in defaults.items():
+        if d_key.lower() == low:
+            return dict(d_cfg)
+    return {}
+
+
+def detect_keep_segments(
+    src: Path,
+    start: float,
+    dur: float,
+    noise_db: float = -34.0,
+    min_silence: float = 0.65,
+) -> list[tuple[float, float]]:
+    """Use FFmpeg silencedetect to trim >=0.65s dead-air pockets while keeping word buffers intact."""
+    end = start + dur
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-i", str(src),
+                "-ss", f"{start:.3f}", "-t", f"{dur:.3f}",
+                "-af", f"silencedetect=noise={noise_db:.1f}dB:d={min_silence:.2f}",
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except Exception:
+        return [(start, end)]
+
+    silences: list[tuple[float, float]] = []
+    cur_s: float | None = None
+    for line in proc.stderr.splitlines():
+        m_s = re.search(r"silence_start:\s*([\d.]+)", line)
+        if m_s:
+            cur_s = float(m_s.group(1))
+        m_e = re.search(r"silence_end:\s*([\d.]+)", line)
+        if m_e and cur_s is not None:
+            sil_s = start + max(0.0, cur_s + 0.12)
+            sil_e = start + min(dur, float(m_e.group(1)) - 0.12)
+            if sil_e - sil_s >= 0.45:
+                silences.append((sil_s, sil_e))
+            cur_s = None
+
+    if not silences:
+        return [(start, end)]
+
+    keeps: list[tuple[float, float]] = []
+    cursor = start
+    for s_beg, s_end in silences:
+        if s_beg > cursor + 0.35:
+            keeps.append((round(cursor, 3), round(s_beg, 3)))
+        cursor = max(cursor, s_end)
+    if end > cursor + 0.35:
+        keeps.append((round(cursor, 3), round(end, 3)))
+
+    active_total = sum(e - s for s, e in keeps)
+    if not keeps or active_total < 8.0 or (dur - active_total) < 0.8:
+        return [(start, end)]
+    return keeps
+
+
+def remap_words_for_segments(words: list[dict], clip_start: float, keep_segments: list[tuple[float, float]]) -> tuple[list[dict], float]:
+    """Map word timestamps onto the compressed timeline after dead-air jump-cuts."""
+    total_dur = round(sum(e - s for s, e in keep_segments), 3)
+    if len(keep_segments) <= 1:
+        return words, total_dur
+    remapped: list[dict] = []
+    for w in words:
+        orig_abs_s = clip_start + w["start"]
+        orig_abs_e = clip_start + w["end"]
+        out_cursor = 0.0
+        for seg_s, seg_e in keep_segments:
+            seg_len = seg_e - seg_s
+            if orig_abs_e > seg_s and orig_abs_s < seg_e:
+                ns = out_cursor + max(0.0, orig_abs_s - seg_s)
+                ne = out_cursor + min(seg_len, max(orig_abs_s - seg_s + 0.14, orig_abs_e - seg_s))
+                remapped.append({"word": w["word"], "start": round(ns, 3), "end": round(ne, 3)})
+                break
+            out_cursor += seg_len
+    return remapped, total_dur
+
+
+def build_trim_preamble(keep_segments: list[tuple[float, float]], target_fps: int) -> tuple[str, str, str]:
+    """Build single-segment or concat multi-segment [v] and [a] streams cleanly."""
+    if len(keep_segments) <= 1:
+        s0, e0 = keep_segments[0]
+        dur = max(0.5, e0 - s0)
+        pre = (
+            f"[0:v]trim=start={s0:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,fps={target_fps}[vbase];"
+            f"[0:a]atrim=start={s0:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS[abase];"
+        )
+        return pre, "[vbase]", "[abase]"
+
+    parts: list[str] = []
+    concat_in: list[str] = []
+    for idx, (s_i, e_i) in enumerate(keep_segments):
+        d_i = max(0.3, e_i - s_i)
+        parts.append(f"[0:v]trim=start={s_i:.3f}:duration={d_i:.3f},setpts=PTS-STARTPTS,fps={target_fps}[vs{idx}];")
+        parts.append(f"[0:a]atrim=start={s_i:.3f}:duration={d_i:.3f},asetpts=PTS-STARTPTS[as{idx}];")
+        concat_in.append(f"[vs{idx}][as{idx}]")
+    parts.append(f"{''.join(concat_in)}concat=n={len(keep_segments)}:v=1:a=1[vbase][abase];")
+    return "".join(parts), "[vbase]", "[abase]"
+
 
 def resolve_fonts_dir(cli_dir: str) -> str:
     if cli_dir and Path(cli_dir).exists():
@@ -163,6 +306,7 @@ def write_ass(
     mode: str,
     hook_font: str = "Poppins",
     cap_font: str = "Poppins",
+    platform_preset: str = "universal",
 ) -> None:
     ev = []
     h1 = clean_ascii(hook1)
@@ -177,7 +321,12 @@ def write_ass(
         ev.append(f"Dialogue: 2,0:00:00.00,{ass_time(min(dur, 3.4))},HookText,,0,0,0,,{{\\an5\\pos(540,{hook_y})}}{h1}")
 
     if words:
-        cap_y = 1530 if mode == "blur_card" else 1480
+        if platform_preset == "instagram":
+            cap_y = 1440 if mode == "blur_card" else 1400
+        elif platform_preset == "youtube":
+            cap_y = 1500 if mode == "blur_card" else 1455
+        else:
+            cap_y = 1530 if mode == "blur_card" else 1480
         ev.extend(build_word_caption_events(words, y_pos=cap_y))
 
     if bottom:
@@ -209,10 +358,14 @@ def main() -> None:
     ap.add_argument("--start", type=float, required=True, help="Clip start time inside --src (seconds)")
     ap.add_argument("--dur", type=float, default=20.0, help="Target clip length in seconds")
     ap.add_argument("--fps", type=int, default=0, help="Target FPS (0 = preserve native 30 or 60fps)")
-    ap.add_argument("--mode", choices=["blur_card", "split_cam"], default="blur_card")
-    ap.add_argument("--cam-height", type=int, default=760, help="Top panel height for split_cam (e.g. 760 gaming, 960 podcast)")
-    ap.add_argument("--crop", default="crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03", help="Main/bottom content FFmpeg crop filter")
+    ap.add_argument("--mode", choices=["blur_card", "split_cam"], default="")
+    ap.add_argument("--crop-profile", default="", help="Creator or layout name in crop_profiles.json (auto-sets mode/crops)")
+    ap.add_argument("--crop-profiles-file", default="", help="Optional path to crop_profiles.json")
+    ap.add_argument("--cam-height", type=int, default=0, help="Top panel height for split_cam (e.g. 760 gaming, 960 podcast)")
+    ap.add_argument("--crop", default="", help="Main/bottom content FFmpeg crop filter")
     ap.add_argument("--cam-crop", default="", help="Top panel FFmpeg crop filter (required for split_cam)")
+    ap.add_argument("--trim-dead-air", action="store_true", help="Detect & cut silent dead-air pockets while keeping captions synced")
+    ap.add_argument("--platform-preset", choices=["universal", "youtube", "instagram"], default="universal", help="Safe-zone subtitle offset preset")
     ap.add_argument("--hook1", required=True, help="Pure ASCII 0-1.7s hook headline")
     ap.add_argument("--hook2", default="", help="Optional second beat 1.7-3.6s hook headline")
     ap.add_argument("--cta", default="", help="Optional closing prompt (leave empty to avoid static CTA bars)")
@@ -222,8 +375,16 @@ def main() -> None:
     ap.add_argument("--hook-font", default="Poppins", help="Font name for opening hook")
     ap.add_argument("--cap-font", default="Poppins", help="Font name for word captions")
     ap.add_argument("--out", required=True, help="Output MP4 path")
+    ap.add_argument("--thumb-out", default="", help="Optional cover thumbnail JPEG output path")
+    ap.add_argument("--thumb-at", type=float, default=0.8, help="Timestamp (sec inside output) for cover thumbnail")
     ap.add_argument("--verify-dir", default=str(Path(tempfile.gettempdir()) / "clipforge_verify"), help="Directory for 3 verification frames")
     args = ap.parse_args()
+
+    prof = load_crop_profile(args.crop_profile, args.crop_profiles_file)
+    args.mode = args.mode or prof.get("mode") or "blur_card"
+    args.cam_height = args.cam_height if args.cam_height > 0 else int(prof.get("cam_height") or 760)
+    args.crop = args.crop or prof.get("crop") or "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03"
+    args.cam_crop = args.cam_crop or prof.get("cam_crop") or ""
 
     src_path = Path(args.src)
     target_fps = args.fps if args.fps > 0 else detect_source_fps(src_path)
@@ -234,6 +395,12 @@ def main() -> None:
     vdir = Path(args.verify_dir)
     vdir.mkdir(parents=True, exist_ok=True)
 
+    keep_segments = (
+        detect_keep_segments(src_path, args.start, args.dur)
+        if args.trim_dead_air
+        else [(args.start, args.start + args.dur)]
+    )
+
     ass = work / "sub.ass"
     words = []
     if args.subs_json:
@@ -241,33 +408,41 @@ def main() -> None:
         if sp.exists():
             words = extract_json3_words(sp, args.start, args.dur, args.subs_offset)
 
+    words, final_dur = remap_words_for_segments(words, args.start, keep_segments)
+
     write_ass(
         ass,
         args.hook1,
         args.hook2,
         args.cta,
-        args.dur,
+        final_dur,
         words,
         args.mode,
         hook_font=args.hook_font,
         cap_font=args.cap_font,
+        platform_preset=args.platform_preset,
     )
 
     esc_ass = _escape_ffmpeg_filter_path(ass)
     esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
-    trim_v = f"trim=start={args.start:.3f}:duration={args.dur:.3f},setpts=PTS-STARTPTS,fps={target_fps}"
+    trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps)
+    fade_out_st = max(0.1, final_dur - 0.08)
+    audio_tail = (
+        f"{a_lbl}aresample=async=1:first_pts=0,"
+        f"afade=t=in:st=0:d=0.04,afade=t=out:st={fade_out_st:.3f}:d=0.08,"
+        f"dynaudnorm=f=150:g=15[a]"
+    )
     if args.mode == "blur_card":
         fg_h = 1140
         y_pos = (1920 - fg_h) // 2 - 40
         fc = (
-            f"[0:v]{trim_v},{args.crop},split=2[bg][fg];"
+            f"{trim_pre}"
+            f"{v_lbl}{args.crop},split=2[bg][fg];"
             f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
             f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
             f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{fg_h},setsar=1[fg2];"
             f"[bg2][fg2]overlay=0:{y_pos},ass='{esc_ass}':fontsdir='{esc_fonts}',setsar=1,format=yuv420p[v];"
-            f"[0:a]atrim=start={args.start:.3f}:duration={args.dur:.3f},asetpts=PTS-STARTPTS,"
-            f"aresample=async=1:first_pts=0,afade=t=in:st=0:d=0.04,afade=t=out:st={max(0.1, args.dur - 0.08):.3f}:d=0.08,"
-            f"dynaudnorm=f=150:g=15[a]"
+            f"{audio_tail}"
         )
     else:
         if not args.cam_crop:
@@ -276,14 +451,13 @@ def main() -> None:
         bot_h = 1920 - top_h
         seam_y = top_h - 3
         fc = (
-            f"[0:v]{trim_v},split=2[cam][gp];"
+            f"{trim_pre}"
+            f"{v_lbl}split=2[cam][gp];"
             f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h},setsar=1[topcam];"
             f"[gp]{args.crop},scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h},setsar=1[bot];"
             f"[topcam][bot]vstack=inputs=2,drawbox=x=0:y={seam_y}:w=1080:h=6:color=white@0.85:t=fill,"
             f"ass='{esc_ass}':fontsdir='{esc_fonts}',setsar=1,format=yuv420p[v];"
-            f"[0:a]atrim=start={args.start:.3f}:duration={args.dur:.3f},asetpts=PTS-STARTPTS,"
-            f"aresample=async=1:first_pts=0,afade=t=in:st=0:d=0.04,afade=t=out:st={max(0.1, args.dur - 0.08):.3f}:d=0.08,"
-            f"dynaudnorm=f=150:g=15[a]"
+            f"{audio_tail}"
         )
 
     out_path = Path(args.out)
@@ -307,14 +481,26 @@ def main() -> None:
     ], text=True))
 
     frames = []
-    for i, t in enumerate([0.8, args.dur * 0.50, max(0.8, args.dur - 0.8)], 1):
+    for i, t in enumerate([0.8, final_dur * 0.50, max(0.8, final_dur - 0.8)], 1):
         jpg = vdir / f"{out_path.stem}_f{i}.jpg"
         run(["ffmpeg", "-y", "-threads", "1", "-ss", f"{t:.2f}", "-i", str(out_path), "-frames:v", "1", "-q:v", "3", str(jpg)])
         frames.append(str(jpg))
 
+    thumb_path = ""
+    if args.thumb_out:
+        tp = Path(args.thumb_out)
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        ts = min(max(0.1, float(args.thumb_at)), max(0.2, final_dur - 0.1))
+        run(["ffmpeg", "-y", "-threads", "1", "-ss", f"{ts:.2f}", "-i", str(out_path), "-frames:v", "1", "-q:v", "2", str(tp)])
+        thumb_path = str(tp)
+
     print(json.dumps({
         "out": str(out_path),
+        "thumbnail": thumb_path,
         "target_fps": target_fps,
+        "final_duration_sec": final_dur,
+        "dead_air_segments": len(keep_segments),
+        "platform_preset": args.platform_preset,
         "word_captions_count": len(words),
         "probe": probe,
         "verify_frames": frames,

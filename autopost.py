@@ -443,6 +443,42 @@ def validate_queue_item(item: dict, platforms: set[str]) -> Path:
     return video_path
 
 
+def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> None:
+    """Enforce blocked-creator list, campaign duration/platform rules, and optional strict permission flags."""
+    creator = str(item.get("creator") or "").strip().lower()
+    db_path = BASE_DIR / "creators_db.json"
+    if creator and db_path.exists():
+        try:
+            db = json.loads(db_path.read_text(encoding="utf-8"))
+            rec = (db.get("creators") or {}).get(creator) or {}
+            if rec.get("permission_status") == "blocked":
+                raise PermissionError(f"Creator '{item.get('creator')}' is marked blocked in creators_db.json")
+        except PermissionError:
+            raise
+        except Exception:
+            pass
+
+    if os.getenv("REQUIRE_PERMISSION_FLAG", "").strip().lower() in ("1", "true", "yes"):
+        allowed_src = {"official_feed", "creator_approved", "campaign_asset", "twitch_clip"}
+        src_type = str(item.get("sourcing_type") or "").strip().lower()
+        if not item.get("permission_verified") and src_type not in allowed_src:
+            raise PermissionError(
+                f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' needs permission_verified=true or valid sourcing_type"
+            )
+
+    rules = item.get("campaign_rules")
+    if isinstance(rules, dict):
+        if rules.get("approved") is False:
+            raise PermissionError(f"Campaign item '{item.get('id')}' is not marked campaign approved")
+        max_dur = rules.get("max_duration_sec")
+        dur = item.get("duration_sec")
+        if max_dur and dur and float(dur) > float(max_dur):
+            raise ValueError(f"Campaign max_duration_sec={max_dur}s exceeded by clip duration={dur}s")
+        req_plats = {str(p).lower() for p in (rules.get("required_platforms") or [])}
+        if req_plats and not req_plats.issubset(platforms):
+            raise ValueError(f"Campaign requires platforms {sorted(req_plats)}, got {sorted(platforms)}")
+
+
 def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_run: bool = False) -> tuple[list[dict], int | None]:
     if not queue_path.exists():
         return [], None
@@ -457,6 +493,7 @@ def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_ru
         try:
             validate_queue_item(item, platforms)
             check_duplicate_segment(item)
+            check_creator_and_campaign_guardrails(item, platforms)
             return items, idx
         except Exception as exc:
             print(f"[Queue] Skipping invalid/duplicate item #{idx} ({item.get('id', '?')}): {exc}")
