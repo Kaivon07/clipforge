@@ -49,6 +49,10 @@ def main() -> None:
             flow = InstalledAppFlow.from_client_secrets_file(str(secret_path), SCOPES)
             creds = flow.run_local_server(port=0, prompt="consent", access_type="offline")
         token_path.write_text(creds.to_json())
+        try:
+            os.chmod(token_path, 0o600)
+        except OSError:
+            pass
 
     yt = build("youtube", "v3", credentials=creds)
     resp = yt.channels().list(part="snippet,statistics", mine=True).execute()

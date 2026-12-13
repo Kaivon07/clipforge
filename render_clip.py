@@ -244,24 +244,41 @@ def extract_json3_words(json3_path: Path, clip_start: float, clip_dur: float, su
     end_ms = (subs_offset + clip_start + clip_dur) * 1000.0
     raw_words = []
 
-    for ev in events:
+    for ev_idx, ev in enumerate(events):
         t0 = ev.get("tStartMs")
         segs = ev.get("segs")
         if t0 is None or not segs:
             continue
-        for seg in segs:
+        ev_dur = float(ev.get("dDurationMs") or 0.0)
+        next_ev_t0 = None
+        for nxt in events[ev_idx + 1 :]:
+            if nxt.get("tStartMs") is not None:
+                next_ev_t0 = float(nxt["tStartMs"])
+                break
+        ev_end = (t0 + ev_dur) if ev_dur > 0 else (next_ev_t0 if next_ev_t0 and next_ev_t0 > t0 else t0 + 3000.0)
+        for s_idx, seg in enumerate(segs):
             txt = clean_subtitle_text(seg.get("utf8", "").replace("\n", " "))
             txt = txt.replace(">>", " ").strip()
             if not txt or (txt.startswith("[") and txt.endswith("]")):
                 continue
-            w_start_ms = t0 + (seg.get("tOffsetMs") or 0)
+            w_start_ms = float(t0 + (seg.get("tOffsetMs") or 0))
             if w_start_ms < start_ms - 120 or w_start_ms >= end_ms:
                 continue
+            nxt_off = None
+            for ns in segs[s_idx + 1 :]:
+                if ns.get("tOffsetMs") is not None:
+                    nxt_off = float(t0 + ns["tOffsetMs"])
+                    break
+            seg_end_ms = nxt_off if (nxt_off is not None and nxt_off > w_start_ms) else ev_end
             parts = [p for p in txt.split(" ") if p]
+            if not parts:
+                continue
+            span_sec = min(max(0.18 * len(parts), (seg_end_ms - w_start_ms) / 1000.0), 0.42 * len(parts))
+            step_sec = span_sec / len(parts)
             for idx, part in enumerate(parts):
                 raw_words.append({
                     "word": part,
-                    "start": max(0.0, (w_start_ms - start_ms) / 1000.0 + idx * 0.08),
+                    "start": max(0.0, (w_start_ms - start_ms) / 1000.0 + idx * step_sec),
                 })
 
     if not raw_words:

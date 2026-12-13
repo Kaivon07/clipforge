@@ -146,7 +146,7 @@ def run_pipeline(
         min_duration=max(60, int((preset or {}).get("min_source_duration_sec") or 60)),
     )
 
-    picked_verified = True
+    picked_verified = False
     if not video_url:
         cand = _pick_source_candidate(disc_res, perf, scout_trends, preset, allow_unverified=allow_unverified)
         if not cand:
@@ -154,7 +154,7 @@ def run_pipeline(
         video_url = cand["url"]
         creator = creator or cand["creator"]
         title_hint = cand["title"]
-        picked_verified = bool(cand.get("is_verified_official", True))
+        picked_verified = bool(cand.get("is_verified_official", False))
     else:
         title_hint = ""
 
@@ -163,6 +163,18 @@ def run_pipeline(
         ms = scout_trends.find_multi_signal_highlights(video_url, used_segments, preset=preset, window_sec=chosen_dur, sub_lang=lang_arg)
     else:
         ms = scout_trends.find_multi_signal_highlights(video_url, window_sec=chosen_dur, sub_lang=lang_arg)
+
+    if not picked_verified:
+        ms_cid = str(ms.get("channel_id") or "").strip()
+        db_now = discovery.load_creator_db(BASE_DIR, seed_channels=channels)
+        if ms_cid and ms_cid in discovery._verified_official_ids(db_now):
+            picked_verified = True
+        elif not allow_unverified:
+            return {
+                "ok": False,
+                "error": f"Manual URL channel '{ms.get('channel') or ms_cid or 'unknown'}' is not in verified allowlist (pass --allow-unverified to override).",
+                "video_url": video_url,
+            }
 
     creator = creator or ms.get("channel") or "Creator"
     title_hint = ms.get("title") or title_hint
@@ -306,6 +318,13 @@ def run_pipeline(
     if v_frames:
         plan["vision_qa"] = reranker.check_rendered_keyframes_vision(v_frames)
 
+    vqa = plan.get("vision_qa") or {}
+    if vqa.get("checked") and vqa.get("qa_pass") is False and not allow_fallback:
+        plan["ok"] = False
+        plan["queue_blocked_by_vision_qa"] = True
+        plan["error"] = f"Rendered frames failed Vision QA: {vqa.get('issue', 'visual check failed')}"
+        return plan
+
     if auto_queue:
         qpath = BASE_DIR / "queue.json"
         items = json.loads(qpath.read_text()) if qpath.exists() else []
@@ -323,7 +342,8 @@ def run_pipeline(
             "creator": creator,
             "topic": plan["topic"],
             "sourcing_type": "official_feed" if picked_verified else "discovered",
-            "permission_verified": picked_verified,
+            "channel_verified": picked_verified,
+            "permission_verified": False,  # Requires explicit creator approval or campaign_asset sourcing for strict publishing
             "source_video_id": vid_id,
             "start_sec": clip_start,
             "end_sec": clip_start + int(round(clip_dur)),

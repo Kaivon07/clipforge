@@ -29,21 +29,42 @@ CHAT_NOISE_RE = re.compile(
 
 
 def parse_json3_words(subs_raw: str) -> list[tuple[float, str]]:
-    """Parse yt-dlp json3 subtitles into individual whitespace-tokenized words with timestamps."""
+    """Parse yt-dlp json3 subtitles into word tokens with proportional timing across each cue span."""
     data = json.loads(subs_raw or "{}")
-    words: list[tuple[float, str]] = []
-    for ev in data.get("events", []):
+    events = data.get("events", [])
+    raw_cues: list[tuple[float, float, list[str]]] = []
+    for ev_idx, ev in enumerate(events):
         t0, segs = ev.get("tStartMs"), ev.get("segs")
         if t0 is None or not segs:
             continue
-        for seg in segs:
+        ev_dur = float(ev.get("dDurationMs") or 0.0)
+        next_ev_t0 = None
+        for nxt in events[ev_idx + 1 :]:
+            if nxt.get("tStartMs") is not None:
+                next_ev_t0 = float(nxt["tStartMs"])
+                break
+        ev_end = (t0 + ev_dur) if ev_dur > 0 else (next_ev_t0 if next_ev_t0 and next_ev_t0 > t0 else t0 + 3000.0)
+        for s_idx, seg in enumerate(segs):
             txt = seg.get("utf8", "").replace("\n", " ").strip()
             if not txt or (txt.startswith("[") and txt.endswith("]")):
                 continue
-            base_ts = (t0 + (seg.get("tOffsetMs") or 0)) / 1000.0
+            seg_s = float(t0 + (seg.get("tOffsetMs") or 0))
+            nxt_off = None
+            for ns in segs[s_idx + 1 :]:
+                if ns.get("tOffsetMs") is not None:
+                    nxt_off = float(t0 + ns["tOffsetMs"])
+                    break
+            seg_e = nxt_off if (nxt_off is not None and nxt_off > seg_s) else ev_end
             parts = [p for p in txt.split() if p]
-            for idx, part in enumerate(parts):
-                words.append((round(base_ts + idx * 0.08, 3), part))
+            if parts:
+                raw_cues.append((seg_s / 1000.0, max(seg_s + 200.0, seg_e) / 1000.0, parts))
+
+    words: list[tuple[float, str]] = []
+    for seg_s_sec, seg_e_sec, parts in raw_cues:
+        span = min(max(0.2 * len(parts), seg_e_sec - seg_s_sec), 0.42 * len(parts))
+        step = span / len(parts)
+        for idx, part in enumerate(parts):
+            words.append((round(seg_s_sec + idx * step, 3), part))
     return words
 
 

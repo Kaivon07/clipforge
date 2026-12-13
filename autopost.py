@@ -302,23 +302,27 @@ def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool =
     )
     resp.raise_for_status()
     deploy_id = resp.json()["id"]
-
-    for _ in range(30):
-        st = requests.get(
-            f"https://api.netlify.com/api/v1/deploys/{deploy_id}",
-            headers={"Authorization": f"Bearer {cfg['netlify_token']}"},
-            timeout=20,
-        )
-        st.raise_for_status()
-        info = st.json()
-        state = info.get("state")
-        if state == "ready":
-            base_url = (info.get("deploy_ssl_url") or cfg["netlify_base_url"]).rstrip("/")
-            return deploy_id, base_url
-        if state == "error":
-            raise RuntimeError(f"Netlify deploy failed: {info.get('error_message')}")
-        time.sleep(2)
-    raise TimeoutError(f"Netlify deploy {deploy_id} timed out")
+    try:
+        for _ in range(30):
+            st = requests.get(
+                f"https://api.netlify.com/api/v1/deploys/{deploy_id}",
+                headers={"Authorization": f"Bearer {cfg['netlify_token']}"},
+                timeout=20,
+            )
+            st.raise_for_status()
+            info = st.json()
+            state = info.get("state")
+            if state == "ready":
+                base_url = (info.get("deploy_ssl_url") or cfg["netlify_base_url"]).rstrip("/")
+                return deploy_id, base_url
+            if state == "error":
+                raise RuntimeError(f"Netlify deploy failed: {info.get('error_message')}")
+            time.sleep(2)
+        raise TimeoutError(f"Netlify deploy {deploy_id} timed out")
+    except Exception:
+        if draft:
+            cleanup_netlify_media(cfg, deploy_id)
+        raise
 
 
 def stage_public_mp4_netlify(cfg: dict, video_path: Path) -> tuple[str, str]:
@@ -328,9 +332,13 @@ def stage_public_mp4_netlify(cfg: dict, video_path: Path) -> tuple[str, str]:
     """
     deploy_id, deploy_base_url = _deploy_netlify_zip(cfg, video_path, draft=True)
     public_url = f"{deploy_base_url}/media/{video_path.name}"
-    head = requests.head(public_url, timeout=20, allow_redirects=True)
-    if head.status_code != 200:
-        raise RuntimeError(f"Staged URL returned HTTP {head.status_code}: {public_url}")
+    try:
+        head = requests.head(public_url, timeout=20, allow_redirects=True)
+        if head.status_code != 200:
+            raise RuntimeError(f"Staged URL returned HTTP {head.status_code}: {public_url}")
+    except Exception:
+        cleanup_netlify_media(cfg, deploy_id)
+        raise
     print(f"[Netlify] Staged 0-credit draft preview HTTPS video: {public_url}")
     return deploy_id, public_url
 
@@ -444,12 +452,16 @@ def validate_queue_item(item: dict, platforms: set[str]) -> Path:
 
 
 def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> None:
-    """Enforce blocked-creator list, campaign duration/platform rules, and optional strict permission flags."""
+    """Enforce blocked-creator list (fail closed), campaign rules, and separated reuse permission checks."""
     creator = str(item.get("creator") or "").strip().lower()
     db_path = BASE_DIR / "creators_db.json"
-    if creator and db_path.exists():
+    rec: dict = {}
+    if db_path.exists():
         try:
             db = json.loads(db_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Malformed creators_db.json prevents permission verification: {exc}") from exc
+        if creator:
             rec = (db.get("creators") or {}).get(creator) or {}
             perm = rec.get("permission_status", "")
             if perm == "blocked":
@@ -458,17 +470,20 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
                 raise PermissionError(
                     f"Creator '{item.get('creator')}' is 'unverified_discovery'; approve creator or set permission_verified=true"
                 )
-        except PermissionError:
-            raise
-        except Exception:
-            pass
 
     if os.getenv("REQUIRE_PERMISSION_FLAG", "").strip().lower() in ("1", "true", "yes"):
-        allowed_src = {"official_feed", "creator_approved", "campaign_asset", "twitch_clip"}
+        explicit_reuse_src = {"creator_approved", "campaign_asset"}
         src_type = str(item.get("sourcing_type") or "").strip().lower()
-        if not item.get("permission_verified") and src_type not in allowed_src:
+        db_perm = str(rec.get("permission_status") or "").strip().lower()
+        has_reuse_perm = bool(
+            item.get("permission_verified") is True
+            or src_type in explicit_reuse_src
+            or db_perm in {"creator_approved", "campaign_eligible"}
+        )
+        if not has_reuse_perm:
             raise PermissionError(
-                f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' needs permission_verified=true or valid sourcing_type"
+                f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' requires explicit reuse permission "
+                "(permission_verified=true, sourcing_type=creator_approved|campaign_asset, or creator_approved in creators_db.json)"
             )
 
     rules = item.get("campaign_rules")

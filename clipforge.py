@@ -131,7 +131,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         env_text = (BASE_DIR / ".env.example").read_text()
         env_text = env_text.replace("CLIPFORGE_PRESET=gaming", f"CLIPFORGE_PRESET={preset_name}", 1)
         env_path.write_text(env_text)
-        print("[init] Created .env from .env.example — fill in your YouTube, IG, and Netlify values.")
+        try:
+            os.chmod(env_path, 0o600)
+        except OSError:
+            pass
+        print("[init] Created .env (0600) from .env.example — fill in your YouTube, IG, and Netlify values.")
     else:
         print("[init] Kept existing .env.")
 
