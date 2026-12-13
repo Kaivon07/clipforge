@@ -49,4 +49,5 @@ fi
 echo ""
 echo "Setup complete! Activate anytime with:"
 echo "  source \"$REPO_DIR/.venv/bin/activate\""
-echo "  clipforge guide    # plain-English walkthrough for YouTube, Instagram & Netlify keys"
+echo "  clipforge guide       # plain-English walkthrough for YouTube, Instagram & Netlify keys
+  clipforge dashboard   # open local web dashboard to view clips, QA frames, queue & stats"

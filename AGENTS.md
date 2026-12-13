@@ -50,4 +50,4 @@ Never throw raw `.env` key names at the user without explaining the exact page a
 ## Step 4: Verify Live & First Test Clip
 1. Run `clipforge doctor` and `clipforge publish --live-check` — confirm `[yt-analytics=YES]`, `@instagram_handle`, and `IG_GRAPH_VERSION=v27.0` (warned if `< v22`).
 2. Run `clipforge stats` (verifies `yt_analytics_enabled: true` and `ig_insights_enabled: true`).
-3. Scout & render one real test clip, **inspect all 3 verification frames visually**, show the clip/frames to the user for sign-off, queue it with `clipforge queue-add`, test `clipforge publish --dry-run`, and publish!
+3. Scout & render one real test clip, **inspect all 3 verification frames visually**, queue it with `clipforge queue-add`, test `clipforge publish --dry-run`, and let the user preview/manage clips anytime in the local UI via `clipforge dashboard`!

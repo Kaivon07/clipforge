@@ -22,4 +22,4 @@ dependencies = [
 clipforge = "clipforge:main"
 
 [tool.setuptools]
-py-modules = ["clipforge", "auth_youtube", "scout_trends", "render_clip", "autopost"]
+py-modules = ["clipforge", "auth_youtube", "scout_trends", "render_clip", "autopost", "dashboard"]

@@ -76,9 +76,11 @@ python clipforge.py publish --live-check
 
 | Command | Description |
 | :--- | :--- |
-| `python clipforge.py init` | Interactive wizard for `.env`, preset (`gaming` / `podcast`), and `privacy_site/` |
-| `python clipforge.py doctor` | Checks Python deps, `ffmpeg`/`ffprobe`, `yt-dlp`, Docker worker, and credentials |
-| `python clipforge.py auth [--reauth]` | Authorizes YouTube Data + Analytics (`yt-analytics.readonly`) OAuth 2.0 |
+| `clipforge init` | Interactive wizard for `.env`, preset (`gaming` / `podcast`), and `build/privacy_site/` |
+| `clipforge guide` | Plain-English setup walkthrough for YouTube, Instagram & Netlify |
+| `clipforge doctor` | Checks Python deps, `ffmpeg`/`ffprobe`, Deno, `yt-dlp`, Docker worker, and credentials |
+| `clipforge dashboard` | Opens local web UI (`127.0.0.1:8765`) to play clips, inspect QA frames, queue & view stats |
+| `clipforge auth [--reauth]` | Authorizes YouTube Data + Analytics (`yt-analytics.readonly`) OAuth 2.0 |
 | `python clipforge.py stats` | Pulls live YouTube Analytics + Instagram Insights + `adaptation_playbook` |
 | `python clipforge.py scout` | Pulls live stats + rotated official creator feeds + discovery signals |
 | `python clipforge.py scout --transcript-peaks <url>` | Multi-signal scoring (0-3.5s hook, payoff escalation, WPM, pause boundaries) |

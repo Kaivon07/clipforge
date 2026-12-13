@@ -498,6 +498,7 @@ def main() -> int:
     p_qa.add_argument("--hook1", default="")
 
     sub.add_parser("queue-list", help="Show items and status in queue.json")
+    sub.add_parser("dashboard", aliases=["ui"], add_help=False, help="Open local web dashboard to view clips, QA frames, queue & stats")
     sub.add_parser("stats", help="Print live YouTube Analytics + Instagram Insights performance JSON")
     sub.add_parser("publish", add_help=False, help="Publish next pending queue.json item to YouTube Shorts & Instagram Reels")
 
@@ -508,7 +509,8 @@ def main() -> int:
             print("Quick setup:")
             print("  1. Run: clipforge init     (interactive preset & branding setup)")
             print("  2. Run: clipforge guide    (click-by-click YouTube, Instagram & Netlify setup)")
-            print("  3. Run: clipforge doctor   (verify tools & credentials)\n")
+            print("  3. Run: clipforge doctor   (verify tools & credentials)")
+            print("  4. Run: clipforge dashboard (open local UI to review clips, queue & stats)\n")
         parser.print_help()
         return 0
 
@@ -537,6 +539,8 @@ def main() -> int:
         return cmd_queue_add(args)
     if args.command == "queue-list":
         return cmd_queue_list()
+    if args.command in ("dashboard", "ui"):
+        return _run_module("dashboard.py", unknown)
     if args.command == "stats":
         return _run_module("autopost.py", ["--stats", *unknown])
     if args.command == "publish":
