@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -216,14 +217,14 @@ def main() -> None:
     ap.add_argument("--hook-font", default="Poppins", help="Font name for opening hook")
     ap.add_argument("--cap-font", default="Poppins", help="Font name for word captions")
     ap.add_argument("--out", required=True, help="Output MP4 path")
-    ap.add_argument("--verify-dir", default="/tmp/clipforge_verify", help="Directory for 3 verification frames")
+    ap.add_argument("--verify-dir", default=str(Path(tempfile.gettempdir()) / "clipforge_verify"), help="Directory for 3 verification frames")
     args = ap.parse_args()
 
     src_path = Path(args.src)
     target_fps = args.fps if args.fps > 0 else detect_source_fps(src_path)
     fonts_dir = resolve_fonts_dir(args.fonts_dir)
 
-    work = Path("/tmp/clipforge_work")
+    work = Path(tempfile.gettempdir()) / "clipforge_work"
     work.mkdir(parents=True, exist_ok=True)
     vdir = Path(args.verify_dir)
     vdir.mkdir(parents=True, exist_ok=True)

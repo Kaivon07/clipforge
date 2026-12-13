@@ -57,10 +57,18 @@ For API & credential setup instructions, see [API & Hosting Setup Guide](./refer
    - Use `--cam-height 760` for streamer facecam + gameplay, or `--cam-height 960` for 50/50 2-speaker podcast splits.
    - Use `--mode blur_card` for single-speaker or fullscreen gameplay sources.
    - Keep `--cta ""` empty to avoid robotic banner overlays and keep ASS hook text pure ASCII.
-3. **Mandatory 3-Frame QA:** Inspect all 3 verification frames emitted by `render_clip.py` (`*_f1.jpg`, `*_f2.jpg`, `*_f3.jpg`) before adding the clip to `queue.json`.
+3. **Mandatory 3-Frame QA:** Inspect all 3 verification frames emitted by `render_clip.py` (`*_f1.jpg`, `*_f2.jpg`, `*_f3.jpg`), then queue via:
+   ```bash
+   python clipforge.py queue-add \
+     --id clip_001 \
+     --video clips/clip_001.mp4 \
+     --youtube-title "..." \
+     --youtube-description "..." \
+     --instagram-caption "..."
+   ```
 
 ## 4. $0/month Publishing Safeguards
 
-* `python clipforge.py publish` uploads to YouTube Shorts (`YOUTUBE_PRIVACY=public`) and stages temporary MP4s onto Netlify using `?draft=true` (**0 deploy credits**) before publishing Instagram Reels and deleting the temporary deploy in `finally:`.
-* Per-platform state in `queue.json` prevents duplicate uploads if one platform succeeds and the other fails transiently.
+* `python clipforge.py publish` validates queued items (skipping broken entries so later items aren't blocked), uploads to YouTube Shorts (`YOUTUBE_PRIVACY=public`), and stages temporary MP4s onto Netlify using `?draft=true` (**0 deploy credits**) before publishing Instagram Reels and deleting the temporary deploy in `finally:`.
+* Per-platform state in `queue.json` ensures `--platforms youtube` never prematurely closes out an Instagram upload, and prevents duplicate uploads on retries.
 * Creative metadata (`start_sec`, `end_sec`, `duration_sec`, `creator`, `topic`/`game`, `render_mode`, `hook1`, `youtube_title`) is automatically persisted into `post_history.json` to power future `stats` runs.

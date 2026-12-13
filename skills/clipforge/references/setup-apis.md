@@ -35,5 +35,5 @@
 ## 3. Public HTTPS Staging on Netlify ($0/mo, 0 Deploy Credits)
 
 Meta's Instagram Reels API pulls videos from a public HTTPS URL.
-1. Create a public Netlify site (`NETLIFY_SITE_ID`, `NETLIFY_PUBLIC_BASE_URL`, `NETLIFY_AUTH_TOKEN`) with no password/SSO team login gate and upload `privacy_site/` as the root site.
+1. Create a Netlify site (`NETLIFY_SITE_ID`, `NETLIFY_PUBLIC_BASE_URL`, `NETLIFY_AUTH_TOKEN`), deploy `privacy_site/` **to production once** (new Netlify credit-based sites stay private until first production publish), and confirm there is no password or SSO team login gate so Meta's servers can fetch your video URL.
 2. `autopost.py` stages temporary MP4 clips using **`?draft=true` deploy previews** (`0` deploy credits instead of `15` per production deploy) and deletes the temporary draft deploy right after Instagram finishes ingesting the Reel.

@@ -20,6 +20,8 @@ Built for creators, editors, and AI coding agents in the clipping industry who w
 
 ### 1. Install dependencies
 
+**Requirements:** Python 3.10+, **FFmpeg >= 5.1** (needed for `-fps_mode`), and **yt-dlp[default] + Deno** (or use the bundled Docker worker).
+
 ```bash
 git clone https://github.com/Kaivon07/clipforge.git
 cd clipforge
@@ -28,7 +30,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Install `ffmpeg` and `yt-dlp` locally (e.g. `brew install ffmpeg yt-dlp` on macOS), **or** spin up the bundled lightweight worker container:
+Install `ffmpeg`, `yt-dlp`, and `deno` locally (e.g. `brew install ffmpeg yt-dlp deno` on macOS), **or** spin up the bundled Docker worker (`clipforge render`, `scout`, and `doctor` use it automatically when host `ffmpeg` isn't present):
 
 ```bash
 docker compose up -d
@@ -67,9 +69,12 @@ python clipforge.py publish --live-check
 | `python clipforge.py auth [--reauth]` | Authorizes YouTube Data + Analytics (`yt-analytics.readonly`) OAuth 2.0 |
 | `python clipforge.py stats` | Pulls live YouTube Analytics + Instagram Insights + `adaptation_playbook` |
 | `python clipforge.py scout` | Pulls live stats + rotated official creator feeds + discovery signals |
-| `python clipforge.py scout --transcript-peaks <url>` | Scores high-energy caption windows while avoiding previously used segments |
-| `python clipforge.py render ...` | Renders 1080x1920 60fps CFR clip + ASS word captions + 3 verification frames |
-| `python clipforge.py publish [--dry-run]` | Uploads next due `queue.json` item to YouTube Shorts & Instagram Reels |
+| `python clipforge.py scout --transcript-peaks <url>` | Heuristic keyword + density scan to shortlist high-energy spoken windows |
+| `python clipforge.py scout --verify-channels` | Verifies preset `channel_id` values against live YouTube channels |
+| `python clipforge.py render ...` | Renders 1080x1920 60fps CFR clip + ASS captions + 3 QA frames (local or Docker) |
+| `python clipforge.py queue-add ...` | Validates required fields/MP4 and appends an item to `queue.json` |
+| `python clipforge.py queue-list` | Lists queued items, status, and validation errors |
+| `python clipforge.py publish [--dry-run]` | Uploads next valid due `queue.json` item to YouTube Shorts & Instagram Reels |
 
 ### Render Example (`split_cam` for stream facecam or 2-speaker podcast)
 

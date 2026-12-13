@@ -8,6 +8,8 @@ Commands:
   python clipforge.py auth [--reauth]
   python clipforge.py scout [flags...]
   python clipforge.py render [flags...]
+  python clipforge.py queue-add [flags...]
+  python clipforge.py queue-list
   python clipforge.py stats
   python clipforge.py publish [flags...]
 """
@@ -15,9 +17,11 @@ Commands:
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -28,6 +32,47 @@ BASE_DIR = Path(__file__).resolve().parent
 def _run_module(script_name: str, extra_args: list[str]) -> int:
     proc = subprocess.run([sys.executable, str(BASE_DIR / script_name), *extra_args])
     return proc.returncode
+
+
+def _docker_container_running(container: str) -> bool:
+    if not shutil.which("docker"):
+        return False
+    try:
+        out = subprocess.check_output(
+            ["docker", "inspect", "-f", "{{.State.Running}}", container],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=4,
+        ).strip()
+        return out == "true"
+    except Exception:
+        return False
+
+
+def _resolve_worker() -> tuple[str, str]:
+    load_dotenv(BASE_DIR / ".env", override=True)
+    mode = os.getenv("CLIPFORGE_WORKER_MODE", "auto").strip().lower()
+    container = os.getenv("CLIPFORGE_DOCKER_CONTAINER", "clipforge-worker").strip() or "clipforge-worker"
+    running = _docker_container_running(container)
+    if mode == "docker":
+        return ("docker" if running else "docker_stopped"), container
+    if mode == "local":
+        return "local", container
+    # auto: prefer local when host ffmpeg is installed, else Docker if container is running
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return "local", container
+    if running:
+        return "docker", container
+    return "local", container
+
+
+def _check_ffmpeg_version(ffmpeg_out: str) -> tuple[bool, str]:
+    m = re.search(r"ffmpeg version\s+(?:n)?(\d+)\.(\d+)", ffmpeg_out)
+    if not m:
+        return True, ffmpeg_out.strip()
+    major, minor = int(m.group(1)), int(m.group(2))
+    ok = (major, minor) >= (5, 1)
+    return ok, f"{major}.{minor}" + (" (OK, >= 5.1)" if ok else " (TOO OLD: -fps_mode requires FFmpeg >= 5.1)")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -53,6 +98,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"ERROR: Preset not found: {preset_path}")
         return 1
 
+    for folder in ("assets", "clips"):
+        (BASE_DIR / folder).mkdir(parents=True, exist_ok=True)
+
     creators_path = BASE_DIR / "creators.json"
     if not creators_path.exists() or args.force:
         shutil.copyfile(preset_path, creators_path)
@@ -76,12 +124,12 @@ def cmd_init(args: argparse.Namespace) -> int:
             print(f"[init] Initialized empty {fname}.")
 
     site_dir = BASE_DIR / "privacy_site"
-    if site_dir.exists() and (brand != "MyClipChannel" or email != "contact@example.com"):
+    if site_dir.exists():
         for html in site_dir.glob("*.html"):
             txt = html.read_text()
             txt = txt.replace("{{BRAND_NAME}}", brand).replace("{{CONTACT_EMAIL}}", email)
             html.write_text(txt)
-        print(f"[init] Personalized privacy_site/ templates for '{brand}' ({email}).")
+        print(f"[init] Updated privacy_site/ templates for '{brand}' ({email}).")
 
     print("\nNext steps:")
     print("  1. Save Google OAuth Desktop client JSON to secrets/client_secret.json")
@@ -97,34 +145,64 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     print("=== ClipForge Doctor ===")
     print(f"Python           : {sys.version.split()[0]} ({sys.executable})")
 
-    for tool in ("ffmpeg", "ffprobe", "yt-dlp", "docker"):
-        path = shutil.which(tool)
-        status = f"OK ({path})" if path else ("OPTIONAL/MISSING" if tool == "docker" else "MISSING (install locally or use Docker worker)")
-        print(f"{tool:<16} : {status}")
-        if tool in ("ffmpeg", "ffprobe") and not path:
-            # Fine only if Docker worker is running
-            pass
-
     container = os.getenv("CLIPFORGE_DOCKER_CONTAINER", "clipforge-worker").strip() or "clipforge-worker"
-    docker_running = False
-    if shutil.which("docker"):
-        try:
-            out = subprocess.check_output(
-                ["docker", "inspect", "-f", "{{.State.Running}}", container],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=4,
-            ).strip()
-            docker_running = out == "true"
-        except Exception:
-            docker_running = False
-    print(f"Docker worker    : {'RUNNING (' + container + ')' if docker_running else 'NOT RUNNING (local mode will be used if ffmpeg+yt-dlp are on host)'}")
+    docker_running = _docker_container_running(container)
 
-    if not docker_running and not (shutil.which("ffmpeg") and shutil.which("ffprobe") and shutil.which("yt-dlp")):
+    host_ffmpeg = shutil.which("ffmpeg")
+    host_ffprobe = shutil.which("ffprobe")
+    host_ytdlp = shutil.which("yt-dlp")
+    host_js = shutil.which("deno") or shutil.which("node") or shutil.which("bun")
+
+    print(f"Host ffmpeg      : {host_ffmpeg or 'MISSING'}")
+    if host_ffmpeg:
+        try:
+            ver_line = subprocess.check_output(["ffmpeg", "-version"], text=True, timeout=4).splitlines()[0]
+            ver_ok, ver_msg = _check_ffmpeg_version(ver_line)
+            print(f"Host ffmpeg ver  : {ver_msg}")
+            if not ver_ok:
+                ok = False
+        except Exception:
+            pass
+    print(f"Host ffprobe     : {host_ffprobe or 'MISSING'}")
+    print(f"Host yt-dlp      : {host_ytdlp or 'MISSING'}")
+    print(f"Host JS runtime  : {host_js or 'MISSING (install Deno for reliable YouTube extraction)'}")
+    print(f"Docker worker    : {'RUNNING (' + container + ')' if docker_running else 'NOT RUNNING'}")
+
+    container_ready = False
+    if docker_running:
+        try:
+            probe = subprocess.check_output(
+                [
+                    "docker", "exec", container, "sh", "-c",
+                    "ffmpeg -version | head -n 1; which ffprobe yt-dlp deno node 2>/dev/null || true",
+                ],
+                text=True,
+                timeout=6,
+            )
+            lines = probe.splitlines()
+            ff_line = lines[0] if lines else ""
+            ver_ok, ver_msg = _check_ffmpeg_version(ff_line)
+            has_ffprobe = any("ffprobe" in l for l in lines)
+            has_ytdlp = any("yt-dlp" in l for l in lines)
+            has_js = any("deno" in l or "node" in l for l in lines)
+            print(f"Worker ffmpeg    : {ver_msg}")
+            print(f"Worker ffprobe   : {'OK' if has_ffprobe else 'MISSING'}")
+            print(f"Worker yt-dlp    : {'OK' if has_ytdlp else 'MISSING'}")
+            print(f"Worker JS engine : {'OK' if has_js else 'MISSING (rebuild Dockerfile to install Deno)'}")
+            container_ready = ver_ok and has_ffprobe and has_ytdlp
+        except Exception as exc:
+            print(f"Worker check     : ERROR -> {exc}")
+
+    host_ready = bool(host_ffmpeg and host_ffprobe and host_ytdlp)
+    if not container_ready and not host_ready:
         ok = False
-        print("Media engine     : NEEDS ATTENTION — either install ffmpeg+yt-dlp locally OR run `docker compose up -d`")
+        print("Media engine     : NEEDS ATTENTION — install ffmpeg (>=5.1) + yt-dlp locally OR run `docker compose up -d`")
     else:
-        print("Media engine     : OK")
+        print(f"Media engine     : OK ({'docker worker' if (docker_running and not host_ready) else 'local/docker'})")
+
+    site_dir = BASE_DIR / "privacy_site"
+    if site_dir.exists() and any("{{BRAND_NAME}}" in p.read_text() or "{{CONTACT_EMAIL}}" in p.read_text() for p in site_dir.glob("*.html")):
+        print("Privacy site     : WARN — unreplaced placeholders in privacy_site/*.html (run `python clipforge.py init`)")
 
     for mod in ("googleapiclient", "google_auth_oauthlib", "requests", "dotenv"):
         try:
@@ -141,6 +219,149 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _map_container_path(host_path_str: str, container: str, mkdir_parent: bool = False) -> str:
+    """Map ./assets or ./clips paths to /app/... inside clipforge-worker, staging external inputs via docker cp."""
+    p = Path(host_path_str)
+    abs_p = (BASE_DIR / p).resolve() if not p.is_absolute() else p.resolve()
+    assets_dir = (BASE_DIR / "assets").resolve()
+    clips_dir = (BASE_DIR / "clips").resolve()
+
+    if abs_p == assets_dir or assets_dir in abs_p.parents:
+        return ("/app/assets" / abs_p.relative_to(assets_dir)).as_posix()
+    if abs_p == clips_dir or clips_dir in abs_p.parents:
+        if mkdir_parent:
+            abs_p.parent.mkdir(parents=True, exist_ok=True)
+        return ("/app/clips" / abs_p.relative_to(clips_dir)).as_posix()
+
+    if abs_p.exists() and not mkdir_parent:
+        staged = f"/app/assets/_staged_{abs_p.name}"
+        subprocess.run(["docker", "exec", container, "mkdir", "-p", "/app/assets"], check=True)
+        subprocess.run(["docker", "cp", str(abs_p), f"{container}:{staged}"], check=True)
+        return staged
+
+    if mkdir_parent:
+        (BASE_DIR / "clips").mkdir(parents=True, exist_ok=True)
+        return f"/app/clips/{abs_p.name}"
+    return host_path_str
+
+
+def cmd_render(extra_args: list[str]) -> int:
+    worker_mode, container = _resolve_worker()
+    if worker_mode == "docker_stopped":
+        print(f"ERROR: CLIPFORGE_WORKER_MODE=docker but container '{container}' is not running. Run `docker compose up -d`.")
+        return 1
+    if worker_mode != "docker":
+        return _run_module("render_clip.py", extra_args)
+
+    # Translate path flags cleanly for execution inside clipforge-worker
+    mapped: list[str] = []
+    i = 0
+    out_requested: Path | None = None
+    has_verify_dir = False
+    while i < len(extra_args):
+        tok = extra_args[i]
+        val = extra_args[i + 1] if i + 1 < len(extra_args) else None
+        if tok in ("--src", "--subs-json") and val is not None:
+            mapped.extend([tok, _map_container_path(val, container, mkdir_parent=False)])
+            i += 2
+        elif tok == "--out" and val is not None:
+            out_requested = Path(val)
+            mapped.extend([tok, _map_container_path(val, container, mkdir_parent=True)])
+            i += 2
+        elif tok == "--verify-dir" and val is not None:
+            has_verify_dir = True
+            mapped.extend([tok, _map_container_path(val, container, mkdir_parent=True)])
+            i += 2
+        else:
+            mapped.append(tok)
+            i += 1
+
+    if not has_verify_dir:
+        (BASE_DIR / "clips" / "_verify").mkdir(parents=True, exist_ok=True)
+        mapped.extend(["--verify-dir", "/app/clips/_verify"])
+
+    proc = subprocess.run(["docker", "exec", container, "python3", "/app/render_clip.py", *mapped])
+    if proc.returncode == 0 and out_requested is not None:
+        abs_out = (BASE_DIR / out_requested).resolve() if not out_requested.is_absolute() else out_requested.resolve()
+        clips_dir = (BASE_DIR / "clips").resolve()
+        if clips_dir not in abs_out.parents:
+            abs_out.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["docker", "cp", f"{container}:/app/clips/{abs_out.name}", str(abs_out)], check=True)
+    return proc.returncode
+
+
+def cmd_queue_add(args: argparse.Namespace) -> int:
+    video_path = Path(args.video)
+    abs_video = (BASE_DIR / video_path).resolve() if not video_path.is_absolute() else video_path.resolve()
+    if not abs_video.exists():
+        print(f"ERROR: Video file does not exist: {abs_video}")
+        return 1
+
+    queue_path = BASE_DIR / "queue.json"
+    items = json.loads(queue_path.read_text()) if queue_path.exists() else []
+    if any(it.get("id") == args.id for it in items):
+        print(f"ERROR: Queue item with id '{args.id}' already exists in queue.json.")
+        return 1
+
+    target_platforms = [p.strip().lower() for p in args.target_platforms.split(",") if p.strip()]
+    entry: dict = {
+        "id": args.id,
+        "status": "pending",
+        "scheduled_date": args.scheduled_date,
+        "video_path": str(abs_video),
+        "target_platforms": target_platforms,
+        "youtube_title": args.youtube_title,
+        "youtube_description": args.youtube_description,
+        "youtube_tags": [t.strip() for t in args.youtube_tags.split(",") if t.strip()],
+        "instagram_caption": args.instagram_caption,
+        "instagram_first_comment": args.instagram_first_comment,
+    }
+    if args.source_video_id:
+        entry["source_video_id"] = args.source_video_id
+    if args.source_channel_url:
+        entry["source_channel_url"] = args.source_channel_url
+    if args.start_sec is not None:
+        entry["start_sec"] = args.start_sec
+    if args.end_sec is not None:
+        entry["end_sec"] = args.end_sec
+    if args.duration_sec is not None:
+        entry["duration_sec"] = args.duration_sec
+    elif args.start_sec is not None and args.end_sec is not None:
+        entry["duration_sec"] = round(args.end_sec - args.start_sec, 1)
+    if args.creator:
+        entry["creator"] = args.creator
+    if args.topic:
+        entry["topic"] = args.topic
+    if args.game:
+        entry["game"] = args.game
+    if args.render_mode:
+        entry["render_mode"] = args.render_mode
+    if args.hook1:
+        entry["hook1"] = args.hook1
+
+    items.append(entry)
+    queue_path.write_text(json.dumps(items, indent=2) + "\n")
+    print(f"[queue-add] Added '{args.id}' to {queue_path.name} (scheduled={args.scheduled_date or 'immediate'}).")
+    return 0
+
+
+def cmd_queue_list() -> int:
+    queue_path = BASE_DIR / "queue.json"
+    if not queue_path.exists():
+        print("queue.json does not exist yet (run `python clipforge.py init`).")
+        return 0
+    items = json.loads(queue_path.read_text())
+    if not items:
+        print("queue.json is empty.")
+        return 0
+    for idx, it in enumerate(items):
+        print(
+            f"[{idx}] id={it.get('id')} status={it.get('status', 'pending')} "
+            f"sched={it.get('scheduled_date') or 'now'} err={it.get('last_error') or '-'}"
+        )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ClipForge CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -152,10 +373,33 @@ def main() -> int:
     p_init.add_argument("--non-interactive", action="store_true")
     p_init.add_argument("--force", action="store_true")
 
-    sub.add_parser("doctor", help="Check local dependencies, worker container, and API credentials")
+    sub.add_parser("doctor", help="Check local/Docker tools, FFmpeg version, Deno, and API credentials")
     sub.add_parser("auth", add_help=False, help="Run YouTube Data + Analytics OAuth flow")
     sub.add_parser("scout", add_help=False, help="Run official-source trend scout + stats adaptation")
-    sub.add_parser("render", add_help=False, help="Render 1080x1920 60fps vertical Short/Reel with dynamic word captions")
+    sub.add_parser("render", add_help=False, help="Render 1080x1920 60fps vertical Short/Reel (local or Docker worker)")
+
+    p_qa = sub.add_parser("queue-add", help="Validate and add a clip entry to queue.json")
+    p_qa.add_argument("--id", required=True)
+    p_qa.add_argument("--video", required=True, help="Path to rendered MP4 file")
+    p_qa.add_argument("--youtube-title", default="")
+    p_qa.add_argument("--youtube-description", default="")
+    p_qa.add_argument("--youtube-tags", default="")
+    p_qa.add_argument("--instagram-caption", default="")
+    p_qa.add_argument("--instagram-first-comment", default="")
+    p_qa.add_argument("--target-platforms", default="youtube,instagram")
+    p_qa.add_argument("--scheduled-date", default="")
+    p_qa.add_argument("--source-video-id", default="")
+    p_qa.add_argument("--source-channel-url", default="")
+    p_qa.add_argument("--start-sec", type=float, default=None)
+    p_qa.add_argument("--end-sec", type=float, default=None)
+    p_qa.add_argument("--duration-sec", type=float, default=None)
+    p_qa.add_argument("--creator", default="")
+    p_qa.add_argument("--topic", default="")
+    p_qa.add_argument("--game", default="")
+    p_qa.add_argument("--render-mode", default="")
+    p_qa.add_argument("--hook1", default="")
+
+    sub.add_parser("queue-list", help="Show items and status in queue.json")
     sub.add_parser("stats", help="Print live YouTube Analytics + Instagram Insights performance JSON")
     sub.add_parser("publish", add_help=False, help="Publish next pending queue.json item to YouTube Shorts & Instagram Reels")
 
@@ -170,7 +414,11 @@ def main() -> int:
     if args.command == "scout":
         return _run_module("scout_trends.py", unknown)
     if args.command == "render":
-        return _run_module("render_clip.py", unknown)
+        return cmd_render(unknown)
+    if args.command == "queue-add":
+        return cmd_queue_add(args)
+    if args.command == "queue-list":
+        return cmd_queue_list()
     if args.command == "stats":
         return _run_module("autopost.py", ["--stats", *unknown])
     if args.command == "publish":

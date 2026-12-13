@@ -5,8 +5,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fontconfig \
     fonts-dejavu-core \
     curl \
+    unzip \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Install Deno JS runtime required by modern yt-dlp (>= 2025.11.12) for YouTube extraction
+RUN (curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh) || true
 
 # Install open-source Poppins ExtraBold for crisp Shorts/Reels captions (falls back cleanly to DejaVu Sans if offline)
 RUN mkdir -p /app/fonts \

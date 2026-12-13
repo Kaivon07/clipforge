@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -222,14 +223,14 @@ def find_transcript_peaks(
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-        tmp_base = Path("/tmp/cfpeak_local")
+        tmp_base = Path(tempfile.gettempdir()) / "cfpeak_local"
         subprocess.run(
             [*base_cmd, "--skip-download", "--write-auto-subs", "--sub-format", "json3", "--sub-langs", "en", "-o", str(tmp_base), video_url],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=60,
         )
-        sub_file = Path("/tmp/cfpeak_local.en.json3")
+        sub_file = Path(f"{tmp_base}.en.json3")
         raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file.exists() else "{}"
         sub_file.unlink(missing_ok=True)
 
@@ -443,7 +444,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     ig_insights_enabled = False
     ig_tok = os.getenv("IG_ACCESS_TOKEN", "").strip()
     ig_uid = os.getenv("IG_USER_ID", "").strip()
-    ig_ver = os.getenv("IG_GRAPH_VERSION", "v21.0").strip()
+    ig_ver = os.getenv("IG_GRAPH_VERSION", "v27.0").strip()
     if ig_tok and ig_uid:
         try:
             r = requests.get(
@@ -569,7 +570,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     dur_buckets = preset.get("duration_buckets") or [
         {"max_sec": 20, "name": "tight_<=20s", "target_range": "14-20s", "rule": "Cut tight ending on punchline."},
         {"max_sec": 30, "name": "sweet_21_30s", "target_range": "20-28s", "rule": "Keep setup->payoff crisp inside 20-28s."},
-        {"max_sec": null, "name": "long_31s+", "target_range": "28-38s", "rule": "Sustain tension every 3-4 seconds."},
+        {"max_sec": None, "name": "long_31s+", "target_range": "28-38s", "rule": "Sustain tension every 3-4 seconds."},
     ]
 
     def _duration_bucket(dur: float | None) -> str:
@@ -749,6 +750,7 @@ def main() -> int:
     parser.add_argument("--preset", default="", help="Preset name ('gaming', 'podcast') or path to custom preset JSON")
     parser.add_argument("--feed-url", help="Inspect a specific official creator YouTube /videos|/streams or Twitch /videos URL")
     parser.add_argument("--transcript-peaks", help="Find highest-energy spoken hook windows in an official YouTube video")
+    parser.add_argument("--verify-channels", action="store_true", help="Verify preset official_channels return matching YouTube channel IDs")
     parser.add_argument("--performance-stats", action="store_true", help="Fetch live YouTube Data+Analytics & IG Insights stats")
     parser.add_argument("--min-duration", type=int, default=-1, help="Override minimum source length in seconds")
     parser.add_argument("--limit", type=int, default=4, help="Entries per feed/query")
@@ -759,6 +761,24 @@ def main() -> int:
     channels = preset.get("official_channels", [])
     official_ids = {c["channel_id"]: c["creator"] for c in channels}
     used_segments, hist = load_used_segments_and_history()
+
+    if args.verify_channels:
+        results = []
+        for c in channels:
+            url = (c.get("feeds") or [""])[0]
+            try:
+                data = run_ytdlp_flat(url, limit=1)
+                actual = data.get("channel_id") or ""
+                results.append({
+                    "creator": c.get("creator"),
+                    "expected_id": c.get("channel_id"),
+                    "actual_id": actual,
+                    "ok": bool(actual and actual == c.get("channel_id")),
+                })
+            except Exception as exc:
+                results.append({"creator": c.get("creator"), "expected_id": c.get("channel_id"), "ok": False, "error": str(exc)})
+        print(json.dumps(results, indent=2))
+        return 0 if all(r.get("ok") for r in results) else 1
 
     if args.performance_stats:
         print(json.dumps(fetch_own_performance_feedback(hist, preset=preset), indent=2))

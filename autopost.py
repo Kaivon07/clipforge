@@ -61,7 +61,7 @@ def load_config() -> dict:
         "yt_privacy": os.getenv("YOUTUBE_PRIVACY", "private").strip().lower(),
         "yt_secret": BASE_DIR / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json"),
         "yt_token": BASE_DIR / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json"),
-        "ig_ver": os.getenv("IG_GRAPH_VERSION", "v21.0").strip(),
+        "ig_ver": os.getenv("IG_GRAPH_VERSION", "v27.0").strip(),
         "ig_user_id": os.getenv("IG_USER_ID", "").strip(),
         "ig_token": os.getenv("IG_ACCESS_TOKEN", "").strip(),
         "meta_app_id": os.getenv("META_APP_ID", "").strip(),
@@ -246,7 +246,11 @@ def upload_youtube(
 
     vid = response["id"]
     actual_privacy = response.get("status", {}).get("privacyStatus", cfg["yt_privacy"])
-    return {"video_id": vid, "privacy": actual_privacy, "url": f"https://www.youtube.com/shorts/{vid}"}
+    out = {"video_id": vid, "privacy": actual_privacy, "url": f"https://www.youtube.com/shorts/{vid}"}
+    if actual_privacy != cfg["yt_privacy"]:
+        out["privacy_mismatch"] = f"requested={cfg['yt_privacy']} actual={actual_privacy}"
+        print(f"[YouTube] WARNING: {out['privacy_mismatch']}")
+    return out
 
 
 def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool = True) -> tuple[str, str]:
@@ -398,7 +402,23 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
     return {"media_id": media_id, "permalink": permalink, "comment_id": comment_id}
 
 
-def pick_next_queue_item(queue_path: Path) -> tuple[list[dict], int | None]:
+def validate_queue_item(item: dict, platforms: set[str]) -> Path:
+    missing = [k for k in ("id", "video_path") if not item.get(k)]
+    if "youtube" in platforms:
+        for k in ("youtube_title", "youtube_description"):
+            if not item.get(k):
+                missing.append(k)
+    if "instagram" in platforms and not item.get("instagram_caption"):
+        missing.append("instagram_caption")
+    if missing:
+        raise ValueError(f"Queue item [{item.get('id', '?')}] missing required fields: {', '.join(missing)}")
+    video_path = Path(item["video_path"])
+    if not video_path.exists():
+        raise FileNotFoundError(f"Queued video does not exist: {video_path}")
+    return video_path
+
+
+def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_run: bool = False) -> tuple[list[dict], int | None]:
     if not queue_path.exists():
         return [], None
     items = json.loads(queue_path.read_text())
@@ -409,7 +429,14 @@ def pick_next_queue_item(queue_path: Path) -> tuple[list[dict], int | None]:
         sched = item.get("scheduled_date")
         if sched and sched > today:
             continue
-        return items, idx
+        try:
+            validate_queue_item(item, platforms)
+            check_duplicate_segment(item)
+            return items, idx
+        except Exception as exc:
+            print(f"[Queue] Skipping invalid/duplicate item #{idx} ({item.get('id', '?')}): {exc}")
+            if not dry_run:
+                item["last_error"] = str(exc)
     return items, None
 
 
@@ -452,6 +479,7 @@ def main() -> int:
     ap.add_argument("--cleanup-deploy-id", default="", help="Delete a specific Netlify draft preview deploy ID")
     ap.add_argument("--queue", default="queue.json", help="Queue JSON path relative to project")
     ap.add_argument("--platforms", default="youtube,instagram", help="Comma-separated: youtube,instagram")
+    ap.add_argument("--mark-posted", action="store_true", help="Mark item posted even if only a subset of target_platforms ran")
     ap.add_argument("--public-video-url", default="", help="Optional existing public HTTPS .mp4 URL for IG")
     ap.add_argument("--keep-staged-media", action="store_true", help="Do not clean Netlify draft deploy after IG publish")
     args = ap.parse_args()
@@ -470,21 +498,18 @@ def main() -> int:
     if args.check or args.live_check:
         return check_status(cfg, live=args.live_check)
 
+    platforms = {p.strip().lower() for p in args.platforms.split(",") if p.strip()}
     queue_path = BASE_DIR / args.queue
-    items, idx = pick_next_queue_item(queue_path)
+    items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
+    if not args.dry_run and queue_path.exists():
+        queue_path.write_text(json.dumps(items, indent=2) + "\n")
     if idx is None:
-        print("No due pending items in queue.json.")
+        print("No due valid pending items in queue.json.")
         return 0
 
     item = items[idx]
-    video_path = Path(item["video_path"])
-    if not video_path.exists():
-        raise FileNotFoundError(f"Queued video does not exist: {video_path}")
-
-    platforms = {p.strip().lower() for p in args.platforms.split(",") if p.strip()}
+    video_path = validate_queue_item(item, platforms)
     print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(platforms)}")
-
-    check_duplicate_segment(item)
 
     if args.dry_run:
         print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(platforms), "yt_privacy": cfg["yt_privacy"]}, indent=2))
@@ -510,7 +535,7 @@ def main() -> int:
 
     if "youtube" in platforms and "youtube" not in results:
         try:
-            results["youtube"] = upload_youtube(
+            yt_res = upload_youtube(
                 cfg,
                 video_path,
                 item["youtube_title"],
@@ -518,7 +543,10 @@ def main() -> int:
                 item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
                 category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
             )
+            results["youtube"] = yt_res
             print(f"[YouTube] Done: {results['youtube']}")
+            if yt_res.get("privacy_mismatch"):
+                errors.append(f"youtube privacy mismatch ({yt_res['privacy_mismatch']})")
             queue_path.write_text(json.dumps(items, indent=2) + "\n")
         except Exception as exc:
             errors.append(f"youtube: {exc}")
@@ -546,7 +574,10 @@ def main() -> int:
                 cleanup_netlify_media(cfg, staged_deploy_id)
 
     results["timestamp"] = datetime.now().isoformat()
-    if all(p in results for p in platforms):
+    target_platforms = {p.lower() for p in (item.get("target_platforms") or ["youtube", "instagram"])}
+    required_done = platforms if args.mark_posted else (target_platforms | platforms)
+    if not errors and all(p in results for p in required_done):
+        item.pop("last_error", None)
         item["status"] = "posted"
         item["posted_at"] = results["timestamp"]
         queue_path.write_text(json.dumps(items, indent=2) + "\n")
@@ -554,8 +585,12 @@ def main() -> int:
         return 0
 
     queue_path.write_text(json.dumps(items, indent=2) + "\n")
-    print(f"Partial failure ({'; '.join(errors)}). Completed platforms saved so retry won't duplicate.")
-    return 1
+    if errors:
+        print(f"Incomplete ({'; '.join(errors)}). Completed uploads saved so retry won't duplicate.")
+        return 1
+    pending_left = sorted(required_done - set(results.keys()))
+    print(f"Saved {sorted(platforms)}; item remains pending until {pending_left} also complete (or pass --mark-posted).")
+    return 0
 
 
 if __name__ == "__main__":
