@@ -45,11 +45,13 @@ def _ollama_running(base_url: str) -> list[str]:
 
 
 def _pick_ollama_model(installed: list[str], preferred: str) -> str:
-    if preferred and preferred in installed:
-        return preferred
-    for cand in ("qwen2.5:3b", "llama3.2:3b", "gemma3:4b", "qwen2.5:7b", "llama3.1:8b"):
+    if preferred:
         for m in installed:
-            if m.startswith(cand.split(":")[0]) and cand.split(":")[1] in m:
+            if m == preferred or m.startswith(preferred + ":"):
+                return m
+    for cand in ("qwen3.5:4b", "qwen3.5", "qwen2.5:3b", "llama3.2:3b", "gemma3:4b", "qwen2.5:7b", "llama3.1"):
+        for m in installed:
+            if m == cand or m.startswith(cand + ":") or (":" in cand and m.startswith(cand.split(":")[0]) and cand.split(":")[1] in m):
                 return m
     return installed[0] if installed else preferred
 
@@ -99,18 +101,20 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
     msg: dict = {"role": "user", "content": prompt}
     if images_b64:
         msg["images"] = images_b64
-    r = requests.post(
-        f"{base_url}/api/chat",
-        json={
-            "model": model,
-            "messages": [msg],
-            "stream": False,
-            "format": "json",
-            "keep_alive": 0,  # free 8GB unified RAM right after inference before FFmpeg encodes
-            "options": {"temperature": 0.2, "num_predict": 450},
-        },
-        timeout=45,
-    )
+    payload: dict = {
+        "model": model,
+        "messages": [msg],
+        "stream": False,
+        "format": "json",
+        "keep_alive": 0,  # free unified RAM right after inference before FFmpeg encodes
+        "options": {"temperature": 0.2, "num_predict": 450},
+    }
+    if "qwen3" in model.lower():
+        payload["think"] = False
+    r = requests.post(f"{base_url}/api/chat", json=payload, timeout=45)
+    if r.status_code == 400 and "think" in payload:
+        payload.pop("think", None)
+        r = requests.post(f"{base_url}/api/chat", json=payload, timeout=45)
     r.raise_for_status()
     txt = (r.json().get("message") or {}).get("content") or ""
     return _extract_json_block(txt), {"enabled": True, "provider": "ollama", "model": model}
