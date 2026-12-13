@@ -114,6 +114,7 @@ def upsert_discovered_creator(
     tier: str = "rising",
     discovery_score: float = 50.0,
     viewer_count: int = 0,
+    permission_status: str = "unverified_discovery",
 ) -> dict:
     key = name.strip().lower()
     if not key:
@@ -127,7 +128,7 @@ def upsert_discovered_creator(
             "channel_id": channel_id,
             "twitch_login": twitch_login.lower(),
             "feeds": feeds or [],
-            "permission_status": "official_feed",
+            "permission_status": permission_status,
             "campaign_tags": [],
             "games": [],
             "clips_posted": 0,
@@ -154,6 +155,29 @@ def upsert_discovered_creator(
     rec["platform_hint"] = platform
     rec["last_scouted_at"] = _now_iso()
     return rec
+
+
+def approve_creator(base_dir: Path, creator_name: str, status: str = "creator_approved") -> bool:
+    """Explicitly promote/block a creator's permission_status in creators_db.json."""
+    if status not in ("official_feed", "creator_approved", "campaign_eligible", "blocked", "unverified_discovery"):
+        raise ValueError(f"Unsupported permission status: {status}")
+    db = load_creator_db(base_dir)
+    key = creator_name.strip().lower()
+    if key not in db["creators"]:
+        return False
+    db["creators"][key]["permission_status"] = status
+    save_creator_db(base_dir, db)
+    return True
+
+
+def _verified_official_ids(db: dict) -> set[str]:
+    """Only treat explicitly verified seed/approved channels as trusted official IDs (never auto-trust scraped hits)."""
+    trusted = {"official_feed", "creator_approved", "campaign_eligible"}
+    return {
+        str(rec.get("channel_id") or "")
+        for rec in db.get("creators", {}).values()
+        if rec.get("channel_id") and rec.get("permission_status") in trusted
+    }
 
 
 def sync_creator_performance(db: dict, perf_feedback: dict, hist: list[dict]) -> dict:
@@ -376,20 +400,22 @@ def discover_youtube_creators(
                 dur = float(e.get("duration") or 0.0)
                 if dur and dur < max(60, int(min_duration)):
                     continue
-                is_official = (cid in (official_ids or set())) or not CLIP_REPOST_PENALTY_RE.search(channel)
+                is_official = cid in (official_ids or set())
+                name_clean = bool(channel and not CLIP_REPOST_PENALTY_RE.search(channel))
                 age_hours = 24.0
                 if e.get("timestamp"):
                     age_hours = max(1.0, (now_ts - float(e["timestamp"])) / 3600.0)
                 velocity = round(views / age_hours, 1)
-                if is_official and channel and cid:
+                if name_clean and channel and cid:
                     upsert_discovered_creator(
                         db,
                         name=channel,
                         platform="youtube",
                         channel_id=cid,
                         feeds=[f"https://www.youtube.com/channel/{cid}/videos"],
-                        tier="watchlist" if cid in (official_ids or set()) else "discovered",
+                        tier="watchlist" if is_official else "discovered",
                         discovery_score=min(98.0, 40.0 + (velocity ** 0.32)),
+                        permission_status="official_feed" if is_official else "unverified_discovery",
                     )
                 candidates.append({
                     "video_id": vid,
@@ -399,14 +425,15 @@ def discover_youtube_creators(
                     "view_count": views,
                     "duration": dur,
                     "view_velocity_per_hr": velocity,
-                    "is_likely_original_creator": is_official,
+                    "is_verified_official": is_official,
+                    "is_likely_original_creator": is_official or name_clean,
                     "url": e.get("url") or f"https://www.youtube.com/watch?v={vid}",
                     "query": q,
                 })
         except Exception:
             continue
 
-    candidates.sort(key=lambda x: (x["is_likely_original_creator"], x["view_velocity_per_hr"], x["view_count"]), reverse=True)
+    candidates.sort(key=lambda x: (x["is_verified_official"], x["is_likely_original_creator"], x["view_velocity_per_hr"], x["view_count"]), reverse=True)
     return {"candidates": candidates[:12]}
 
 
@@ -425,7 +452,7 @@ def run_discovery_cycle(
     db = load_creator_db(base_dir, seed_channels=seed_channels)
     if perf_feedback is not None:
         sync_creator_performance(db, perf_feedback, hist or [])
-    official_ids = {rec.get("channel_id", "") for rec in db["creators"].values() if rec.get("channel_id")}
+    official_ids = _verified_official_ids(db)
     twitch = (
         discover_twitch_rising_and_clips(base_dir, db)
         if niche == "gaming"

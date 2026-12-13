@@ -451,8 +451,13 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
         try:
             db = json.loads(db_path.read_text(encoding="utf-8"))
             rec = (db.get("creators") or {}).get(creator) or {}
-            if rec.get("permission_status") == "blocked":
+            perm = rec.get("permission_status", "")
+            if perm == "blocked":
                 raise PermissionError(f"Creator '{item.get('creator')}' is marked blocked in creators_db.json")
+            if perm == "unverified_discovery" and not item.get("permission_verified"):
+                raise PermissionError(
+                    f"Creator '{item.get('creator')}' is 'unverified_discovery'; approve creator or set permission_verified=true"
+                )
         except PermissionError:
             raise
         except Exception:

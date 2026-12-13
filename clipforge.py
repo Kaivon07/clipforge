@@ -477,6 +477,9 @@ def main() -> int:
     sub.add_parser("auth", add_help=False, help="Run YouTube Data + Analytics OAuth flow")
     sub.add_parser("scout", add_help=False, help="Run official-source trend scout + stats adaptation")
     sub.add_parser("discover", add_help=False, help="Discover rising Twitch/YouTube creators & update creators_db.json")
+    p_app = sub.add_parser("approve-creator", help="Promote or block a discovered creator in creators_db.json")
+    p_app.add_argument("creator", help="Creator name as listed in creators_db.json")
+    p_app.add_argument("--status", choices=["creator_approved", "official_feed", "campaign_eligible", "blocked"], default="creator_approved")
     sub.add_parser("pipeline", add_help=False, help="End-to-end scout -> multi-signal highlight -> render -> queue pipeline")
     sub.add_parser("render", add_help=False, help="Render 1080x1920 60fps vertical Short/Reel (local or Docker worker)")
 
@@ -539,6 +542,11 @@ def main() -> int:
         return _run_module("scout_trends.py", unknown)
     if args.command == "discover":
         return _run_module("scout_trends.py", ["--discover", *unknown])
+    if args.command == "approve-creator":
+        import discovery
+        ok = discovery.approve_creator(BASE_DIR, args.creator, status=args.status)
+        print(f"Creator '{args.creator}' -> {args.status}" if ok else f"Creator '{args.creator}' not found in creators_db.json")
+        return 0 if ok else 1
     if args.command == "pipeline":
         return _run_module("pipeline.py", unknown)
     if args.command == "render":

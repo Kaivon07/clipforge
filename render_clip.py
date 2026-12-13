@@ -204,7 +204,8 @@ def detect_source_fps(src: Path, cap_fps: int = 60) -> int:
         return 30
 
 
-def clean_ascii(text: str) -> str:
+def clean_subtitle_text(text: str) -> str:
+    """Clean smart quotes and strip control chars / ASS braces while preserving UTF-8 scripts (e.g. Hindi/Devanagari)."""
     replacements = {
         "\u2014": "-",
         "\u2013": "-",
@@ -216,7 +217,11 @@ def clean_ascii(text: str) -> str:
     }
     for k, v in replacements.items():
         text = text.replace(k, v)
-    return "".join(ch for ch in text if 32 <= ord(ch) <= 126).strip()
+    text = re.sub(r"[{}]", "", text)
+    return "".join(ch for ch in text if ord(ch) >= 32 and ch != "\x7f").strip()
+
+
+clean_ascii = clean_subtitle_text
 
 
 def ass_time(t: float) -> str:
@@ -245,7 +250,7 @@ def extract_json3_words(json3_path: Path, clip_start: float, clip_dur: float, su
         if t0 is None or not segs:
             continue
         for seg in segs:
-            txt = clean_ascii(seg.get("utf8", "").replace("\n", " "))
+            txt = clean_subtitle_text(seg.get("utf8", "").replace("\n", " "))
             txt = txt.replace(">>", " ").strip()
             if not txt or (txt.startswith("[") and txt.endswith("]")):
                 continue
@@ -309,9 +314,9 @@ def write_ass(
     platform_preset: str = "universal",
 ) -> None:
     ev = []
-    h1 = clean_ascii(hook1)
-    h2 = clean_ascii(hook2)
-    bottom = clean_ascii(cta)
+    h1 = clean_subtitle_text(hook1)
+    h2 = clean_subtitle_text(hook2)
+    bottom = clean_subtitle_text(cta)
 
     hook_y = 220 if mode == "blur_card" else 170
     if h1 and h2 and h1.lower() != h2.lower():

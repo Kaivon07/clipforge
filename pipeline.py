@@ -24,22 +24,26 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 
 
-def _pick_source_candidate(disc_res: dict, perf_feedback: dict, scout_mod, preset: dict | None) -> dict | None:
-    """Pick top eligible official/rising VOD respecting back-to-back rotation and blocked creators."""
+def _pick_source_candidate(
+    disc_res: dict,
+    perf_feedback: dict,
+    scout_mod,
+    preset: dict | None,
+    *,
+    allow_unverified: bool = False,
+) -> dict | None:
+    """Pick top eligible verified official VOD respecting back-to-back rotation and blocked creators."""
     playbook = perf_feedback.get("adaptation_playbook") or {}
     eligible = {c.lower() for c in playbook.get("eligible_creators_not_in_last_3", [])}
 
-    # Check YouTube discovery candidates first (fastest direct VOD + heatmap/transcript inspectable)
+    # Check YouTube discovery candidates first: require verified official channel unless allow_unverified=True
     yt_cands = (disc_res.get("youtube") or {}).get("candidates") or []
     for c in yt_cands:
-        if not c.get("is_likely_original_creator"):
+        if not c.get("is_verified_official") and not (allow_unverified and c.get("is_likely_original_creator")):
             continue
         cr = (c.get("channel") or "").strip()
         if eligible and cr and cr.lower() not in eligible:
-            # Prefer rotation when watchlist overlap exists, allow rising newly-discovered creators
-            in_watchlist = cr.lower() in {x.get("creator", "").lower() for x in (disc_res.get("top_creators_in_db") or []) if x.get("tier") == "watchlist"}
-            if in_watchlist:
-                continue
+            continue
         return {
             "platform": "youtube",
             "creator": cr or "DiscoveredCreator",
@@ -48,6 +52,7 @@ def _pick_source_candidate(disc_res: dict, perf_feedback: dict, scout_mod, prese
             "video_id": c.get("video_id", ""),
             "channel_id": c.get("channel_id", ""),
             "view_count": c.get("view_count", 0),
+            "is_verified_official": bool(c.get("is_verified_official")),
         }
 
     # Fallback: query official channels directly via scout_mod
@@ -100,8 +105,14 @@ def run_pipeline(
     auto_queue: bool = False,
     trim_dead_air: bool = True,
     platform_preset: str = "universal",
+    sub_lang: str = "",
+    allow_unverified: bool = False,
+    allow_fallback: bool = False,
+    skip_rerank: bool = False,
 ) -> dict:
+    import os
     import discovery
+    import reranker
     import scout_trends
 
     has_preset = hasattr(scout_trends, "load_preset")
@@ -135,29 +146,65 @@ def run_pipeline(
         min_duration=max(60, int((preset or {}).get("min_source_duration_sec") or 60)),
     )
 
+    picked_verified = True
     if not video_url:
-        cand = _pick_source_candidate(disc_res, perf, scout_trends, preset)
+        cand = _pick_source_candidate(disc_res, perf, scout_trends, preset, allow_unverified=allow_unverified)
         if not cand:
-            return {"ok": False, "error": "No eligible source video discovered."}
+            return {"ok": False, "error": "No eligible verified creator VOD discovered (pass --allow-unverified to include new channels)."}
         video_url = cand["url"]
         creator = creator or cand["creator"]
         title_hint = cand["title"]
+        picked_verified = bool(cand.get("is_verified_official", True))
     else:
         title_hint = ""
 
+    lang_arg = (sub_lang or os.getenv("CLIPFORGE_SUB_LANGS", "en")).strip() or "en"
     if has_preset:
-        ms = scout_trends.find_multi_signal_highlights(video_url, used_segments, preset=preset, window_sec=chosen_dur)
+        ms = scout_trends.find_multi_signal_highlights(video_url, used_segments, preset=preset, window_sec=chosen_dur, sub_lang=lang_arg)
     else:
-        ms = scout_trends.find_multi_signal_highlights(video_url, window_sec=chosen_dur)
+        ms = scout_trends.find_multi_signal_highlights(video_url, window_sec=chosen_dur, sub_lang=lang_arg)
 
     creator = creator or ms.get("channel") or "Creator"
     title_hint = ms.get("title") or title_hint
     top_hls = ms.get("fused_highlights") or []
-    best = top_hls[0] if top_hls else {"start_sec": 30, "end_sec": 30 + int(chosen_dur), "duration_sec": chosen_dur, "signals_matched": ["fallback"], "snippet": ""}
+    if not top_hls:
+        if not allow_fallback:
+            return {
+                "ok": False,
+                "error": "No reliable highlight signal detected across heatmap, chat, transcript, or audio.",
+                "video_url": video_url,
+                "creator": creator,
+            }
+        top_hls = [{"start_sec": 30, "end_sec": 30 + int(chosen_dur), "duration_sec": chosen_dur, "signals_matched": ["explicit_fallback"], "score": 0.0, "snippet": ""}]
 
+    rejected_notes: list[str] = []
+    fb_path = BASE_DIR / "clip_feedback.json"
+    if fb_path.exists():
+        try:
+            fb_rows = json.loads(fb_path.read_text(encoding="utf-8"))
+            rejected_notes = [f"{r.get('creator','')}: {r.get('reason','')}" for r in fb_rows if r.get("verdict") == "rejected" and r.get("reason")][-6:]
+        except Exception:
+            rejected_notes = []
+
+    niche_label = preset.get("niche") if preset else "gaming"
+    rerank_res = (
+        {"reranked": False, "reason": "skipped by --no-rerank", "selected": top_hls[0]}
+        if skip_rerank
+        else reranker.rerank_highlights(top_hls, video_title=title_hint, creator=creator, niche=niche_label, rejected_notes=rejected_notes)
+    )
+    if rerank_res.get("reranked") and rerank_res.get("verdict") == "reject_all" and not allow_fallback:
+        return {
+            "ok": False,
+            "error": f"Semantic reranker rejected all candidates: {rerank_res.get('reason')}",
+            "video_url": video_url,
+            "candidates": top_hls,
+        }
+
+    best = rerank_res.get("selected") or top_hls[0]
     clip_start = max(0, int(best["start_sec"]))
     clip_dur = max(10.0, min(40.0, float(best.get("duration_sec") or chosen_dur)))
-    hook1 = _suggest_hook1(best.get("snippet", ""), title_hint)
+    hook1 = rerank_res.get("suggested_hook1") or _suggest_hook1(best.get("snippet", ""), title_hint)
+    yt_suggested = rerank_res.get("suggested_title") or f"{hook1.title()} ({creator}) #shorts"
 
     render_script = "render_clip.py" if (BASE_DIR / "render_clip.py").exists() else "daily_render_template.py"
     slug = re.sub(r"[^a-z0-9]+", "_", creator.lower()).strip("_") or "clip"
@@ -170,12 +217,16 @@ def run_pipeline(
         "ok": True,
         "mode": "execute" if execute_render else "plan_only",
         "creator": creator,
-        "topic": topic or (preset.get("niche") if preset else "gaming"),
+        "verified_official_source": picked_verified,
+        "topic": topic or niche_label,
         "source_url": video_url,
         "source_title": title_hint,
+        "sub_lang": lang_arg,
         "signals_available": ms.get("signals_available", []),
         "selected_highlight": best,
+        "rerank": {k: v for k, v in rerank_res.items() if k not in ("candidates", "selected")},
         "recommended_hook1": hook1,
+        "recommended_yt_title": yt_suggested,
         "render_script": render_script,
         "crop_profile": creator,
         "target_duration_sec": clip_dur,
@@ -190,8 +241,8 @@ def run_pipeline(
     assets_dir = BASE_DIR / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
     raw_base = assets_dir / f"src_{slug}_{stamp}"
-    sec_s = max(0, clip_start - 5)
-    sec_e = clip_start + int(round(clip_dur)) + 6
+    sec_s = max(0, clip_start - 10)
+    sec_e = clip_start + int(round(clip_dur)) + 10
 
     ytdlp_bin = shutil.which("yt-dlp")
     base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
@@ -202,7 +253,7 @@ def run_pipeline(
             "--force-keyframes-at-cuts",
             "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
             "--merge-output-format", "mp4",
-            "--write-auto-subs", "--sub-format", "json3", "--sub-langs", "en",
+            "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
             "-o", f"{raw_base}.%(ext)s",
             video_url,
         ],
@@ -216,9 +267,22 @@ def run_pipeline(
         if not matches:
             raise FileNotFoundError("Downloaded source MP4 missing after yt-dlp --download-sections")
         raw_mp4 = matches[0]
-    subs_json = Path(f"{raw_base}.en.json3")
+    sub_files = sorted(assets_dir.glob(f"src_{slug}_{stamp}.*.json3"))
+    subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
 
+    # Measure audio RMS peaks inside the padded download so non-verbal loudness/laughter is factored in
     rel_start = float(clip_start - sec_s)
+    try:
+        audio_info = scout_trends.find_audio_peaks(str(raw_mp4), preset=preset, window_sec=clip_dur) if has_preset else scout_trends.find_audio_peaks(str(raw_mp4), window_sec=clip_dur)
+        top_aud = (audio_info.get("top_audio_peaks") or [])
+        if top_aud:
+            plan["audio_peak_refinement"] = top_aud[0]
+            if "audio" not in best.get("signals_matched", []):
+                best.setdefault("signals_matched", []).append("audio")
+                rel_start = float(top_aud[0]["start_sec"])
+                clip_start = sec_s + int(round(rel_start))
+    except Exception:
+        pass
     render_cmd = [
         sys.executable, str(BASE_DIR / render_script),
         "--src", str(raw_mp4),
@@ -238,6 +302,9 @@ def run_pipeline(
 
     proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
     plan["render_result"] = json.loads(proc.stdout or "{}")
+    v_frames = plan["render_result"].get("verify_frames") or []
+    if v_frames:
+        plan["vision_qa"] = reranker.check_rendered_keyframes_vision(v_frames)
 
     if auto_queue:
         qpath = BASE_DIR / "queue.json"
@@ -250,12 +317,13 @@ def run_pipeline(
             "scheduled_date": "",
             "video_path": str(out_mp4.resolve()),
             "target_platforms": ["youtube", "instagram"],
-            "youtube_title": f"{hook1.title()} ({creator}) #shorts",
+            "youtube_title": yt_suggested,
             "youtube_description": f"Clip sourced from {creator}'s official channel.\n{video_url}\n#gaming #shorts",
             "instagram_caption": f"{hook1.title()} via {creator}! Save & share with your duo. #gaming #reels",
             "creator": creator,
             "topic": plan["topic"],
-            "sourcing_type": "official_feed",
+            "sourcing_type": "official_feed" if picked_verified else "discovered",
+            "permission_verified": picked_verified,
             "source_video_id": vid_id,
             "start_sec": clip_start,
             "end_sec": clip_start + int(round(clip_dur)),
@@ -280,6 +348,10 @@ def main() -> int:
     ap.add_argument("--queue", action="store_true", help="Also append rendered clip to queue.json (implies --render)")
     ap.add_argument("--no-trim-dead-air", action="store_true", help="Disable FFmpeg dead-air jump cuts")
     ap.add_argument("--platform-preset", choices=["universal", "youtube", "instagram"], default="universal")
+    ap.add_argument("--sub-lang", default="", help="Subtitle language(s), e.g. en or hi,en")
+    ap.add_argument("--allow-unverified", action="store_true", help="Allow newly discovered channels not yet in verified allowlist")
+    ap.add_argument("--allow-fallback", action="store_true", help="Allow fallback if no highlight signal meets threshold")
+    ap.add_argument("--no-rerank", action="store_true", help="Skip local Ollama / LLM semantic reranking")
     args = ap.parse_args()
 
     execute = bool(args.render or args.queue)
@@ -292,6 +364,10 @@ def main() -> int:
         auto_queue=args.queue,
         trim_dead_air=not args.no_trim_dead_air,
         platform_preset=args.platform_preset,
+        sub_lang=args.sub_lang,
+        allow_unverified=args.allow_unverified,
+        allow_fallback=args.allow_fallback,
+        skip_rerank=args.no_rerank,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

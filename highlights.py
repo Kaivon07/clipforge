@@ -19,9 +19,32 @@ from pathlib import Path
 from typing import Callable
 
 CHAT_REACTION_RE = re.compile(
-    r"\b(w|l|kekw|omegalul|lul|lulw|pog|poggers|clip|clipped|insane|clutch|no way|omg|bro|lol|cooked|what|crazy|gg)\b",
+    r"\b(kekw|omegalul|lulw|pog|poggers|pogchamp|clip|clipped|insane|clutch|no way|omg|wtf|holy|cooked|crazy|gg|w+|l+)\b",
     re.I,
 )
+CHAT_NOISE_RE = re.compile(
+    r"\b(giveaway|raffle|enter to win|type !|use code|drop your|discord\.gg|subscribe)\b",
+    re.I,
+)
+
+
+def parse_json3_words(subs_raw: str) -> list[tuple[float, str]]:
+    """Parse yt-dlp json3 subtitles into individual whitespace-tokenized words with timestamps."""
+    data = json.loads(subs_raw or "{}")
+    words: list[tuple[float, str]] = []
+    for ev in data.get("events", []):
+        t0, segs = ev.get("tStartMs"), ev.get("segs")
+        if t0 is None or not segs:
+            continue
+        for seg in segs:
+            txt = seg.get("utf8", "").replace("\n", " ").strip()
+            if not txt or (txt.startswith("[") and txt.endswith("]")):
+                continue
+            base_ts = (t0 + (seg.get("tOffsetMs") or 0)) / 1000.0
+            parts = [p for p in txt.split() if p]
+            for idx, part in enumerate(parts):
+                words.append((round(base_ts + idx * 0.08, 3), part))
+    return words
 
 
 def _overlaps_used(start_s: float, end_s: float, used_segments: list[list[float]] | None) -> bool:
@@ -82,6 +105,7 @@ def score_live_chat_bursts(
 
     bins: dict[int, int] = defaultdict(int)
     emote_bins: dict[int, int] = defaultdict(int)
+    noise_bins: dict[int, int] = defaultdict(int)
     max_sec = 0
 
     for line in raw_chat_text.splitlines():
@@ -110,8 +134,11 @@ def score_live_chat_bursts(
             if runs:
                 msg_text = " ".join(str(r.get("text") or r.get("emoji", {}).get("shortcuts", [""])[0] or "") for r in runs)
                 break
-        if msg_text and CHAT_REACTION_RE.search(msg_text):
-            emote_bins[sec] += len(CHAT_REACTION_RE.findall(msg_text))
+        if msg_text:
+            if CHAT_NOISE_RE.search(msg_text):
+                noise_bins[sec] += 1
+            elif CHAT_REACTION_RE.search(msg_text):
+                emote_bins[sec] += len(CHAT_REACTION_RE.findall(msg_text))
 
     if max_sec < 10 or not bins:
         return []
@@ -129,12 +156,15 @@ def score_live_chat_bursts(
         msg_count = sum(bins.get(t, 0) for t in range(s, s + w_len))
         if msg_count < 5:
             continue
+        noise_hits = sum(noise_bins.get(t, 0) for t in range(s, s + w_len))
+        if noise_hits >= max(3, int(msg_count * 0.25)):
+            continue
         react_hits = sum(emote_bins.get(t, 0) for t in range(s, s + w_len))
         rate = msg_count / float(w_len)
         vel_ratio = round(rate / med_rate, 2)
         if vel_ratio < 1.6 and react_hits < 3:
             continue
-        score = round(min(100.0, vel_ratio * 22.0 + react_hits * 4.5 + min(20.0, msg_count * 0.5)), 1)
+        score = round(min(100.0, vel_ratio * 20.0 + react_hits * 4.5 + min(18.0, msg_count * 0.4)), 1)
         scored.append({
             "start_sec": s,
             "end_sec": s + w_len,
@@ -210,12 +240,15 @@ def fuse_highlight_signals(
             })
 
     for cl in clusters:
-        base_avg = sum(cl["raw_scores"].values()) / max(1, len(cl["raw_scores"]))
-        agreement_bonus = (len(cl["signals_matched"]) - 1) * 18.0
+        vals = sorted(cl["raw_scores"].values(), reverse=True)
+        strongest = vals[0]
+        support_avg = sum(vals[1:]) / len(vals[1:]) if len(vals) > 1 else strongest
+        # Calibrated score balances strongest signal peak with corroborating signal boost
+        agreement_bonus = min(24.0, (len(cl["signals_matched"]) - 1) * 12.0)
         cl["signal_agreement_count"] = len(cl["signals_matched"])
-        cl["score"] = round(base_avg + agreement_bonus, 1)
+        cl["score"] = round(strongest * 0.65 + support_avg * 0.35 + agreement_bonus, 1)
 
-    clusters.sort(key=lambda x: (x["signal_agreement_count"], x["score"]), reverse=True)
+    clusters.sort(key=lambda x: (x["score"], x["signal_agreement_count"]), reverse=True)
     return clusters[:8]
 
 
@@ -296,4 +329,28 @@ def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic
         "hook_style_performance": hook_style_performance,
         "platform_split_performance": platform_split,
         "game_or_topic_comparison": game_comparison,
+    }
+
+
+def load_human_feedback(base_dir: Path) -> dict:
+    """Summarize human/agent approvals and rejections saved in clip_feedback.json."""
+    fb_path = base_dir / "clip_feedback.json"
+    if not fb_path.exists():
+        return {"total": 0, "approved_count": 0, "rejected_count": 0, "recent_rejection_reasons": []}
+    try:
+        rows = json.loads(fb_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"total": 0, "approved_count": 0, "rejected_count": 0, "recent_rejection_reasons": []}
+    approved = [r for r in rows if r.get("verdict") == "approved"]
+    rejected = [r for r in rows if r.get("verdict") == "rejected"]
+    reasons = [
+        f"{r.get('creator') or r.get('stem')}: {r.get('reason')}"
+        for r in rejected[-5:]
+        if r.get("reason")
+    ]
+    return {
+        "total": len(rows),
+        "approved_count": len(approved),
+        "rejected_count": len(rejected),
+        "recent_rejection_reasons": reasons,
     }

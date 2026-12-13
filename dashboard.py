@@ -129,6 +129,17 @@ def _collect_state(base_dir: Path) -> dict:
         except Exception:
             creators_db = []
 
+    fb_path = base_dir / "clip_feedback.json"
+    clip_feedback = {}
+    if fb_path.exists():
+        try:
+            for row in json.loads(fb_path.read_text(encoding="utf-8")):
+                st = row.get("stem")
+                if st:
+                    clip_feedback[st] = row
+        except Exception:
+            clip_feedback = {}
+
     yt_secret = base_dir / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json")
     yt_token = base_dir / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json")
     ig_ver = os.getenv("IG_GRAPH_VERSION", "v27.0").strip()
@@ -164,6 +175,7 @@ def _collect_state(base_dir: Path) -> dict:
         "checks": checks,
         "stats_cache": stats_cached,
         "creators_db": creators_db,
+        "clip_feedback": clip_feedback,
     }
 
 
@@ -541,7 +553,9 @@ HTML_PAGE = r"""<!doctype html>
           frames.appendChild(fb);
         });
 
-        const tone = clip.queue_status === "posted" ? "ok" : (clip.queue_status === "pending" ? "warn" : "neutral");
+        const fb = (STATE.clip_feedback || {})[clip.stem];
+        const statusLabel = clip.queue_status !== "unqueued" ? clip.queue_status : (fb ? fb.verdict : "unqueued");
+        const tone = (statusLabel === "posted" || statusLabel === "approved") ? "ok" : (statusLabel === "rejected" ? "err" : (statusLabel === "pending" ? "warn" : "neutral"));
         const qBtn = el("button", { class: clip.queue_status === "unqueued" ? "primary" : "ghost", text: clip.queue_status === "unqueued" ? "Queue Clip" : "Queued (" + clip.queue_status + ")" });
         if (clip.queue_status !== "unqueued") qBtn.disabled = true;
         qBtn.addEventListener("click", () => {
@@ -550,17 +564,24 @@ HTML_PAGE = r"""<!doctype html>
           document.getElementById("form-error").textContent = "";
           document.getElementById("queue-modal").classList.add("open");
         });
+        const rjBtn = el("button", { class: "danger", text: fb && fb.verdict === "rejected" ? "Rejected" : "Reject" });
+        if (clip.queue_status !== "unqueued") rjBtn.classList.add("hidden");
+        rjBtn.addEventListener("click", async () => {
+          const reason = prompt("Why reject this clip? (helps avoid giveaways, dead intros, bad crop)", "weak hook / filler") || "";
+          await api("/api/feedback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stem: clip.stem, filename: clip.filename, verdict: "rejected", reason }) });
+          await refresh();
+        });
 
         grid.appendChild(el("div", { class: "card" }, [
           el("div", { class: "row" }, [
             el("strong", { style: "font-size:.92rem;word-break:break-all;", text: clip.filename }),
-            makePill(clip.queue_status, tone),
+            makePill(statusLabel, tone),
           ]),
           el("div", { class: "video-wrap" }, [el("video", { controls: "", preload: "metadata", playsinline: "", src: clip.media_url })]),
           clip.verify_frames.length ? frames : el("div", { class: "muted", text: "No QA frames found in clips/_verify/." }),
           el("div", { class: "row" }, [
             el("span", { class: "muted", text: clip.size_mb + " MB · " + clip.modified_at }),
-            qBtn,
+            el("div", { class: "actions" }, [rjBtn, qBtn]),
           ]),
         ]));
       }
@@ -708,9 +729,18 @@ HTML_PAGE = r"""<!doctype html>
       if ((STATE.creators_db || []).length) {
         const cWrap = el("div", { class: "card", style: "margin-top:1rem;" }, [el("strong", { text: "Creator Discovery DB (" + STATE.creators_db.length + " tracked)" })]);
         for (const c of STATE.creators_db) {
+          const rightSide = [el("span", { text: "perm: " + (c.permission_status || "official_feed") + " · score " + (c.discovery_score ?? "-") })];
+          if (c.permission_status === "unverified_discovery") {
+            const apBtn = el("button", { class: "ghost", type: "button", style: "padding:.22rem .55rem;font-size:.74rem;", text: "Approve" });
+            apBtn.addEventListener("click", async () => {
+              await api("/api/creator/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ creator: c.creator, status: "creator_approved" }) });
+              await refresh();
+            });
+            rightSide.push(apBtn);
+          }
           cWrap.appendChild(el("div", { class: "row muted" }, [
             el("span", { text: c.creator + " [" + (c.tier || "watchlist") + "]" }),
-            el("span", { text: "perm: " + (c.permission_status || "official_feed") + " · score " + (c.discovery_score ?? "-") }),
+            el("div", { class: "actions" }, rightSide),
           ]));
         }
         host.appendChild(cWrap);
@@ -1042,6 +1072,46 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 items.append(entry)
                 qpath.write_text(json.dumps(items, indent=2) + "\n")
                 self._send_json(HTTPStatus.OK, {"ok": True, "id": clip_id})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if parsed.path == "/api/feedback":
+            try:
+                data = self._read_json()
+                stem = str(data.get("stem") or "").strip()
+                verdict = str(data.get("verdict") or "").strip().lower()
+                if not stem or verdict not in ("approved", "rejected"):
+                    raise ValueError("stem and verdict (approved|rejected) are required")
+                fb_path = base_dir / "clip_feedback.json"
+                rows = json.loads(fb_path.read_text(encoding="utf-8")) if fb_path.exists() else []
+                rows = [r for r in rows if r.get("stem") != stem]
+                rows.append({
+                    "stem": stem,
+                    "filename": str(data.get("filename") or ""),
+                    "verdict": verdict,
+                    "reason": str(data.get("reason") or "").strip(),
+                    "creator": str(data.get("creator") or "").strip(),
+                    "timestamp": datetime.now().isoformat(),
+                })
+                fb_path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+                self._send_json(HTTPStatus.OK, {"ok": True, "stem": stem, "verdict": verdict})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if parsed.path == "/api/creator/approve":
+            try:
+                import discovery
+                data = self._read_json()
+                cname = str(data.get("creator") or "").strip()
+                status = str(data.get("status") or "creator_approved").strip()
+                if not cname:
+                    raise ValueError("creator is required")
+                ok = discovery.approve_creator(base_dir, cname, status=status)
+                if not ok:
+                    raise ValueError(f"Creator '{cname}' not found in creators_db.json")
+                self._send_json(HTTPStatus.OK, {"ok": True, "creator": cname, "status": status})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return

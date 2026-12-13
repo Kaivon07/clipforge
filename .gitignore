@@ -3,6 +3,7 @@
 secrets/
 creators.json
 creators_db.json
+clip_feedback.json
 post_history.json
 queue.json
 assets/

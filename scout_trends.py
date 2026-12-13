@@ -251,8 +251,10 @@ def score_transcript_windows(
     if not words:
         return []
     kw = preset.get("hook_keywords") or ["why", "never", "always", "wait", "insane", "truth", "actually"]
+    kw_set = {k.lower() for k in kw}
     hook_re = re.compile(r"\b(" + "|".join(re.escape(k) for k in kw) + r")\b", re.I)
-    contrast_re = re.compile(r"\b(but|however|until|except|never|nobody|secret|mistake|truth|actually|why|how|wait)\b", re.I)
+    contrast_words = [w for w in ("but", "however", "until", "except", "nobody", "secret", "mistake", "finally") if w not in kw_set]
+    contrast_re = re.compile(r"\b(" + "|".join(contrast_words) + r")\b", re.I) if contrast_words else re.compile(r"(?!x)x")
     num_re = re.compile(r"(\$?\d+[\d,]*(?:\.\d+)?[%kKmMbBxX]?|\b\d{2,}\b)")
 
     min_words = max(12, int(preset.get("transcript_min_words") or int(window_sec * 1.1)))
@@ -444,21 +446,9 @@ def find_transcript_peaks(
         raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file.exists() else "{}"
         sub_file.unlink(missing_ok=True)
 
-    data = json.loads(raw or "{}")
-    words: list[tuple[float, str]] = []
-    for ev in data.get("events", []):
-        t0 = ev.get("tStartMs")
-        segs = ev.get("segs")
-        if t0 is None or not segs:
-            continue
-        for seg in segs:
-            txt = seg.get("utf8", "").replace("\n", " ").strip()
-            if not txt or (txt.startswith("[") and txt.endswith("]")):
-                continue
-            ts = (t0 + (seg.get("tOffsetMs") or 0)) / 1000.0
-            words.append((ts, txt))
+    words = highlights.parse_json3_words(raw or "{}")
     if not words:
-        return {"video_url": video_url, "top_peaks": [], "note": "No English json3 auto-subs found"}
+        return {"video_url": video_url, "top_peaks": [], "note": "No json3 auto-subs found"}
 
     top = score_transcript_windows(words, blocked, preset, window_sec=win_sec)
     return {"video_url": video_url, "used_segments": blocked, "scoring_model": "multi_signal_v2", "top_peaks": top}
@@ -470,6 +460,7 @@ def find_multi_signal_highlights(
     preset: dict,
     media_path: str = "",
     window_sec: float | None = None,
+    sub_lang: str = "",
 ) -> dict:
     """
     Fuse YouTube 'Most Replayed' heatmap + live-chat bursts + transcript retention
@@ -481,6 +472,8 @@ def find_multi_signal_highlights(
     vid_id = vid_match.group(1) if vid_match else ""
     blocked = used_segments.get(vid_id, [])
     win_sec = float(window_sec or preset.get("transcript_peak_window_sec") or 20.0)
+    lang_arg = (sub_lang or os.getenv("CLIPFORGE_SUB_LANGS", "en")).strip() or "en"
+    sub_langs_flag = f"{lang_arg},live_chat"
 
     mode, container = resolve_worker_mode()
     meta: dict = {}
@@ -488,13 +481,14 @@ def find_multi_signal_highlights(
     chat_raw = ""
     if mode == "docker":
         worker_py = (
-            "import json, subprocess, sys; from pathlib import Path; url = sys.argv[1]; "
-            "p = subprocess.run(['yt-dlp','-J','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs','en,live_chat','-o','/tmp/cfms',url], capture_output=True, text=True); "
-            "sf = Path('/tmp/cfms.en.json3'); cf = Path('/tmp/cfms.live_chat.json'); "
-            "print(json.dumps({'meta': json.loads(p.stdout or '{}'), 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf.exists() else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''})); "
-            "sf.unlink(missing_ok=True); cf.unlink(missing_ok=True)"
+            "import json, subprocess, sys; from pathlib import Path; url, langs = sys.argv[1], sys.argv[2]; "
+            "p = subprocess.run(['yt-dlp','-J','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o','/tmp/cfms',url], capture_output=True, text=True); "
+            "sfiles = sorted(Path('/tmp').glob('cfms.*.json3')); sf = sfiles[0] if sfiles else None; "
+            "cf = Path('/tmp/cfms.live_chat.json'); "
+            "print(json.dumps({'meta': json.loads(p.stdout or '{}'), 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''})); "
+            "[f.unlink(missing_ok=True) for f in sfiles]; cf.unlink(missing_ok=True)"
         )
-        bundle = json.loads(subprocess.check_output(["docker", "exec", container, "python3", "-c", worker_py, video_url], text=True, timeout=90) or "{}")
+        bundle = json.loads(subprocess.check_output(["docker", "exec", container, "python3", "-c", worker_py, video_url, sub_langs_flag], text=True, timeout=90) or "{}")
         meta = bundle.get("meta") or {}
         subs_raw = bundle.get("subs") or "{}"
         chat_raw = bundle.get("chat") or ""
@@ -503,7 +497,7 @@ def find_multi_signal_highlights(
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
         tmp_base = Path(tempfile.gettempdir()) / f"cfms_{vid_id or 'local'}"
         proc = subprocess.run(
-            [*base_cmd, "-J", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", "en,live_chat", "-o", str(tmp_base), video_url],
+            [*base_cmd, "-J", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", sub_langs_flag, "-o", str(tmp_base), video_url],
             capture_output=True,
             text=True,
             timeout=90,
@@ -512,26 +506,19 @@ def find_multi_signal_highlights(
             meta = json.loads(proc.stdout or "{}")
         except Exception:
             meta = {}
-        sub_file = Path(f"{tmp_base}.en.json3")
+        sub_files = sorted(tmp_base.parent.glob(f"{tmp_base.name}.*.json3"))
+        sub_file = sub_files[0] if sub_files else None
         chat_file = Path(f"{tmp_base}.live_chat.json")
-        subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file.exists() else "{}"
+        subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
         chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""
-        sub_file.unlink(missing_ok=True)
+        for sf in sub_files:
+            sf.unlink(missing_ok=True)
         chat_file.unlink(missing_ok=True)
 
     heatmap_peaks = highlights.extract_heatmap_peaks(meta.get("heatmap"), used_segments=blocked, window_sec=win_sec)
     chat_peaks = highlights.score_live_chat_bursts(chat_raw, used_segments=blocked, window_sec=win_sec)
 
-    words: list[tuple[float, str]] = []
-    for ev in json.loads(subs_raw or "{}").get("events", []):
-        t0, segs = ev.get("tStartMs"), ev.get("segs")
-        if t0 is None or not segs:
-            continue
-        for seg in segs:
-            txt = seg.get("utf8", "").replace("\n", " ").strip()
-            if not txt or (txt.startswith("[") and txt.endswith("]")):
-                continue
-            words.append(((t0 + (seg.get("tOffsetMs") or 0)) / 1000.0, txt))
+    words = highlights.parse_json3_words(subs_raw)
     transcript_peaks = score_transcript_windows(words, blocked, preset, window_sec=win_sec) if words else []
 
     audio_peaks: list[dict] = []
@@ -1052,6 +1039,9 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         adaptations.append("Write IG captions specifically for DM shares/saves paired with stronger opening frame contrast.")
 
     extra_analytics = highlights.compute_extra_analytics(matched_clips, topic_field=topic_field)
+    human_feedback = highlights.load_human_feedback(BASE_DIR)
+    if human_feedback["recent_rejection_reasons"]:
+        adaptations.append("Avoid rejected clip patterns: " + "; ".join(human_feedback["recent_rejection_reasons"][-3:]))
 
     adaptation_playbook = {
         "target_duration_sec": target_duration,
@@ -1063,6 +1053,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         "pattern_correlations": pattern_correlations,
         "hook_style_performance": extra_analytics["hook_style_performance"],
         "platform_split_performance": extra_analytics["platform_split_performance"],
+        "human_feedback_summary": human_feedback,
         "eligible_creators_not_in_last_3": eligible_creators,
         "recommended_creators_priority": [
             c["creator"] for c in creator_rank if c["creator"] in eligible_creators
@@ -1120,6 +1111,7 @@ def main() -> int:
     parser.add_argument("--transcript-peaks", help="Score multi-signal retention windows in an official YouTube video")
     parser.add_argument("--multi-signal", help="Fuse YouTube heatmap, live-chat bursts, transcript & optional --media audio peaks")
     parser.add_argument("--media", default="", help="Optional local media file path for audio RMS fusion with --multi-signal")
+    parser.add_argument("--sub-lang", default="", help="Subtitle language(s) for highlight & caption extraction (default: en; e.g. hi,en)")
     parser.add_argument("--discover", action="store_true", help="Discover rising Twitch/YouTube creators & clips and update creators_db.json")
     parser.add_argument("--audio-peaks", help="Score FFmpeg RMS loudness/reaction peaks in a local video/audio file")
     parser.add_argument("--verify-channels", action="store_true", help="Verify preset official_channels return matching YouTube channel IDs")
@@ -1172,7 +1164,7 @@ def main() -> int:
         return 0
 
     if args.multi_signal:
-        print(json.dumps(find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media), indent=2))
+        print(json.dumps(find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media, sub_lang=args.sub_lang), indent=2))
         return 0
 
     if args.transcript_peaks:
