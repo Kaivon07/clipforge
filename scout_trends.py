@@ -30,7 +30,18 @@ from dotenv import load_dotenv
 import discovery
 import highlights
 
-BASE_DIR = Path(__file__).resolve().parent
+def _resolve_base_dir() -> Path:
+    env_dir = os.getenv("CLIPFORGE_BASE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    cur = Path.cwd().resolve()
+    for p in (cur, *cur.parents):
+        if (p / ".env").exists() or (p / "creators.json").exists():
+            return p
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _resolve_base_dir()
 HIST_PATH = BASE_DIR / "post_history.json"
 QUEUE_PATH = BASE_DIR / "queue.json"
 
@@ -369,6 +380,8 @@ def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = N
 
     if len(per_sec) < 5:
         return {"media_path": media_path, "top_audio_peaks": [], "note": "Insufficient audio frames"}
+    if len(per_sec) > 6:
+        per_sec = per_sec[:-1]  # drop trailing partial-second FFT buffer artifact
 
     med_db = statistics.median(per_sec)
     w_len = max(5, int(round(win_sec)))

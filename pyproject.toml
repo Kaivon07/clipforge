@@ -23,3 +23,9 @@ clipforge = "clipforge:main"
 
 [tool.setuptools]
 py-modules = ["clipforge", "auth_youtube", "discovery", "highlights", "reranker", "pipeline", "scout_trends", "render_clip", "autopost", "dashboard"]
+include-package-data = true
+
+[tool.setuptools.data-files]
+"share/clipforge/presets" = ["presets/*.json"]
+"share/clipforge/privacy_site" = ["privacy_site/*.html"]
+"share/clipforge" = ["crop_profiles.json", ".env.example"]

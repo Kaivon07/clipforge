@@ -10,6 +10,7 @@ Includes:
 """
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -20,6 +21,15 @@ import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
 import requests
 from dotenv import load_dotenv
 from google.auth.transport.requests import Request
@@ -28,7 +38,18 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
-BASE_DIR = Path(__file__).resolve().parent
+def _resolve_base_dir() -> Path:
+    env_dir = os.getenv("CLIPFORGE_BASE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    cur = Path.cwd().resolve()
+    for p in (cur, *cur.parents):
+        if (p / ".env").exists() or (p / "creators.json").exists():
+            return p
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _resolve_base_dir()
 YT_SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -343,22 +364,81 @@ def stage_public_mp4_netlify(cfg: dict, video_path: Path) -> tuple[str, str]:
     return deploy_id, public_url
 
 
-def cleanup_netlify_media(cfg: dict, deploy_id: str | None = None) -> None:
-    """Delete temporary draft preview deploy via API (0 credits used, production site untouched)."""
+def _record_failed_cleanup(deploy_id: str) -> None:
+    p = BASE_DIR / "failed_netlify_cleanups.json"
+    try:
+        items = json.loads(p.read_text()) if p.exists() else []
+    except Exception:
+        items = []
+    if deploy_id not in items:
+        items.append(deploy_id)
+        p.write_text(json.dumps(items, indent=2) + "\n")
+
+
+def cleanup_netlify_media(cfg: dict, deploy_id: str | None = None) -> bool:
+    """Delete temporary draft preview deploy via API (0 credits used, records any failed deletion for retry)."""
     if not deploy_id:
-        return
+        return True
     try:
         r = requests.delete(
             f"https://api.netlify.com/api/v1/deploys/{deploy_id}",
             headers={"Authorization": f"Bearer {cfg['netlify_token']}"},
             timeout=20,
         )
-        if r.ok or r.status_code == 204:
+        if r.ok or r.status_code in (204, 404):
             print(f"[Netlify] Deleted temporary draft preview deploy {deploy_id} (0 credits used).")
-        else:
-            print(f"[Netlify] Warning: draft deploy cleanup returned HTTP {r.status_code}")
+            return True
+        print(f"[Netlify] Warning: draft deploy cleanup returned HTTP {r.status_code}")
     except Exception as exc:
-        print(f"[Netlify] Warning: cleanup failed (non-fatal): {exc}")
+        print(f"[Netlify] Warning: cleanup failed (queued for retry): {exc}")
+    _record_failed_cleanup(deploy_id)
+    return False
+
+
+def retry_failed_netlify_cleanups(cfg: dict) -> None:
+    p = BASE_DIR / "failed_netlify_cleanups.json"
+    if not p.exists() or not cfg.get("netlify_token"):
+        return
+    try:
+        pending = json.loads(p.read_text())
+    except Exception:
+        return
+    remaining = [did for did in pending if not cleanup_netlify_media(cfg, did)]
+    if remaining:
+        p.write_text(json.dumps(remaining, indent=2) + "\n")
+    else:
+        p.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def acquire_publish_lock(lock_path: Path | None = None):
+    """Non-blocking exclusive publish lock to prevent concurrent duplicate YouTube/IG uploads."""
+    lp = lock_path or (BASE_DIR / ".publish.lock")
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("Another publish run is already in progress (.publish.lock active).") from exc
+        elif msvcrt is not None:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError("Another publish run is already in progress (.publish.lock active).") from exc
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
 
 
 def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_comment: str | None = None) -> dict:
@@ -453,32 +533,36 @@ def validate_queue_item(item: dict, platforms: set[str]) -> Path:
 
 def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> None:
     """Enforce blocked-creator list (fail closed), campaign rules, and separated reuse permission checks."""
+    strict = os.getenv("REQUIRE_PERMISSION_FLAG", "").strip().lower() in ("1", "true", "yes")
     creator = str(item.get("creator") or "").strip().lower()
     db_path = BASE_DIR / "creators_db.json"
     rec: dict = {}
     if db_path.exists():
         try:
-            db = json.loads(db_path.read_text(encoding="utf-8"))
+            raw_db = json.loads(db_path.read_text(encoding="utf-8"))
         except Exception as exc:
             raise RuntimeError(f"Malformed creators_db.json prevents permission verification: {exc}") from exc
+        creators_map = {str(k).strip().lower(): v for k, v in (raw_db.get("creators") or {}).items()}
         if creator:
-            rec = (db.get("creators") or {}).get(creator) or {}
-            perm = rec.get("permission_status", "")
+            rec = creators_map.get(creator) or {}
+            perm = str(rec.get("permission_status") or "").strip().lower()
             if perm == "blocked":
                 raise PermissionError(f"Creator '{item.get('creator')}' is marked blocked in creators_db.json")
             if perm == "unverified_discovery" and not item.get("permission_verified"):
                 raise PermissionError(
                     f"Creator '{item.get('creator')}' is 'unverified_discovery'; approve creator or set permission_verified=true"
                 )
+    elif strict:
+        raise PermissionError("REQUIRE_PERMISSION_FLAG enabled and creators_db.json does not exist")
 
-    if os.getenv("REQUIRE_PERMISSION_FLAG", "").strip().lower() in ("1", "true", "yes"):
+    if strict:
         explicit_reuse_src = {"creator_approved", "campaign_asset"}
         src_type = str(item.get("sourcing_type") or "").strip().lower()
         db_perm = str(rec.get("permission_status") or "").strip().lower()
         has_reuse_perm = bool(
             item.get("permission_verified") is True
             or src_type in explicit_reuse_src
-            or db_perm in {"creator_approved", "campaign_eligible"}
+            or (creator and db_perm in {"creator_approved", "campaign_eligible"})
         )
         if not has_reuse_perm:
             raise PermissionError(
@@ -499,6 +583,16 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
             raise ValueError(f"Campaign requires platforms {sorted(req_plats)}, got {sorted(platforms)}")
 
 
+def _parse_targets(raw: object) -> set[str]:
+    if isinstance(raw, str):
+        vals = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        vals = [str(p).strip().lower() for p in raw if str(p).strip()]
+    else:
+        vals = []
+    return set(vals) or {"youtube", "instagram"}
+
+
 def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_run: bool = False) -> tuple[list[dict], int | None]:
     if not queue_path.exists():
         return [], None
@@ -510,10 +604,14 @@ def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_ru
         sched = item.get("scheduled_date")
         if sched and sched > today:
             continue
+        item_targets = _parse_targets(item.get("target_platforms"))
+        run_plats = platforms & item_targets
+        if not run_plats:
+            continue
         try:
-            validate_queue_item(item, platforms)
+            validate_queue_item(item, run_plats)
             check_duplicate_segment(item)
-            check_creator_and_campaign_guardrails(item, platforms)
+            check_creator_and_campaign_guardrails(item, run_plats)
             return items, idx
         except Exception as exc:
             print(f"[Queue] Skipping invalid/duplicate item #{idx} ({item.get('id', '?')}): {exc}")
@@ -583,100 +681,106 @@ def main() -> int:
 
     platforms = {p.strip().lower() for p in args.platforms.split(",") if p.strip()}
     queue_path = BASE_DIR / args.queue
-    items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
-    if not args.dry_run and queue_path.exists():
-        queue_path.write_text(json.dumps(items, indent=2) + "\n")
-    if idx is None:
-        print("No due valid pending items in queue.json.")
-        return 0
 
-    item = items[idx]
-    video_path = validate_queue_item(item, platforms)
-    print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(platforms)}")
+    lock_ctx = contextlib.nullcontext() if args.dry_run else acquire_publish_lock()
 
-    if args.dry_run:
-        print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(platforms), "yt_privacy": cfg["yt_privacy"]}, indent=2))
-        return 0
-
-    results = item.setdefault("results", {
-        "id": item["id"],
-        "source_video_id": item.get("source_video_id", ""),
-        "source_channel_url": item.get("source_channel_url", ""),
-        "start_sec": item.get("start_sec"),
-        "end_sec": item.get("end_sec"),
-        "duration_sec": item.get("duration_sec"),
-        "topic": item.get("topic") or item.get("game", ""),
-        "game": item.get("game", ""),
-        "creator": item.get("creator", ""),
-        "render_mode": item.get("render_mode", ""),
-        "hook1": item.get("hook1", ""),
-        "youtube_title": item.get("youtube_title", ""),
-        "video": str(video_path),
-    })
-
-    errors = []
-
-    if "youtube" in platforms and "youtube" not in results:
-        try:
-            yt_res = upload_youtube(
-                cfg,
-                video_path,
-                item["youtube_title"],
-                item["youtube_description"],
-                item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
-                category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
-            )
-            results["youtube"] = yt_res
-            print(f"[YouTube] Done: {results['youtube']}")
+    with lock_ctx:
+        retry_failed_netlify_cleanups(cfg)
+        items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
+        if not args.dry_run and queue_path.exists():
             queue_path.write_text(json.dumps(items, indent=2) + "\n")
-        except Exception as exc:
-            errors.append(f"youtube: {exc}")
-            print(f"[YouTube] ERROR: {exc}")
+        if idx is None:
+            print("No due valid pending items in queue.json.")
+            return 0
 
-    yt_mismatch = (results.get("youtube") or {}).get("privacy_mismatch")
-    if yt_mismatch and not args.allow_privacy_mismatch:
-        errors.append(f"youtube privacy mismatch ({yt_mismatch})")
+        item = items[idx]
+        target_platforms = _parse_targets(item.get("target_platforms"))
+        run_platforms = platforms & target_platforms
+        video_path = validate_queue_item(item, run_platforms)
+        print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(run_platforms)}")
 
-    if "instagram" in platforms and "instagram" not in results:
-        staged_deploy_id = None
-        try:
-            pub_url = args.public_video_url
-            if not pub_url:
-                staged_deploy_id, pub_url = stage_public_mp4_netlify(cfg, video_path)
-            results["instagram"] = upload_instagram_reel(
-                cfg,
-                pub_url,
-                item["instagram_caption"],
-                item.get("instagram_first_comment"),
-            )
-            print(f"[Instagram] Done: {results['instagram']}")
+        if args.dry_run:
+            print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(run_platforms), "yt_privacy": cfg["yt_privacy"]}, indent=2))
+            return 0
+
+        results = item.setdefault("results", {
+            "id": item["id"],
+            "source_video_id": item.get("source_video_id", ""),
+            "source_channel_url": item.get("source_channel_url", ""),
+            "start_sec": item.get("start_sec"),
+            "end_sec": item.get("end_sec"),
+            "duration_sec": item.get("duration_sec"),
+            "topic": item.get("topic") or item.get("game", ""),
+            "game": item.get("game", ""),
+            "creator": item.get("creator", ""),
+            "render_mode": item.get("render_mode", ""),
+            "hook1": item.get("hook1", ""),
+            "youtube_title": item.get("youtube_title", ""),
+            "video": str(video_path),
+        })
+
+        errors = []
+
+        if "youtube" in run_platforms and "youtube" not in results:
+            try:
+                yt_res = upload_youtube(
+                    cfg,
+                    video_path,
+                    item["youtube_title"],
+                    item["youtube_description"],
+                    item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
+                    category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
+                )
+                results["youtube"] = yt_res
+                print(f"[YouTube] Done: {results['youtube']}")
+                queue_path.write_text(json.dumps(items, indent=2) + "\n")
+            except Exception as exc:
+                errors.append(f"youtube: {exc}")
+                print(f"[YouTube] ERROR: {exc}")
+
+        yt_mismatch = (results.get("youtube") or {}).get("privacy_mismatch")
+        if yt_mismatch and not args.allow_privacy_mismatch:
+            errors.append(f"youtube privacy mismatch ({yt_mismatch})")
+
+        if "instagram" in run_platforms and "instagram" not in results:
+            staged_deploy_id = None
+            try:
+                pub_url = args.public_video_url
+                if not pub_url:
+                    staged_deploy_id, pub_url = stage_public_mp4_netlify(cfg, video_path)
+                results["instagram"] = upload_instagram_reel(
+                    cfg,
+                    pub_url,
+                    item["instagram_caption"],
+                    item.get("instagram_first_comment"),
+                )
+                print(f"[Instagram] Done: {results['instagram']}")
+                queue_path.write_text(json.dumps(items, indent=2) + "\n")
+            except Exception as exc:
+                msg = _redact(cfg, exc)
+                errors.append(f"instagram: {msg}")
+                print(f"[Instagram] ERROR: {msg}")
+            finally:
+                if staged_deploy_id and not args.keep_staged_media:
+                    cleanup_netlify_media(cfg, staged_deploy_id)
+
+        results["timestamp"] = datetime.now().isoformat()
+        required_done = run_platforms if args.mark_posted else target_platforms
+        if not errors and all(p in results for p in required_done):
+            item.pop("last_error", None)
+            item["status"] = "posted"
+            item["posted_at"] = results["timestamp"]
             queue_path.write_text(json.dumps(items, indent=2) + "\n")
-        except Exception as exc:
-            msg = _redact(cfg, exc)
-            errors.append(f"instagram: {msg}")
-            print(f"[Instagram] ERROR: {msg}")
-        finally:
-            if staged_deploy_id and not args.keep_staged_media:
-                cleanup_netlify_media(cfg, staged_deploy_id)
+            append_history(results)
+            return 0
 
-    results["timestamp"] = datetime.now().isoformat()
-    target_platforms = {p.lower() for p in (item.get("target_platforms") or ["youtube", "instagram"])}
-    required_done = platforms if args.mark_posted else (target_platforms | platforms)
-    if not errors and all(p in results for p in required_done):
-        item.pop("last_error", None)
-        item["status"] = "posted"
-        item["posted_at"] = results["timestamp"]
         queue_path.write_text(json.dumps(items, indent=2) + "\n")
-        append_history(results)
+        if errors:
+            print(f"Incomplete ({'; '.join(errors)}). Completed uploads saved so retry won't duplicate.")
+            return 1
+        pending_left = sorted(required_done - set(results.keys()))
+        print(f"Saved {sorted(run_platforms)}; item remains pending until {pending_left} also complete (or pass --mark-posted).")
         return 0
-
-    queue_path.write_text(json.dumps(items, indent=2) + "\n")
-    if errors:
-        print(f"Incomplete ({'; '.join(errors)}). Completed uploads saved so retry won't duplicate.")
-        return 1
-    pending_left = sorted(required_done - set(results.keys()))
-    print(f"Saved {sorted(platforms)}; item remains pending until {pending_left} also complete (or pass --mark-posted).")
-    return 0
 
 
 if __name__ == "__main__":

@@ -21,22 +21,42 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+def _find_data_dir() -> Path:
+    for cand in (PKG_DIR, Path(sysconfig.get_path("data")) / "share" / "clipforge", Path(sys.prefix) / "share" / "clipforge"):
+        if (cand / "presets").exists():
+            return cand
+    return PKG_DIR
+
+
+def _find_workspace_root() -> Path:
+    env_dir = os.getenv("CLIPFORGE_BASE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    cur = Path.cwd().resolve()
+    for p in (cur, *cur.parents):
+        if (p / ".env").exists() or (p / "creators.json").exists():
+            return p
+    if not (PKG_DIR / "presets").exists():
+        return cur
+    return PKG_DIR
+
+
 PKG_DIR = Path(__file__).resolve().parent
-BASE_DIR = (
-    Path.cwd()
-    if (not (PKG_DIR / "presets").exists() or (Path.cwd() / ".env").exists() or (Path.cwd() / "creators.json").exists())
-    else PKG_DIR
-)
+DATA_DIR = _find_data_dir()
+BASE_DIR = _find_workspace_root()
 VALID_PLATFORMS = {"youtube", "instagram"}
 
 
 def _run_module(script_name: str, extra_args: list[str]) -> int:
-    proc = subprocess.run([sys.executable, str(PKG_DIR / script_name), *extra_args])
+    env = os.environ.copy()
+    env.setdefault("CLIPFORGE_BASE_DIR", str(BASE_DIR))
+    proc = subprocess.run([sys.executable, str(PKG_DIR / script_name), *extra_args], env=env, cwd=BASE_DIR)
     return proc.returncode
 
 
@@ -111,7 +131,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         brand = brand or "MyClipChannel"
         email = email or "contact@example.com"
 
-    preset_path = BASE_DIR / "presets" / f"{preset_name}.json"
+    preset_path = (BASE_DIR / "presets" / f"{preset_name}.json") if (BASE_DIR / "presets" / f"{preset_name}.json").exists() else (DATA_DIR / "presets" / f"{preset_name}.json")
     if not preset_path.exists():
         print(f"ERROR: Preset not found: {preset_path}")
         return 1
@@ -128,7 +148,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     env_path = BASE_DIR / ".env"
     if not env_path.exists():
-        env_text = (BASE_DIR / ".env.example").read_text()
+        env_example = (BASE_DIR / ".env.example") if (BASE_DIR / ".env.example").exists() else (DATA_DIR / ".env.example")
+        env_text = env_example.read_text()
         env_text = env_text.replace("CLIPFORGE_PRESET=gaming", f"CLIPFORGE_PRESET={preset_name}", 1)
         env_path.write_text(env_text)
         try:
@@ -147,14 +168,14 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     # Render privacy templates from tracked privacy_site/ into gitignored build/privacy_site/
     # so repeated `init` runs cleanly re-substitute placeholders without dirtying source templates.
-    tpl_dir = BASE_DIR / "privacy_site"
+    tpl_dir = (BASE_DIR / "privacy_site") if (BASE_DIR / "privacy_site").exists() else (DATA_DIR / "privacy_site")
     out_site_dir = BASE_DIR / "build" / "privacy_site"
     if tpl_dir.exists():
         out_site_dir.mkdir(parents=True, exist_ok=True)
         for html in tpl_dir.glob("*.html"):
-            txt = html.read_text()
+            txt = html.read_text(encoding="utf-8")
             txt = txt.replace("{{BRAND_NAME}}", brand).replace("{{CONTACT_EMAIL}}", email)
-            (out_site_dir / html.name).write_text(txt)
+            (out_site_dir / html.name).write_text(txt, encoding="utf-8")
         print(f"[init] Built privacy site in build/privacy_site/ for '{brand}' ({email}).")
 
     print("\nNext steps (run `clipforge guide` anytime for click-by-click instructions):")
@@ -277,7 +298,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     if not built_site.exists():
         print("Privacy site     : WARN — not built yet (run `python clipforge.py init --brand <Name> --email <Email>`)")
     else:
-        texts = "\n".join(p.read_text() for p in built_site.glob("*.html"))
+        texts = "\n".join(p.read_text(encoding="utf-8") for p in built_site.glob("*.html"))
         if "{{BRAND_NAME}}" in texts or "{{CONTACT_EMAIL}}" in texts:
             print("Privacy site     : WARN — unreplaced placeholders in build/privacy_site/")
         elif "MyClipChannel" in texts or "contact@example.com" in texts:
@@ -337,6 +358,7 @@ def cmd_render(extra_args: list[str]) -> int:
     mapped: list[str] = []
     i = 0
     out_requested: Path | None = None
+    thumb_requested: Path | None = None
     has_verify_dir = False
     while i < len(extra_args):
         tok = extra_args[i]
@@ -346,6 +368,10 @@ def cmd_render(extra_args: list[str]) -> int:
             i += 2
         elif tok == "--out" and val is not None:
             out_requested = Path(val)
+            mapped.extend([tok, _map_container_path(val, container, mkdir_parent=True)])
+            i += 2
+        elif tok == "--thumb-out" and val is not None:
+            thumb_requested = Path(val)
             mapped.extend([tok, _map_container_path(val, container, mkdir_parent=True)])
             i += 2
         elif tok == "--verify-dir" and val is not None:
@@ -361,12 +387,15 @@ def cmd_render(extra_args: list[str]) -> int:
         mapped.extend(["--verify-dir", "/app/clips/_verify"])
 
     proc = subprocess.run(["docker", "exec", container, "python3", "/app/render_clip.py", *mapped])
-    if proc.returncode == 0 and out_requested is not None:
-        abs_out = (BASE_DIR / out_requested).resolve() if not out_requested.is_absolute() else out_requested.resolve()
-        clips_dir = (BASE_DIR / "clips").resolve()
-        if clips_dir not in abs_out.parents:
-            abs_out.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["docker", "cp", f"{container}:/app/clips/{abs_out.name}", str(abs_out)], check=True)
+    clips_dir = (BASE_DIR / "clips").resolve()
+    if proc.returncode == 0:
+        for req_path in (out_requested, thumb_requested):
+            if req_path is None:
+                continue
+            abs_out = (BASE_DIR / req_path).resolve() if not req_path.is_absolute() else req_path.resolve()
+            if clips_dir not in abs_out.parents:
+                abs_out.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["docker", "cp", f"{container}:/app/clips/{abs_out.name}", str(abs_out)], check=True)
     return proc.returncode
 
 

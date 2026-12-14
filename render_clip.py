@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -41,7 +42,10 @@ def load_crop_profile(name: str, profiles_file: str = "") -> dict:
     if not name:
         return {}
     candidates = [Path(profiles_file)] if profiles_file else []
-    candidates.append(Path(__file__).resolve().parent / "crop_profiles.json")
+    candidates.extend([
+        Path(__file__).resolve().parent / "crop_profiles.json",
+        Path(sysconfig.get_path("data")) / "share" / "clipforge" / "crop_profiles.json",
+    ])
     data: dict = {}
     for cand in candidates:
         if cand and cand.exists():
@@ -174,8 +178,11 @@ def resolve_fonts_dir(cli_dir: str) -> str:
 
 
 def _escape_ffmpeg_filter_path(path_val: str | Path) -> str:
-    """Escape drive colons and backslashes for FFmpeg filter options (Windows + POSIX safe)."""
-    return str(path_val).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    """Escape colons, spaces, apostrophes, brackets and separators cleanly for unquoted FFmpeg filter options."""
+    s = str(path_val).replace("\\", "/")
+    for ch in (":", "'", ",", "[", "]", ";", " "):
+        s = s.replace(ch, "\\" + ch)
+    return s
 
 
 def run(cmd: list) -> None:
@@ -371,7 +378,7 @@ Style: SubHint,{hook_font},38,&H00E8E8E8,&H000000FF,&H00000000,&H90000000,1,0,0,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    ass_path.write_text(header + "\n".join(ev) + "\n")
+    ass_path.write_text(header + "\n".join(ev) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -463,7 +470,7 @@ def main() -> None:
             f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
             f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
             f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{fg_h},setsar=1[fg2];"
-            f"[bg2][fg2]overlay=0:{y_pos},ass='{esc_ass}':fontsdir='{esc_fonts}',setsar=1,format=yuv420p[v];"
+            f"[bg2][fg2]overlay=0:{y_pos},ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
             f"{audio_tail}"
         )
     else:
@@ -478,7 +485,7 @@ def main() -> None:
             f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h},setsar=1[topcam];"
             f"[gp]{args.crop},scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h},setsar=1[bot];"
             f"[topcam][bot]vstack=inputs=2,drawbox=x=0:y={seam_y}:w=1080:h=6:color=white@0.85:t=fill,"
-            f"ass='{esc_ass}':fontsdir='{esc_fonts}',setsar=1,format=yuv420p[v];"
+            f"ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
             f"{audio_tail}"
         )
 

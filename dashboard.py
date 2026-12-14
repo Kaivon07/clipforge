@@ -32,9 +32,15 @@ VALID_PLATFORMS = {"youtube", "instagram"}
 
 
 def _base_dir() -> Path:
-    cwd = Path.cwd()
-    if not (PKG_DIR / "presets").exists() or (cwd / ".env").exists() or (cwd / "creators.json").exists():
-        return cwd
+    env_dir = os.getenv("CLIPFORGE_BASE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    cur = Path.cwd().resolve()
+    for p in (cur, *cur.parents):
+        if (p / ".env").exists() or (p / "creators.json").exists():
+            return p
+    if not (PKG_DIR / "presets").exists():
+        return cur
     return PKG_DIR
 
 
@@ -567,8 +573,10 @@ HTML_PAGE = r"""<!doctype html>
         const rjBtn = el("button", { class: "danger", text: fb && fb.verdict === "rejected" ? "Rejected" : "Reject" });
         if (clip.queue_status !== "unqueued") rjBtn.classList.add("hidden");
         rjBtn.addEventListener("click", async () => {
-          const reason = prompt("Why reject this clip? (helps avoid giveaways, dead intros, bad crop)", "weak hook / filler") || "";
-          await api("/api/feedback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stem: clip.stem, filename: clip.filename, verdict: "rejected", reason }) });
+          const guessedCreator = (clip.filename || "").split("_")[0] || "";
+          const reason = prompt("Why reject this clip? (helps avoid giveaways, dead intros, bad crop)", "weak hook / filler");
+          if (reason === null) return;
+          await api("/api/feedback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stem: clip.stem, filename: clip.filename, creator: guessedCreator, verdict: "rejected", reason }) });
           await refresh();
         });
 
@@ -818,11 +826,21 @@ HTML_PAGE = r"""<!doctype html>
       showLog("Publish Dry Run", res.output);
     });
 
-    document.getElementById("btn-publish-next").addEventListener("click", async () => {
+    const pubBtn = document.getElementById("btn-publish-next");
+    pubBtn.addEventListener("click", async () => {
       if (!confirm("Publish the next valid pending item in queue.json to YouTube/Instagram now?")) return;
-      const res = await api("/api/publish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
-      showLog("Publish Output (exit " + res.returncode + ")", res.output);
-      await refresh();
+      pubBtn.disabled = true;
+      pubBtn.textContent = "Publishing...";
+      try {
+        const res = await api("/api/publish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
+        showLog("Publish Output (exit " + res.returncode + ")", res.output);
+        await refresh();
+      } catch (err) {
+        showLog("Publish Error", err.message);
+      } finally {
+        pubBtn.disabled = false;
+        pubBtn.textContent = "Publish Next";
+      }
     });
 
     refresh();
@@ -1045,9 +1063,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if "instagram" in plats and not ig_cap:
                     raise ValueError("Instagram caption is required.")
 
-                vp = Path(video_str)
-                if not vp.is_file():
-                    raise ValueError("Video file does not exist.")
+                clips_root = (base_dir / "clips").resolve()
+                vp = Path(video_str).resolve()
+                if not vp.is_file() or not vp.is_relative_to(clips_root) or vp.suffix.lower() not in {".mp4", ".mov", ".mkv"}:
+                    raise ValueError("Video path must be a valid .mp4/.mov/.mkv file inside clips/.")
 
                 qpath = base_dir / "queue.json"
                 items = json.loads(qpath.read_text()) if qpath.exists() else []
@@ -1118,9 +1137,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/stats/refresh":
             try:
+                sub_env = os.environ.copy()
+                sub_env["CLIPFORGE_BASE_DIR"] = str(base_dir)
                 proc = subprocess.run(
                     [sys.executable, str(PKG_DIR / "autopost.py"), "--stats"],
                     cwd=base_dir,
+                    env=sub_env,
                     capture_output=True,
                     text=True,
                     timeout=45,
@@ -1142,7 +1164,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 cmd = [sys.executable, str(PKG_DIR / "autopost.py")]
                 if data.get("dry_run"):
                     cmd.append("--dry-run")
-                proc = subprocess.run(cmd, cwd=base_dir, capture_output=True, text=True, timeout=180)
+                sub_env = os.environ.copy()
+                sub_env["CLIPFORGE_BASE_DIR"] = str(base_dir)
+                proc = subprocess.run(cmd, cwd=base_dir, env=sub_env, capture_output=True, text=True, timeout=180)
                 self._send_json(
                     HTTPStatus.OK,
                     {"returncode": proc.returncode, "output": self._redact_env_secrets((proc.stdout + "\n" + proc.stderr).strip())},

@@ -4,6 +4,8 @@ secrets/
 creators.json
 creators_db.json
 clip_feedback.json
+failed_netlify_cleanups.json
+.publish.lock
 post_history.json
 queue.json
 assets/

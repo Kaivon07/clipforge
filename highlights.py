@@ -153,7 +153,12 @@ def score_live_chat_bursts(
             renderer = ((sub.get("addChatItemAction") or {}).get("item") or {}).get("liveChatTextMessageRenderer") or {}
             runs = (renderer.get("message") or {}).get("runs") or []
             if runs:
-                msg_text = " ".join(str(r.get("text") or r.get("emoji", {}).get("shortcuts", [""])[0] or "") for r in runs)
+                parts_msg = []
+                for r in runs:
+                    shortcuts = (r.get("emoji") or {}).get("shortcuts") or []
+                    em = str(shortcuts[0]) if shortcuts else ""
+                    parts_msg.append(str(r.get("text") or em))
+                msg_text = " ".join(parts_msg)
                 break
         if msg_text:
             if CHAT_NOISE_RE.search(msg_text):

@@ -10,7 +10,18 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
-BASE_DIR = Path(__file__).resolve().parent
+def _resolve_base_dir() -> Path:
+    env_dir = os.getenv("CLIPFORGE_BASE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    cur = Path.cwd().resolve()
+    for p in (cur, *cur.parents):
+        if (p / ".env").exists() or (p / "creators.json").exists():
+            return p
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _resolve_base_dir()
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",

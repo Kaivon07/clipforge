@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -21,7 +22,21 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+PKG_DIR = Path(__file__).resolve().parent
+
+
+def _resolve_base_dir() -> Path:
+    env_dir = os.getenv("CLIPFORGE_BASE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    cur = Path.cwd().resolve()
+    for p in (cur, *cur.parents):
+        if (p / ".env").exists() or (p / "creators.json").exists():
+            return p
+    return PKG_DIR
+
+
+BASE_DIR = _resolve_base_dir()
 
 
 def _pick_source_candidate(
@@ -110,7 +125,6 @@ def run_pipeline(
     allow_fallback: bool = False,
     skip_rerank: bool = False,
 ) -> dict:
-    import os
     import discovery
     import reranker
     import scout_trends
@@ -218,7 +232,7 @@ def run_pipeline(
     hook1 = rerank_res.get("suggested_hook1") or _suggest_hook1(best.get("snippet", ""), title_hint)
     yt_suggested = rerank_res.get("suggested_title") or f"{hook1.title()} ({creator}) #shorts"
 
-    render_script = "render_clip.py" if (BASE_DIR / "render_clip.py").exists() else "daily_render_template.py"
+    render_script = "render_clip.py" if (PKG_DIR / "render_clip.py").exists() else "daily_render_template.py"
     slug = re.sub(r"[^a-z0-9]+", "_", creator.lower()).strip("_") or "clip"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_mp4 = BASE_DIR / "clips" / f"{slug}_{stamp}.mp4"
@@ -282,21 +296,34 @@ def run_pipeline(
     sub_files = sorted(assets_dir.glob(f"src_{slug}_{stamp}.*.json3"))
     subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
 
-    # Measure audio RMS peaks inside the padded download so non-verbal loudness/laughter is factored in
+    # Measure audio RMS peaks inside the padded download; refine start ONLY when a strong peak lies nearby
     rel_start = float(clip_start - sec_s)
     try:
         audio_info = scout_trends.find_audio_peaks(str(raw_mp4), preset=preset, window_sec=clip_dur) if has_preset else scout_trends.find_audio_peaks(str(raw_mp4), window_sec=clip_dur)
         top_aud = (audio_info.get("top_audio_peaks") or [])
         if top_aud:
-            plan["audio_peak_refinement"] = top_aud[0]
-            if "audio" not in best.get("signals_matched", []):
+            aud0 = top_aud[0]
+            plan["audio_peak_refinement"] = aud0
+            cand_rel = float(aud0["start_sec"])
+            if (
+                float(aud0.get("score") or 0.0) >= 35.0
+                and float(aud0.get("peak_spike_vs_median_db") or 0.0) >= 4.0
+                and abs(cand_rel - rel_start) <= 8.0
+                and "audio" not in best.get("signals_matched", [])
+            ):
                 best.setdefault("signals_matched", []).append("audio")
-                rel_start = float(top_aud[0]["start_sec"])
+                rel_start = cand_rel
                 clip_start = sec_s + int(round(rel_start))
     except Exception:
         pass
+    rel_start = float(clip_start - sec_s)
+    render_entry = (
+        [sys.executable, str(PKG_DIR / "clipforge.py"), "render"]
+        if (PKG_DIR / "clipforge.py").exists()
+        else [sys.executable, str(PKG_DIR / render_script)]
+    )
     render_cmd = [
-        sys.executable, str(BASE_DIR / render_script),
+        *render_entry,
         "--src", str(raw_mp4),
         "--start", str(rel_start),
         "--dur", str(clip_dur),
@@ -315,6 +342,13 @@ def run_pipeline(
     proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
     plan["render_result"] = json.loads(proc.stdout or "{}")
     v_frames = plan["render_result"].get("verify_frames") or []
+    v_frames = [
+        str(verify_dir / Path(f).name)
+        if (not Path(f).is_file() and (verify_dir / Path(f).name).is_file())
+        else f
+        for f in v_frames
+    ]
+    plan["render_result"]["verify_frames"] = v_frames
     if v_frames:
         plan["vision_qa"] = reranker.check_rendered_keyframes_vision(v_frames)
 
@@ -337,7 +371,11 @@ def run_pipeline(
             "video_path": str(out_mp4.resolve()),
             "target_platforms": ["youtube", "instagram"],
             "youtube_title": yt_suggested,
-            "youtube_description": f"Clip sourced from {creator}'s official channel.\n{video_url}\n#gaming #shorts",
+            "youtube_description": (
+                f"Clip sourced from {creator}'s official channel.\n{video_url}\n#gaming #shorts"
+                if picked_verified
+                else f"Clip sourced from {creator} (unverified channel).\n{video_url}\n#gaming #shorts"
+            ),
             "instagram_caption": f"{hook1.title()} via {creator}! Save & share with your duo. #gaming #reels",
             "creator": creator,
             "topic": plan["topic"],
