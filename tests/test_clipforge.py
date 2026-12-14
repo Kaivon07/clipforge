@@ -261,6 +261,57 @@ class ClipForgeTests(unittest.TestCase):
             self.assertEqual(st2, 400)
             self.assertIn("inside clips/", body2.decode())
 
+    def test_multi_signal_rerank_reorders_and_attaches_metadata(self) -> None:
+        meta_payload = json.dumps({
+            "title": "Insane Stream VOD",
+            "channel": "CaseOh",
+            "channel_id": "UC123",
+            "duration": 1800,
+            "heatmap": [
+                {"start_time": 10.0, "end_time": 30.0, "value": 0.90},
+                {"start_time": 120.0, "end_time": 140.0, "value": 0.85},
+            ],
+        })
+        fake_proc = type("P", (), {"returncode": 0, "stdout": meta_payload})()
+        fused_mock = [
+            {"start_sec": 10.0, "end_sec": 30.0, "duration_sec": 20.0, "score": 90.0, "snippet": "giveaway"},
+            {"start_sec": 120.0, "end_sec": 140.0, "duration_sec": 20.0, "score": 85.0, "snippet": "1v4 clutch"},
+        ]
+        rerank_resp = {
+            "reranked": True,
+            "meta": {"enabled": True, "provider": "ollama", "model": "qwen3.5:4b"},
+            "verdict": "approve",
+            "is_filler_or_giveaway": False,
+            "reason": "1v4 clutch beats giveaway",
+            "suggested_hook1": "HOW DID HE WIN THIS?!",
+            "suggested_title": "Unbelievable 1v4 Clutch",
+            "selected_idx": 1,
+            "selected": {**fused_mock[1], "semantic_score": 96, "reranked_by": "ollama:qwen3.5:4b"},
+        }
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.subprocess, "run", return_value=fake_proc), \
+             patch.object(highlights, "fuse_highlight_signals", return_value=list(fused_mock)), \
+             patch.object(reranker, "rerank_highlights", return_value=rerank_resp) as mock_rr:
+            res_no = scout_trends.find_multi_signal_highlights("https://youtu.be/abc12345678", {}, {"niche": "gaming"}, rerank=False)
+            self.assertNotIn("rerank", res_no)
+            mock_rr.assert_not_called()
+
+            res_yes = scout_trends.find_multi_signal_highlights("https://youtu.be/abc12345678", {}, {"niche": "gaming"}, rerank=True)
+            mock_rr.assert_called_once()
+            self.assertEqual(res_yes["fused_highlights"][0]["start_sec"], 120.0)
+            self.assertTrue(res_yes["rerank"]["reranked"])
+            self.assertEqual(res_yes["rerank"]["model"], "qwen3.5:4b")
+            self.assertEqual(res_yes["rerank"]["suggested_hook1"], "HOW DID HE WIN THIS?!")
+            self.assertEqual(res_yes["rerank"]["suggested_title"], "Unbelievable 1v4 Clutch")
+
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.subprocess, "run", return_value=fake_proc), \
+             patch.object(highlights, "fuse_highlight_signals", return_value=list(fused_mock)), \
+             patch.object(reranker, "rerank_highlights", return_value={"reranked": True, "meta": {"model": "qwen3.5:4b"}, "selected_idx": None}):
+            res_bad_idx = scout_trends.find_multi_signal_highlights("https://youtu.be/abc12345678", {}, {"niche": "gaming"}, rerank=True)
+            self.assertEqual(res_bad_idx["rerank"]["selected_idx"], 0)
+            self.assertEqual(res_bad_idx["fused_highlights"][0]["start_sec"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

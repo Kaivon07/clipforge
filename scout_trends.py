@@ -29,6 +29,10 @@ from dotenv import load_dotenv
 
 import discovery
 import highlights
+try:
+    import reranker
+except Exception:
+    reranker = None
 
 def _resolve_base_dir() -> Path:
     env_dir = os.getenv("CLIPFORGE_BASE_DIR", "").strip()
@@ -474,6 +478,7 @@ def find_multi_signal_highlights(
     media_path: str = "",
     window_sec: float | None = None,
     sub_lang: str = "",
+    rerank: bool = False,
 ) -> dict:
     """
     Fuse YouTube 'Most Replayed' heatmap + live-chat bursts + transcript retention
@@ -546,7 +551,45 @@ def find_multi_signal_highlights(
         audio_peaks=audio_peaks,
         window_sec=win_sec,
     )
-    return {
+    do_rerank = bool(rerank)
+    rerank_info: dict | None = None
+    if do_rerank and fused:
+        if reranker is None:
+            rerank_info = {"reranked": False, "reason": "reranker module unavailable"}
+        else:
+            fb = highlights.load_human_feedback(BASE_DIR)
+            rr = reranker.rerank_highlights(
+                fused,
+                video_title=meta.get("title", ""),
+                creator=meta.get("channel") or meta.get("uploader") or "",
+                niche=str(preset.get("niche") or "gaming"),
+                rejected_notes=fb.get("recent_rejection_reasons", []),
+            )
+            if rr.get("reranked"):
+                raw_idx = rr.get("selected_idx")
+                try:
+                    sel_idx = int(raw_idx) if raw_idx is not None else 0
+                except (TypeError, ValueError):
+                    sel_idx = 0
+                if sel_idx < 0 or sel_idx >= len(fused):
+                    sel_idx = 0
+                chosen = dict(rr.get("selected") or fused[sel_idx])
+                fused = [chosen] + [c for i, c in enumerate(fused) if i != sel_idx]
+                rerank_info = {
+                    "reranked": True,
+                    "provider": (rr.get("meta") or {}).get("provider", ""),
+                    "model": (rr.get("meta") or {}).get("model", ""),
+                    "verdict": rr.get("verdict", "approve"),
+                    "is_filler_or_giveaway": bool(rr.get("is_filler_or_giveaway")),
+                    "reason": rr.get("reason", ""),
+                    "suggested_hook1": rr.get("suggested_hook1", ""),
+                    "suggested_title": rr.get("suggested_title", ""),
+                    "selected_idx": sel_idx,
+                }
+            else:
+                rerank_info = {"reranked": False, "reason": rr.get("reason", "no active LLM")}
+
+    out = {
         "video_url": video_url,
         "title": meta.get("title", ""),
         "channel": meta.get("channel") or meta.get("uploader") or "",
@@ -563,6 +606,9 @@ def find_multi_signal_highlights(
         "transcript_peaks": transcript_peaks,
         "audio_peaks": audio_peaks,
     }
+    if rerank_info is not None:
+        out["rerank"] = rerank_info
+    return out
 
 
 def _infer_creator(text: str, channels: list[dict]) -> str:
@@ -1123,6 +1169,7 @@ def main() -> int:
     parser.add_argument("--feed-url", help="Inspect a specific official creator YouTube /videos|/streams or Twitch /videos URL")
     parser.add_argument("--transcript-peaks", help="Score multi-signal retention windows in an official YouTube video")
     parser.add_argument("--multi-signal", help="Fuse YouTube heatmap, live-chat bursts, transcript & optional --media audio peaks")
+    parser.add_argument("--rerank", action="store_true", help="Rerank --multi-signal candidates via local Ollama / configured LLM")
     parser.add_argument("--media", default="", help="Optional local media file path for audio RMS fusion with --multi-signal")
     parser.add_argument("--sub-lang", default="", help="Subtitle language(s) for highlight & caption extraction (default: en; e.g. hi,en)")
     parser.add_argument("--discover", action="store_true", help="Discover rising Twitch/YouTube creators & clips and update creators_db.json")
@@ -1177,7 +1224,8 @@ def main() -> int:
         return 0
 
     if args.multi_signal:
-        print(json.dumps(find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media, sub_lang=args.sub_lang), indent=2))
+        auto_rr = args.rerank or os.getenv("CLIPFORGE_AUTO_RERANK", "").strip().lower() in ("1", "true", "yes")
+        print(json.dumps(find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media, sub_lang=args.sub_lang, rerank=auto_rr), indent=2))
         return 0
 
     if args.transcript_peaks:
