@@ -48,9 +48,10 @@ class ClipForgeTests(unittest.TestCase):
         cleaned = render_clip.clean_subtitle_text("क्या बात है {\1c&HFF&}!")
         self.assertIn("क्या बात है", cleaned)
         self.assertNotIn("{", cleaned)
-        esc = render_clip._escape_ffmpeg_filter_path("/tmp/sagar's clip/sub.ass")
-        self.assertIn("\\'", esc)
-        self.assertIn("\\ ", esc)
+        esc = render_clip._escape_ffmpeg_filter_path("C:/sagar's clip/sub:1=2.ass")
+        self.assertTrue(esc.startswith("'") and esc.endswith("'"))
+        self.assertIn(r"\:", esc)
+        self.assertIn(r"'\\\''", esc)
 
     def test_calibrated_fusion_and_chat_empty_shortcuts(self) -> None:
         fused = highlights.fuse_highlight_signals(
@@ -307,10 +308,101 @@ class ClipForgeTests(unittest.TestCase):
         with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
              patch.object(scout_trends.subprocess, "run", return_value=fake_proc), \
              patch.object(highlights, "fuse_highlight_signals", return_value=list(fused_mock)), \
-             patch.object(reranker, "rerank_highlights", return_value={"reranked": True, "meta": {"model": "qwen3.5:4b"}, "selected_idx": None}):
+             patch.object(reranker, "rerank_highlights", return_value={"reranked": True, "verdict": "approve", "meta": {"model": "qwen3.5:4b"}, "selected_idx": None}):
             res_bad_idx = scout_trends.find_multi_signal_highlights("https://youtu.be/abc12345678", {}, {"niche": "gaming"}, rerank=True)
             self.assertEqual(res_bad_idx["rerank"]["selected_idx"], 0)
             self.assertEqual(res_bad_idx["fused_highlights"][0]["start_sec"], 10.0)
+
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.subprocess, "run", return_value=fake_proc), \
+             patch.object(highlights, "fuse_highlight_signals", return_value=list(fused_mock)), \
+             patch.object(reranker, "rerank_highlights", return_value={"reranked": True, "verdict": "reject_all", "is_filler_or_giveaway": True, "reason": "all giveaways", "meta": {"model": "qwen3.5:4b"}}):
+            res_rej = scout_trends.find_multi_signal_highlights("https://youtu.be/abc12345678", {}, {"niche": "gaming"}, rerank=True)
+            self.assertEqual(res_rej["fused_highlights"], [])
+            self.assertTrue(res_rej["rerank"]["rejected_all"])
+            self.assertEqual(len(res_rej["rejected_candidates"]), 2)
+
+    def test_reranker_strict_bool_verdict_targets_workspace_and_init_privacy(self) -> None:
+        import argparse
+        import clipforge
+        # 1. String "false" for is_filler_or_giveaway must be False; invalid verdict fails closed; @mentions stripped
+        with patch.object(reranker, "_call_llm_json", return_value=({"verdict": "approve", "is_filler_or_giveaway": "false", "youtube_title": "Clutch @spambot https://evil.test play", "hook1": "WAIT @user WHAT"}, {"enabled": True, "provider": "ollama", "model": "qwen3.5:4b"})):
+            rr = reranker.rerank_highlights([{"start_sec": 10, "end_sec": 30, "score": 80}])
+            self.assertTrue(rr["reranked"])
+            self.assertFalse(rr["is_filler_or_giveaway"])
+            self.assertNotIn("@spambot", rr["suggested_title"])
+            self.assertNotIn("https://", rr["suggested_title"])
+
+        with patch.object(reranker, "_call_llm_json", return_value=({"verdict": "maybe"}, {"enabled": True, "provider": "ollama", "model": "qwen3.5:4b"})):
+            rr_bad = reranker.rerank_highlights([{"start_sec": 10, "end_sec": 30, "score": 80}])
+            self.assertFalse(rr_bad["reranked"])
+
+        # 2. Empty target_platforms stays empty; None defaults to both
+        self.assertEqual(autopost._parse_targets([]), set())
+        self.assertEqual(autopost._parse_targets(""), set())
+        self.assertEqual(autopost._parse_targets(None), {"youtube", "instagram"})
+
+        # 3. Legacy discovered official_feed is ignored by _verified_official_ids
+        legacy_db = {"creators": {
+            "seed": {"channel_id": "UC_SEED", "tier": "watchlist", "permission_status": "official_feed"},
+            "old_scrape": {"channel_id": "UC_SCRAPE", "tier": "discovered", "permission_status": "official_feed"},
+            "approved": {"channel_id": "UC_APP", "tier": "discovered", "permission_status": "creator_approved"},
+        }}
+        self.assertEqual(discovery._verified_official_ids(legacy_db), {"UC_SEED", "UC_APP"})
+
+        # 4. Parent .env does not hijack _resolve_base_dir() and init supports --youtube-privacy
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            (parent / ".env").write_text("UNRELATED=1\n")
+            child = parent / "fresh_clone"
+            child.mkdir()
+            orig_cwd = Path.cwd()
+            orig_base = clipforge.BASE_DIR
+            orig_ap = autopost.BASE_DIR
+            try:
+                os.chdir(child)
+                self.assertNotEqual(autopost._resolve_base_dir(), parent.resolve())
+                # validate_queue_item refuses video outside clips/
+                autopost.BASE_DIR = child
+                outside = child / "secret.mp4"
+                outside.write_bytes(b"xx")
+                with self.assertRaises(ValueError):
+                    autopost.validate_queue_item({"id": "q1", "video_path": str(outside), "youtube_title": "T", "youtube_description": "D"}, {"youtube"})
+
+                # init --youtube-privacy private writes private into .env while leaving .env.example public
+                clipforge.BASE_DIR = child
+                args = argparse.Namespace(preset="gaming", preset_explicit=True, youtube_privacy="private", brand="TestCh", email="hi@test.com", non_interactive=True, force=True)
+                self.assertEqual(clipforge.cmd_init(args), 0)
+                self.assertIn("YOUTUBE_PRIVACY=private", (child / ".env").read_text())
+            finally:
+                os.chdir(orig_cwd)
+                clipforge.BASE_DIR = orig_base
+                autopost.BASE_DIR = orig_ap
+
+        # 5. Configured Vision QA fails closed even if renderer produces 0 frames & allow_fallback=True
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            orig_p = pipeline.BASE_DIR
+            pipeline.BASE_DIR = td
+            (td / "assets").mkdir()
+            (td / "assets" / "src_caseoh_stub.mp4").write_bytes(b"00")
+            os.environ["CLIPFORGE_VISION_MODEL"] = "test-vlm"
+            try:
+                fake_run = lambda cmd, **_k: type("P", (), {"returncode": 0, "stdout": json.dumps({"out": str(td / "clips" / "x.mp4"), "verify_frames": []})})() if Path(cmd[1]).name in ("render_clip.py", "clipforge.py") else type("P", (), {"returncode": 0, "stdout": ""})()
+                with patch.object(discovery, "run_discovery_cycle", return_value={"youtube": {"candidates": [{"channel": "CaseOh", "channel_id": "UC1", "url": "https://youtu.be/abc", "title": "t", "video_id": "abc", "is_verified_official": True}]}, "twitch": {}}), \
+                     patch.object(discovery, "load_creator_db", return_value={"creators": {"caseoh": {"creator": "CaseOh", "channel_id": "UC1", "permission_status": "official_feed", "tier": "watchlist"}}}), \
+                     patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
+                     patch.object(scout_trends, "find_multi_signal_highlights", return_value={"channel": "CaseOh", "channel_id": "UC1", "fused_highlights": [{"start_sec": 20, "end_sec": 40, "duration_sec": 20, "score": 90, "snippet": "wow"}], "signals_available": ["heatmap"]}), \
+                     patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
+                     patch.object(reranker, "rerank_highlights", return_value={"reranked": False, "selected": {"start_sec": 20, "end_sec": 40, "duration_sec": 20, "score": 90, "snippet": "wow"}}), \
+                     patch.object(pipeline.subprocess, "run", side_effect=fake_run):
+                    with patch.object(Path, "glob", return_value=[td / "assets" / "src_caseoh_stub.mp4"]):
+                        res = pipeline.run_pipeline(execute_render=True, auto_queue=True, allow_fallback=True)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res.get("queue_blocked_by_vision_qa"))
+            finally:
+                os.environ.pop("CLIPFORGE_VISION_MODEL", None)
+                pipeline.BASE_DIR = orig_p
 
 
 if __name__ == "__main__":

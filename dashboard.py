@@ -36,9 +36,8 @@ def _base_dir() -> Path:
     if env_dir:
         return Path(env_dir).resolve()
     cur = Path.cwd().resolve()
-    for p in (cur, *cur.parents):
-        if (p / ".env").exists() or (p / "creators.json").exists():
-            return p
+    if (cur / ".env").exists() or (cur / "creators.json").exists():
+        return cur
     if not (PKG_DIR / "presets").exists():
         return cur
     return PKG_DIR
@@ -1069,28 +1068,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     raise ValueError("Video path must be a valid .mp4/.mov/.mkv file inside clips/.")
 
                 qpath = base_dir / "queue.json"
-                items = json.loads(qpath.read_text()) if qpath.exists() else []
-                if any(it.get("id") == clip_id for it in items):
-                    raise ValueError(f"Queue item '{clip_id}' already exists.")
+                import autopost as _ap
+                with _ap.acquire_publish_lock(base_dir / ".publish.lock"):
+                    items = json.loads(qpath.read_text()) if qpath.exists() else []
+                    if any(it.get("id") == clip_id for it in items):
+                        raise ValueError(f"Queue item '{clip_id}' already exists.")
 
-                entry = {
-                    "id": clip_id,
-                    "status": "pending",
-                    "scheduled_date": sched,
-                    "video_path": str(vp.resolve()),
-                    "target_platforms": plats,
-                    "youtube_title": yt_title,
-                    "youtube_description": yt_desc,
-                    "instagram_caption": ig_cap,
-                    "creator": str(data.get("creator") or "").strip(),
-                    "topic": str(data.get("topic") or "").strip(),
-                    "hook1": str(data.get("hook1") or "").strip(),
-                }
-                if data.get("duration_sec"):
-                    entry["duration_sec"] = float(data["duration_sec"])
-                items.append(entry)
-                qpath.write_text(json.dumps(items, indent=2) + "\n")
+                    entry = {
+                        "id": clip_id,
+                        "status": "pending",
+                        "scheduled_date": sched,
+                        "video_path": str(vp.resolve()),
+                        "target_platforms": plats,
+                        "youtube_title": yt_title,
+                        "youtube_description": yt_desc,
+                        "instagram_caption": ig_cap,
+                        "creator": str(data.get("creator") or "").strip(),
+                        "topic": str(data.get("topic") or "").strip(),
+                        "hook1": str(data.get("hook1") or "").strip(),
+                    }
+                    if data.get("duration_sec"):
+                        entry["duration_sec"] = float(data["duration_sec"])
+                    items.append(entry)
+                    qpath.write_text(json.dumps(items, indent=2) + "\n")
                 self._send_json(HTTPStatus.OK, {"ok": True, "id": clip_id})
+            except RuntimeError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
@@ -1188,10 +1191,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not qpath.exists():
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "queue.json not found"})
                 return
-            items = json.loads(qpath.read_text())
-            new_items = [it for it in items if not (it.get("id") == target_id and it.get("status", "pending") == "pending")]
-            qpath.write_text(json.dumps(new_items, indent=2) + "\n")
-            self._send_json(HTTPStatus.OK, {"ok": True, "removed": len(items) - len(new_items)})
+            try:
+                import autopost as _ap
+                with _ap.acquire_publish_lock(base_dir / ".publish.lock"):
+                    items = json.loads(qpath.read_text())
+                    new_items = [it for it in items if not (it.get("id") == target_id and it.get("status", "pending") == "pending")]
+                    qpath.write_text(json.dumps(new_items, indent=2) + "\n")
+                self._send_json(HTTPStatus.OK, {"ok": True, "removed": len(items) - len(new_items)})
+            except RuntimeError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 

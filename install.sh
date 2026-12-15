@@ -44,10 +44,16 @@ echo "[4/4] Launching setup & health check..."
 if [ ! -f ".env" ] && [ -t 0 ]; then
   .venv/bin/clipforge init
 fi
-.venv/bin/clipforge doctor || true
+DOCTOR_RC=0
+.venv/bin/clipforge doctor || DOCTOR_RC=$?
 
 echo ""
-echo "Setup complete! Activate anytime with:"
-echo "  source \"$REPO_DIR/.venv/bin/activate\""
-echo "  clipforge guide       # plain-English walkthrough for YouTube, Instagram & Netlify keys
+if [ "$DOCTOR_RC" -eq 0 ]; then
+  echo "Setup complete! Activate anytime with:"
+  echo "  source \"$REPO_DIR/.venv/bin/activate\""
+  echo "  clipforge guide       # plain-English walkthrough for YouTube, Instagram & Netlify keys
   clipforge dashboard   # open local web dashboard to view clips, QA frames, queue & stats"
+else
+  echo "Setup finished the Python environment, but 'clipforge doctor' reported missing tools or credentials above."
+  echo "Fix the highlighted items, then re-run: $REPO_DIR/.venv/bin/clipforge doctor"
+fi

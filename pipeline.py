@@ -30,10 +30,9 @@ def _resolve_base_dir() -> Path:
     if env_dir:
         return Path(env_dir).resolve()
     cur = Path.cwd().resolve()
-    for p in (cur, *cur.parents):
-        if (p / ".env").exists() or (p / "creators.json").exists():
-            return p
-    return PKG_DIR
+    if (cur / ".env").exists() or (cur / "creators.json").exists():
+        return cur
+    return PKG_DIR if (PKG_DIR / "presets").exists() else cur
 
 
 BASE_DIR = _resolve_base_dir()
@@ -272,20 +271,23 @@ def run_pipeline(
 
     ytdlp_bin = shutil.which("yt-dlp")
     base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-    subprocess.run(
-        [
-            *base_cmd,
-            "--download-sections", f"*{sec_s}-{sec_e}",
-            "--force-keyframes-at-cuts",
-            "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
-            "--merge-output-format", "mp4",
-            "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
-            "-o", f"{raw_base}.%(ext)s",
-            video_url,
-        ],
-        check=True,
-        timeout=240,
-    )
+    try:
+        subprocess.run(
+            [
+                *base_cmd,
+                "--download-sections", f"*{sec_s}-{sec_e}",
+                "--force-keyframes-at-cuts",
+                "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
+                "--merge-output-format", "mp4",
+                "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
+                "-o", f"{raw_base}.%(ext)s",
+                video_url,
+            ],
+            check=True,
+            timeout=240,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {"ok": False, "error": f"yt-dlp download failed: {exc}", "video_url": video_url, "creator": creator}
 
     raw_mp4 = Path(f"{raw_base}.mp4")
     if not raw_mp4.exists():
@@ -349,11 +351,11 @@ def run_pipeline(
         for f in v_frames
     ]
     plan["render_result"]["verify_frames"] = v_frames
-    if v_frames:
+    if v_frames or os.getenv("CLIPFORGE_VISION_MODEL", "").strip():
         plan["vision_qa"] = reranker.check_rendered_keyframes_vision(v_frames)
 
     vqa = plan.get("vision_qa") or {}
-    if vqa.get("checked") and vqa.get("qa_pass") is False and not allow_fallback:
+    if vqa.get("checked") and vqa.get("qa_pass") is not True:
         plan["ok"] = False
         plan["queue_blocked_by_vision_qa"] = True
         plan["error"] = f"Rendered frames failed Vision QA: {vqa.get('issue', 'visual check failed')}"

@@ -39,9 +39,8 @@ def _find_workspace_root() -> Path:
     if env_dir:
         return Path(env_dir).resolve()
     cur = Path.cwd().resolve()
-    for p in (cur, *cur.parents):
-        if (p / ".env").exists() or (p / "creators.json").exists():
-            return p
+    if (cur / ".env").exists() or (cur / "creators.json").exists():
+        return cur
     if not (PKG_DIR / "presets").exists():
         return cur
     return PKG_DIR
@@ -114,11 +113,19 @@ def _resolve_worker() -> tuple[str, str]:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    print(f"[init] Workspace: {BASE_DIR}")
     preset_name = args.preset
     if not args.non_interactive and not args.preset_explicit:
         ans = input("Choose niche preset [gaming/podcast] (default: gaming): ").strip().lower()
         if ans in ("gaming", "podcast"):
             preset_name = ans
+
+    yt_privacy = (getattr(args, "youtube_privacy", "") or "").strip().lower()
+    if not args.non_interactive and not yt_privacy:
+        ans_priv = input("YouTube upload visibility [public/private] (default: public; choose 'private' for hidden test uploads): ").strip().lower()
+        if ans_priv in ("public", "private"):
+            yt_privacy = ans_priv
+    yt_privacy = yt_privacy if yt_privacy in ("public", "private") else "public"
 
     brand = args.brand
     email = args.email
@@ -151,12 +158,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         env_example = (BASE_DIR / ".env.example") if (BASE_DIR / ".env.example").exists() else (DATA_DIR / ".env.example")
         env_text = env_example.read_text()
         env_text = env_text.replace("CLIPFORGE_PRESET=gaming", f"CLIPFORGE_PRESET={preset_name}", 1)
+        env_text = env_text.replace("YOUTUBE_PRIVACY=public", f"YOUTUBE_PRIVACY={yt_privacy}", 1)
         env_path.write_text(env_text)
         try:
             os.chmod(env_path, 0o600)
         except OSError:
             pass
-        print("[init] Created .env (0600) from .env.example — fill in your YouTube, IG, and Netlify values.")
+        print(f"[init] Created .env (0600, YOUTUBE_PRIVACY={yt_privacy}) from .env.example — fill in your YouTube, IG, and Netlify values.")
     else:
         print("[init] Kept existing .env.")
 
@@ -424,10 +432,11 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
         print("ERROR: --instagram-caption is required when 'instagram' is in --target-platforms.")
         return 1
 
+    clips_root = (BASE_DIR / "clips").resolve()
     video_path = Path(args.video)
     abs_video = (BASE_DIR / video_path).resolve() if not video_path.is_absolute() else video_path.resolve()
-    if not abs_video.exists():
-        print(f"ERROR: Video file does not exist: {abs_video}")
+    if not abs_video.is_file() or not abs_video.is_relative_to(clips_root) or abs_video.suffix.lower() not in {".mp4", ".mov", ".mkv"}:
+        print(f"ERROR: Queued video must be an existing .mp4/.mov/.mkv file inside clips/: {abs_video}")
         return 1
 
     queue_path = BASE_DIR / "queue.json"
@@ -500,6 +509,7 @@ def main() -> int:
 
     p_init = sub.add_parser("init", aliases=["setup"], help="Initialize .env, creators.json preset, queue/history, and build/privacy_site/")
     p_init.add_argument("--preset", choices=["gaming", "podcast"], default="gaming")
+    p_init.add_argument("--youtube-privacy", choices=["public", "private"], default="", help="Default YOUTUBE_PRIVACY in .env (public or private)")
     p_init.add_argument("--brand", default="")
     p_init.add_argument("--email", default="")
     p_init.add_argument("--non-interactive", action="store_true")
@@ -557,7 +567,7 @@ def main() -> int:
     if args.command in ("scout", "stats", "publish") and not (BASE_DIR / ".env").exists() and sys.stdin.isatty():
         ans = input("ClipForge is not set up in this folder yet. Launch interactive setup now? [Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
-            wiz = argparse.Namespace(preset="gaming", preset_explicit=False, brand="", email="", non_interactive=False, force=False)
+            wiz = argparse.Namespace(preset="gaming", preset_explicit=False, youtube_privacy="", brand="", email="", non_interactive=False, force=False)
             cmd_init(wiz)
             cmd_guide()
             return 0

@@ -17,8 +17,8 @@ For AI-led non-coder onboarding steps see [`AGENTS.md`](../../AGENTS.md), and fo
 ## 0. First-Time Setup (When User Has Not Initialized Yet)
 
 1. Run `./install.sh` (or `pip install -e .`) and `clipforge doctor` (`docker compose up -d --build` if Docker is available and host tools are missing).
-2. Ask the user in plain English (no code jargon): preset (`gaming` vs `podcast` vs custom creators), target platforms (`youtube`, `instagram`, or both), channel/brand name & email (for `build/privacy_site/`).
-3. Run `clipforge init --preset <gaming|podcast> --brand "<Name>" --email "<Email>" --non-interactive` and guide them through connecting YouTube, Instagram, and Netlify (`clipforge guide`). Mention `clipforge dashboard` so they can play rendered clips, review 3-frame QA, manage the queue, and view stats visually in their browser.
+2. Ask the user in plain English (no code jargon): preset (`gaming` vs `podcast` vs custom creators), target platforms (`youtube`, `instagram`, or both), YouTube upload visibility preference (`public` [default] or `private` first for test runs), and channel/brand name & email (for `build/privacy_site/`).
+3. Run `clipforge init --preset <gaming|podcast> --youtube-privacy <public|private> --brand "<Name>" --email "<Email>" --non-interactive` and guide them through connecting YouTube, Instagram, and Netlify (`clipforge guide`). Mention `clipforge dashboard` so they can play rendered clips, review 3-frame QA, manage the queue, and view stats visually in their browser.
 
 ## 1. Check Setup & Live Stats First
 

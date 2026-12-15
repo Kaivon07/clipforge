@@ -124,6 +124,7 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
 
 def _sanitize_text_field(val: object, max_len: int) -> str:
     s = re.sub(r"https?://\S+", "", str(val or ""))
+    s = re.sub(r"(?<!\w)@[A-Za-z0-9_.-]+", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s[:max_len].strip()
 
@@ -182,7 +183,15 @@ def rerank_highlights(
     if not parsed or not meta.get("enabled"):
         return {"reranked": False, "reason": meta.get("reason", "no LLM active"), "candidates": shortlist, "selected": shortlist[0]}
 
-    verdict = str(parsed.get("verdict") or "approve").lower()
+    raw_verdict = parsed.get("verdict")
+    verdict = str(raw_verdict or "").strip().lower()
+    if verdict not in ("approve", "reject_all"):
+        return {
+            "reranked": False,
+            "reason": f"invalid LLM verdict: {raw_verdict!r}",
+            "candidates": shortlist,
+            "selected": shortlist[0],
+        }
     idx = parsed.get("best_idx", 0)
     try:
         idx = int(idx)
@@ -199,7 +208,7 @@ def rerank_highlights(
         "reranked": True,
         "meta": meta,
         "verdict": verdict,
-        "is_filler_or_giveaway": bool(parsed.get("is_filler_or_giveaway")),
+        "is_filler_or_giveaway": _strict_bool_qa(parsed.get("is_filler_or_giveaway")),
         "reason": _sanitize_text_field(parsed.get("reason"), 160),
         "suggested_hook1": _sanitize_text_field(parsed.get("hook1"), 48),
         "suggested_title": _sanitize_text_field(parsed.get("youtube_title"), 55),

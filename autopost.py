@@ -43,10 +43,10 @@ def _resolve_base_dir() -> Path:
     if env_dir:
         return Path(env_dir).resolve()
     cur = Path.cwd().resolve()
-    for p in (cur, *cur.parents):
-        if (p / ".env").exists() or (p / "creators.json").exists():
-            return p
-    return Path(__file__).resolve().parent
+    if (cur / ".env").exists() or (cur / "creators.json").exists():
+        return cur
+    pkg_dir = Path(__file__).resolve().parent
+    return pkg_dir if (pkg_dir / "presets").exists() else cur
 
 
 BASE_DIR = _resolve_base_dir()
@@ -401,13 +401,21 @@ def retry_failed_netlify_cleanups(cfg: dict) -> None:
         return
     try:
         pending = json.loads(p.read_text())
-    except Exception:
+    except Exception as exc:
+        print(f"[Netlify] Warning: could not parse failed_netlify_cleanups.json ({exc}); skipped retry.")
+        return
+    if not isinstance(pending, list):
+        print("[Netlify] Warning: failed_netlify_cleanups.json is not a JSON list; skipped retry.")
         return
     remaining = [did for did in pending if not cleanup_netlify_media(cfg, did)]
     if remaining:
         p.write_text(json.dumps(remaining, indent=2) + "\n")
     else:
         p.unlink(missing_ok=True)
+
+
+class PublishLockError(RuntimeError):
+    """Raised when .publish.lock is already held by another process."""
 
 
 @contextlib.contextmanager
@@ -421,12 +429,12 @@ def acquire_publish_lock(lock_path: Path | None = None):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise RuntimeError("Another publish run is already in progress (.publish.lock active).") from exc
+                raise PublishLockError("Another publish run is already in progress (.publish.lock active).") from exc
         elif msvcrt is not None:
             try:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             except OSError as exc:
-                raise RuntimeError("Another publish run is already in progress (.publish.lock active).") from exc
+                raise PublishLockError("Another publish run is already in progress (.publish.lock active).") from exc
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
         yield
@@ -525,9 +533,11 @@ def validate_queue_item(item: dict, platforms: set[str]) -> Path:
         missing.append("instagram_caption")
     if missing:
         raise ValueError(f"Queue item [{item.get('id', '?')}] missing required fields: {', '.join(missing)}")
-    video_path = Path(item["video_path"])
-    if not video_path.exists():
-        raise FileNotFoundError(f"Queued video does not exist: {video_path}")
+    clips_root = (BASE_DIR / "clips").resolve()
+    raw_vp = Path(item["video_path"])
+    video_path = (BASE_DIR / raw_vp).resolve() if not raw_vp.is_absolute() else raw_vp.resolve()
+    if not video_path.is_file() or not video_path.is_relative_to(clips_root) or video_path.suffix.lower() not in {".mp4", ".mov", ".mkv"}:
+        raise ValueError(f"Queued video must be an existing .mp4/.mov/.mkv file inside clips/: {video_path}")
     return video_path
 
 
@@ -584,13 +594,15 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
 
 
 def _parse_targets(raw: object) -> set[str]:
+    if raw is None:
+        return {"youtube", "instagram"}
     if isinstance(raw, str):
         vals = [p.strip().lower() for p in raw.split(",") if p.strip()]
     elif isinstance(raw, (list, tuple, set)):
         vals = [str(p).strip().lower() for p in raw if str(p).strip()]
     else:
         vals = []
-    return set(vals) or {"youtube", "instagram"}
+    return set(vals)
 
 
 def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_run: bool = False) -> tuple[list[dict], int | None]:
@@ -684,103 +696,108 @@ def main() -> int:
 
     lock_ctx = contextlib.nullcontext() if args.dry_run else acquire_publish_lock()
 
-    with lock_ctx:
-        retry_failed_netlify_cleanups(cfg)
-        items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
-        if not args.dry_run and queue_path.exists():
-            queue_path.write_text(json.dumps(items, indent=2) + "\n")
-        if idx is None:
-            print("No due valid pending items in queue.json.")
-            return 0
-
-        item = items[idx]
-        target_platforms = _parse_targets(item.get("target_platforms"))
-        run_platforms = platforms & target_platforms
-        video_path = validate_queue_item(item, run_platforms)
-        print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(run_platforms)}")
-
-        if args.dry_run:
-            print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(run_platforms), "yt_privacy": cfg["yt_privacy"]}, indent=2))
-            return 0
-
-        results = item.setdefault("results", {
-            "id": item["id"],
-            "source_video_id": item.get("source_video_id", ""),
-            "source_channel_url": item.get("source_channel_url", ""),
-            "start_sec": item.get("start_sec"),
-            "end_sec": item.get("end_sec"),
-            "duration_sec": item.get("duration_sec"),
-            "topic": item.get("topic") or item.get("game", ""),
-            "game": item.get("game", ""),
-            "creator": item.get("creator", ""),
-            "render_mode": item.get("render_mode", ""),
-            "hook1": item.get("hook1", ""),
-            "youtube_title": item.get("youtube_title", ""),
-            "video": str(video_path),
-        })
-
-        errors = []
-
-        if "youtube" in run_platforms and "youtube" not in results:
-            try:
-                yt_res = upload_youtube(
-                    cfg,
-                    video_path,
-                    item["youtube_title"],
-                    item["youtube_description"],
-                    item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
-                    category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
-                )
-                results["youtube"] = yt_res
-                print(f"[YouTube] Done: {results['youtube']}")
+    try:
+        with lock_ctx:
+            if not args.dry_run:
+                retry_failed_netlify_cleanups(cfg)
+            items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
+            if not args.dry_run and queue_path.exists():
                 queue_path.write_text(json.dumps(items, indent=2) + "\n")
-            except Exception as exc:
-                errors.append(f"youtube: {exc}")
-                print(f"[YouTube] ERROR: {exc}")
+            if idx is None:
+                print("No due valid pending items in queue.json.")
+                return 0
 
-        yt_mismatch = (results.get("youtube") or {}).get("privacy_mismatch")
-        if yt_mismatch and not args.allow_privacy_mismatch:
-            errors.append(f"youtube privacy mismatch ({yt_mismatch})")
+            item = items[idx]
+            target_platforms = _parse_targets(item.get("target_platforms"))
+            run_platforms = platforms & target_platforms
+            video_path = validate_queue_item(item, run_platforms)
+            print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(run_platforms)}")
 
-        if "instagram" in run_platforms and "instagram" not in results:
-            staged_deploy_id = None
-            try:
-                pub_url = args.public_video_url
-                if not pub_url:
-                    staged_deploy_id, pub_url = stage_public_mp4_netlify(cfg, video_path)
-                results["instagram"] = upload_instagram_reel(
-                    cfg,
-                    pub_url,
-                    item["instagram_caption"],
-                    item.get("instagram_first_comment"),
-                )
-                print(f"[Instagram] Done: {results['instagram']}")
+            if args.dry_run:
+                print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(run_platforms), "yt_privacy": cfg["yt_privacy"]}, indent=2))
+                return 0
+
+            results = item.setdefault("results", {
+                "id": item["id"],
+                "source_video_id": item.get("source_video_id", ""),
+                "source_channel_url": item.get("source_channel_url", ""),
+                "start_sec": item.get("start_sec"),
+                "end_sec": item.get("end_sec"),
+                "duration_sec": item.get("duration_sec"),
+                "topic": item.get("topic") or item.get("game", ""),
+                "game": item.get("game", ""),
+                "creator": item.get("creator", ""),
+                "render_mode": item.get("render_mode", ""),
+                "hook1": item.get("hook1", ""),
+                "youtube_title": item.get("youtube_title", ""),
+                "video": str(video_path),
+            })
+
+            errors = []
+
+            if "youtube" in run_platforms and "youtube" not in results:
+                try:
+                    yt_res = upload_youtube(
+                        cfg,
+                        video_path,
+                        item["youtube_title"],
+                        item["youtube_description"],
+                        item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
+                        category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
+                    )
+                    results["youtube"] = yt_res
+                    print(f"[YouTube] Done: {results['youtube']}")
+                    queue_path.write_text(json.dumps(items, indent=2) + "\n")
+                except Exception as exc:
+                    errors.append(f"youtube: {exc}")
+                    print(f"[YouTube] ERROR: {exc}")
+
+            yt_mismatch = (results.get("youtube") or {}).get("privacy_mismatch")
+            if yt_mismatch and not args.allow_privacy_mismatch:
+                errors.append(f"youtube privacy mismatch ({yt_mismatch})")
+
+            if "instagram" in run_platforms and "instagram" not in results:
+                staged_deploy_id = None
+                try:
+                    pub_url = args.public_video_url
+                    if not pub_url:
+                        staged_deploy_id, pub_url = stage_public_mp4_netlify(cfg, video_path)
+                    results["instagram"] = upload_instagram_reel(
+                        cfg,
+                        pub_url,
+                        item["instagram_caption"],
+                        item.get("instagram_first_comment"),
+                    )
+                    print(f"[Instagram] Done: {results['instagram']}")
+                    queue_path.write_text(json.dumps(items, indent=2) + "\n")
+                except Exception as exc:
+                    msg = _redact(cfg, exc)
+                    errors.append(f"instagram: {msg}")
+                    print(f"[Instagram] ERROR: {msg}")
+                finally:
+                    if staged_deploy_id and not args.keep_staged_media:
+                        cleanup_netlify_media(cfg, staged_deploy_id)
+
+            results["timestamp"] = datetime.now().isoformat()
+            required_done = run_platforms if args.mark_posted else target_platforms
+            if not errors and all(p in results for p in required_done):
+                item.pop("last_error", None)
+                item["status"] = "posted"
+                item["posted_at"] = results["timestamp"]
                 queue_path.write_text(json.dumps(items, indent=2) + "\n")
-            except Exception as exc:
-                msg = _redact(cfg, exc)
-                errors.append(f"instagram: {msg}")
-                print(f"[Instagram] ERROR: {msg}")
-            finally:
-                if staged_deploy_id and not args.keep_staged_media:
-                    cleanup_netlify_media(cfg, staged_deploy_id)
+                append_history(results)
+                return 0
 
-        results["timestamp"] = datetime.now().isoformat()
-        required_done = run_platforms if args.mark_posted else target_platforms
-        if not errors and all(p in results for p in required_done):
-            item.pop("last_error", None)
-            item["status"] = "posted"
-            item["posted_at"] = results["timestamp"]
             queue_path.write_text(json.dumps(items, indent=2) + "\n")
-            append_history(results)
+            if errors:
+                print(f"Incomplete ({'; '.join(errors)}). Completed uploads saved so retry won't duplicate.")
+                return 1
+            pending_left = sorted(required_done - set(results.keys()))
+            print(f"Saved {sorted(run_platforms)}; item remains pending until {pending_left} also complete (or pass --mark-posted).")
             return 0
-
-        queue_path.write_text(json.dumps(items, indent=2) + "\n")
-        if errors:
-            print(f"Incomplete ({'; '.join(errors)}). Completed uploads saved so retry won't duplicate.")
-            return 1
-        pending_left = sorted(required_done - set(results.keys()))
-        print(f"Saved {sorted(run_platforms)}; item remains pending until {pending_left} also complete (or pass --mark-posted).")
-        return 0
+    except PublishLockError as exc:
+        print(f"Publish aborted: {exc}")
+        return 1
 
 
 if __name__ == "__main__":

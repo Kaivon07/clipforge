@@ -178,11 +178,11 @@ def resolve_fonts_dir(cli_dir: str) -> str:
 
 
 def _escape_ffmpeg_filter_path(path_val: str | Path) -> str:
-    """Escape colons, spaces, apostrophes, brackets and separators cleanly for unquoted FFmpeg filter options."""
+    """Single-quote and escape FFmpeg filtergraph paths (Windows drive colons, apostrophes, spaces, brackets, equals)."""
     s = str(path_val).replace("\\", "/")
-    for ch in (":", "'", ",", "[", "]", ";", " "):
-        s = s.replace(ch, "\\" + ch)
-    return s
+    s = s.replace(":", r"\:")
+    s = s.replace("'", r"'\\\''")
+    return f"'{s}'"
 
 
 def run(cmd: list) -> None:

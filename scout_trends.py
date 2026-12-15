@@ -39,10 +39,10 @@ def _resolve_base_dir() -> Path:
     if env_dir:
         return Path(env_dir).resolve()
     cur = Path.cwd().resolve()
-    for p in (cur, *cur.parents):
-        if (p / ".env").exists() or (p / "creators.json").exists():
-            return p
-    return Path(__file__).resolve().parent
+    if (cur / ".env").exists() or (cur / "creators.json").exists():
+        return cur
+    pkg_dir = Path(__file__).resolve().parent
+    return pkg_dir if (pkg_dir / "presets").exists() else cur
 
 
 BASE_DIR = _resolve_base_dir()
@@ -553,6 +553,7 @@ def find_multi_signal_highlights(
     )
     do_rerank = bool(rerank)
     rerank_info: dict | None = None
+    rejected_candidates: list[dict] = []
     if do_rerank and fused:
         if reranker is None:
             rerank_info = {"reranked": False, "reason": "reranker module unavailable"}
@@ -566,26 +567,44 @@ def find_multi_signal_highlights(
                 rejected_notes=fb.get("recent_rejection_reasons", []),
             )
             if rr.get("reranked"):
-                raw_idx = rr.get("selected_idx")
-                try:
-                    sel_idx = int(raw_idx) if raw_idx is not None else 0
-                except (TypeError, ValueError):
-                    sel_idx = 0
-                if sel_idx < 0 or sel_idx >= len(fused):
-                    sel_idx = 0
-                chosen = dict(rr.get("selected") or fused[sel_idx])
-                fused = [chosen] + [c for i, c in enumerate(fused) if i != sel_idx]
-                rerank_info = {
-                    "reranked": True,
-                    "provider": (rr.get("meta") or {}).get("provider", ""),
-                    "model": (rr.get("meta") or {}).get("model", ""),
-                    "verdict": rr.get("verdict", "approve"),
-                    "is_filler_or_giveaway": bool(rr.get("is_filler_or_giveaway")),
-                    "reason": rr.get("reason", ""),
-                    "suggested_hook1": rr.get("suggested_hook1", ""),
-                    "suggested_title": rr.get("suggested_title", ""),
-                    "selected_idx": sel_idx,
-                }
+                verdict = str(rr.get("verdict") or "").strip().lower()
+                is_filler = rr.get("is_filler_or_giveaway") is True
+                if verdict == "reject_all":
+                    rejected_candidates = list(fused)
+                    fused = []
+                    rerank_info = {
+                        "reranked": True,
+                        "provider": (rr.get("meta") or {}).get("provider", ""),
+                        "model": (rr.get("meta") or {}).get("model", ""),
+                        "verdict": "reject_all",
+                        "rejected_all": True,
+                        "is_filler_or_giveaway": is_filler,
+                        "reason": rr.get("reason", "all candidates rejected"),
+                    }
+                elif verdict == "approve":
+                    raw_idx = rr.get("selected_idx")
+                    try:
+                        sel_idx = int(raw_idx) if raw_idx is not None else 0
+                    except (TypeError, ValueError):
+                        sel_idx = 0
+                    if sel_idx < 0 or sel_idx >= len(fused):
+                        sel_idx = 0
+                    chosen = dict(rr.get("selected") or fused[sel_idx])
+                    fused = [chosen] + [c for i, c in enumerate(fused) if i != sel_idx]
+                    rerank_info = {
+                        "reranked": True,
+                        "provider": (rr.get("meta") or {}).get("provider", ""),
+                        "model": (rr.get("meta") or {}).get("model", ""),
+                        "verdict": "approve",
+                        "rejected_all": False,
+                        "is_filler_or_giveaway": is_filler,
+                        "reason": rr.get("reason", ""),
+                        "suggested_hook1": rr.get("suggested_hook1", ""),
+                        "suggested_title": rr.get("suggested_title", ""),
+                        "selected_idx": sel_idx,
+                    }
+                else:
+                    rerank_info = {"reranked": False, "reason": f"invalid LLM verdict: {rr.get('verdict')!r}"}
             else:
                 rerank_info = {"reranked": False, "reason": rr.get("reason", "no active LLM")}
 
@@ -608,6 +627,8 @@ def find_multi_signal_highlights(
     }
     if rerank_info is not None:
         out["rerank"] = rerank_info
+    if rejected_candidates:
+        out["rejected_candidates"] = rejected_candidates
     return out
 
 

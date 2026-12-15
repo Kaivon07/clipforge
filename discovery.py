@@ -171,12 +171,17 @@ def approve_creator(base_dir: Path, creator_name: str, status: str = "creator_ap
 
 
 def _verified_official_ids(db: dict) -> set[str]:
-    """Only treat explicitly verified seed/approved channels as trusted official IDs (never auto-trust scraped hits)."""
-    trusted = {"official_feed", "creator_approved", "campaign_eligible"}
+    """Only treat seed official watchlist/publisher feeds and explicitly approved creators as verified (ignore legacy auto-labeled scraped entries)."""
+    explicit = {"creator_approved", "campaign_eligible"}
+    seed_tiers = {"watchlist", "publisher"}
     return {
         str(rec.get("channel_id") or "")
         for rec in db.get("creators", {}).values()
-        if rec.get("channel_id") and rec.get("permission_status") in trusted
+        if rec.get("channel_id")
+        and (
+            rec.get("permission_status") in explicit
+            or (rec.get("permission_status") == "official_feed" and rec.get("tier") in seed_tiers)
+        )
     }
 
 
