@@ -142,4 +142,6 @@ clipforge/
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 (`AGPL-3.0-only`) — see [LICENSE](LICENSE).
+
+Anyone modifying or running a modified version of ClipForge as a network service (including a SaaS or hosted product) must make the corresponding source code available under AGPL-3.0. Earlier commits published prior to this change remain under their original MIT license.

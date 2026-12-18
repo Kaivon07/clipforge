@@ -7,7 +7,7 @@ name = "clipforge"
 version = "0.2.0"
 description = "Open-source, agent-native 60fps vertical clipper, stats-first retention optimizer, and $0/mo YouTube Shorts + Instagram Reels auto-publisher."
 readme = "README.md"
-license = {text = "MIT"}
+license = {text = "AGPL-3.0-only"}
 requires-python = ">=3.10"
 dependencies = [
     "google-api-python-client>=2.140.0",
