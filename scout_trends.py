@@ -605,6 +605,14 @@ def find_multi_signal_highlights(
                     }
                 else:
                     rerank_info = {"reranked": False, "reason": f"invalid LLM verdict: {rr.get('verdict')!r}"}
+            elif rr.get("needs_agent_rerank"):
+                rerank_info = {
+                    "reranked": False,
+                    "needs_agent_rerank": True,
+                    "status": rr.get("status", "awaiting_agent_rerank"),
+                    "reason": rr.get("reason", "no local/API model active; evaluate candidates with host AI agent"),
+                    "agent_prompt": rr.get("agent_prompt", ""),
+                }
             else:
                 rerank_info = {"reranked": False, "reason": rr.get("reason", "no active LLM")}
 

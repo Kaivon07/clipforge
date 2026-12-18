@@ -17,8 +17,8 @@ For AI-led non-coder onboarding steps see [`AGENTS.md`](../../AGENTS.md), and fo
 ## 0. First-Time Setup (When User Has Not Initialized Yet)
 
 1. Run `./install.sh` (or `pip install -e .`) and `clipforge doctor` (`docker compose up -d --build` if Docker is available and host tools are missing).
-2. Ask the user in plain English (no code jargon): preset (`gaming` vs `podcast` vs custom creators), target platforms (`youtube`, `instagram`, or both), YouTube upload visibility preference (`public` [default] or `private` first for test runs), and channel/brand name & email (for `build/privacy_site/`).
-3. Run `clipforge init --preset <gaming|podcast> --youtube-privacy <public|private> --brand "<Name>" --email "<Email>" --non-interactive` and guide them through connecting YouTube, Instagram, and Netlify (`clipforge guide`). Mention `clipforge dashboard` so they can play rendered clips, review 3-frame QA, manage the queue, and view stats visually in their browser.
+2. Ask the user in plain English (no code jargon): preset (`gaming` vs `podcast` vs custom creators), target platforms (`youtube`, `instagram`, or both), YouTube upload visibility preference (`public` [default] or `private` first for test runs), highlight-reranker model choice (`auto` [local → API → CLI → host agent], specific local server + model such as Ollama / LM Studio / llama.cpp, cloud API `openai`/`anthropic`/`gemini`, or `agent`), and channel/brand name & email (for `build/privacy_site/`).
+3. Run `clipforge init --preset <gaming|podcast> --youtube-privacy <public|private> --llm-provider <choice> [--llm-base-url "<URL>"] [--llm-model "<MODEL>"] --brand "<Name>" --email "<Email>" --non-interactive` and guide them through connecting YouTube, Instagram, and Netlify (`clipforge guide`). Mention `clipforge dashboard` so they can play rendered clips, review 3-frame QA, manage the queue, and view stats visually in their browser.
 
 ## 1. Check Setup & Live Stats First
 
@@ -40,7 +40,7 @@ For AI-led non-coder onboarding steps see [`AGENTS.md`](../../AGENTS.md), and fo
 * **Discovery vs. Sourcing Separation:** Web searches and discovery results show **what** is trending. Never download clips from third-party compilation, fan repost, or reaction channels.
 * **Official Original Footage Only:** Download only from verified creator/streamer/podcast official channels (`/videos` or `/streams`, verified by `channel_id`) or official Twitch VODs.
 * **Fast Section Downloads:** Use `yt-dlp --download-sections "*START-END"` plus `--write-auto-subs --sub-format json3 --sub-langs en` so you download `<= 90s` instead of multi-hour VODs.
-* **Transcript & Audio Peak Detection:** Run `python clipforge.py scout --transcript-peaks <youtube_url>` to score high-retention windows across 0–3.5s hook density, closing payoff escalation, optimal `135–205 WPM` pace, and pause-aligned boundaries; optionally run `--audio-peaks <local_video>` to find acoustic reaction/hype loudness spikes via FFmpeg.
+* **Transcript, Multi-Signal & Agent-Fallback Reranking:** Run `python clipforge.py scout --multi-signal <youtube_url> --rerank` to fuse replay heatmap, live chat, transcript retention, and optional audio RMS peaks, then semantically rerank via any local model server (Ollama, LM Studio, llama.cpp, Jan), cloud API (`openai`/`anthropic`/`gemini`), installed CLI (`claude`/`gemini`/`codex`), or structured host-agent handoff. If output has `"needs_agent_rerank": true`, evaluate `candidates` using `agent_prompt` with your own active model (never skip!) and pass `--rerank-decision '<json>'` into `pipeline`.
 
 ## 3. Low-RAM 1080x1920 60fps Rendering & Visual QA
 

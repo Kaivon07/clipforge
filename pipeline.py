@@ -123,6 +123,7 @@ def run_pipeline(
     allow_unverified: bool = False,
     allow_fallback: bool = False,
     skip_rerank: bool = False,
+    rerank_decision: str | dict | None = None,
 ) -> dict:
     import discovery
     import reranker
@@ -212,11 +213,42 @@ def run_pipeline(
             rejected_notes = []
 
     niche_label = preset.get("niche") if preset else "gaming"
-    rerank_res = (
-        {"reranked": False, "reason": "skipped by --no-rerank", "selected": top_hls[0]}
-        if skip_rerank
-        else reranker.rerank_highlights(top_hls, video_title=title_hint, creator=creator, niche=niche_label, rejected_notes=rejected_notes)
-    )
+    if skip_rerank:
+        rerank_res = {"reranked": False, "reason": "skipped by --no-rerank", "selected": top_hls[0]}
+    elif rerank_decision:
+        dec_payload = rerank_decision
+        if isinstance(dec_payload, str) and not dec_payload.lstrip().startswith("{"):
+            try:
+                dec_path = Path(dec_payload)
+                if dec_path.is_file():
+                    dec_payload = dec_path.read_text(encoding="utf-8")
+            except OSError:
+                pass
+        rerank_res = reranker.apply_external_rerank_decision(dec_payload, top_hls, source="host_agent")
+        if not rerank_res.get("reranked") and not allow_fallback:
+            return {
+                "ok": False,
+                "error": f"Invalid --rerank-decision: {rerank_res.get('reason')}",
+                "video_url": video_url,
+                "candidates": top_hls,
+            }
+    else:
+        rerank_res = reranker.rerank_highlights(top_hls, video_title=title_hint, creator=creator, niche=niche_label, rejected_notes=rejected_notes)
+    if rerank_res.get("needs_agent_rerank") and not allow_fallback:
+        return {
+            "ok": False,
+            "needs_agent_rerank": True,
+            "status": rerank_res.get("status", "awaiting_agent_rerank"),
+            "error": (
+                f"{rerank_res.get('reason')} "
+                "Evaluate `candidates` using `agent_prompt` with your active AI model (Antigravity/Claude Code/Gemini/Cursor), "
+                "then re-run with `--rerank-decision '<json>'` (or `--no-rerank` / `--allow-fallback` to bypass)."
+            ),
+            "video_url": video_url,
+            "creator": creator,
+            "agent_prompt": rerank_res.get("agent_prompt", ""),
+            "candidates": top_hls,
+        }
     if rerank_res.get("reranked") and rerank_res.get("verdict") == "reject_all" and not allow_fallback:
         return {
             "ok": False,
@@ -411,7 +443,8 @@ def main() -> int:
     ap.add_argument("--sub-lang", default="", help="Subtitle language(s), e.g. en or hi,en")
     ap.add_argument("--allow-unverified", action="store_true", help="Allow newly discovered channels not yet in verified allowlist")
     ap.add_argument("--allow-fallback", action="store_true", help="Allow fallback if no highlight signal meets threshold")
-    ap.add_argument("--no-rerank", action="store_true", help="Skip local Ollama / LLM semantic reranking")
+    ap.add_argument("--no-rerank", action="store_true", help="Skip semantic highlight reranking")
+    ap.add_argument("--rerank-decision", default="", help="JSON string or path to host AI agent rerank decision")
     args = ap.parse_args()
 
     execute = bool(args.render or args.queue)
@@ -428,6 +461,7 @@ def main() -> int:
         allow_unverified=args.allow_unverified,
         allow_fallback=args.allow_fallback,
         skip_rerank=args.no_rerank,
+        rerank_decision=args.rerank_decision or None,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

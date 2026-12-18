@@ -112,6 +112,86 @@ def _resolve_worker() -> tuple[str, str]:
     return "local", container
 
 
+def _set_env_var(env_text: str, key: str, value: str) -> str:
+    safe_val = str(value).replace("\r", "").replace("\n", "")
+    pattern = re.compile(rf"^{re.escape(key)}=.*$", re.MULTILINE)
+    line = f"{key}={safe_val}"
+    if pattern.search(env_text):
+        return pattern.sub(lambda _m: line, env_text, count=1)
+    return env_text.rstrip() + "\n" + line + "\n"
+
+
+def _prompt_llm_config(args: argparse.Namespace) -> tuple[str, str, str]:
+    """Resolve (provider, base_url, model) interactively or from CLI flags."""
+    provider = (getattr(args, "llm_provider", "") or "").strip().lower()
+    base_url = (getattr(args, "llm_base_url", "") or "").strip()
+    model = (getattr(args, "llm_model", "") or "").strip()
+    if args.non_interactive or provider:
+        return provider or "auto", base_url, model
+
+    import reranker
+    detected = reranker.discover_local_models()
+    clis = reranker.detect_agent_clis()
+    det_summary = ", ".join(f"{d['provider']} ({len(d['models'])} models)" for d in detected) or "none detected"
+    cli_summary = ", ".join(clis) or "none detected"
+    print(f"\n[AI Reranker] Local servers found: {det_summary} | Agent CLIs found: {cli_summary}")
+    print("  1. auto   — Use local model if available, else API key / agent CLI, else host AI agent (Antigravity/Claude Code/Gemini/Cursor)")
+    print("  2. local  — Choose a specific local server (Ollama, LM Studio, llama.cpp, Jan, or custom URL) & model")
+    print("  3. openai / anthropic / gemini — Use a cloud API key & model")
+    print("  4. agent  — Always use your host AI assistant / CLI (no local model needed)")
+    print("  5. none   — Heuristic signals only (skip semantic reranking)")
+    choice = input("Highlight reranker choice [1-5 / provider] (default: 1 auto): ").strip().lower()
+    if choice in ("", "1", "auto"):
+        return "auto", base_url, model
+    if choice in ("4", "agent"):
+        return "agent", "", ""
+    if choice in ("5", "none", "off"):
+        return "none", "", ""
+    if choice in ("3", "openai", "anthropic", "gemini"):
+        if choice == "3":
+            sub_p = input("Cloud provider [openai/anthropic/gemini] (default: openai): ").strip().lower()
+            provider = sub_p if sub_p in ("openai", "anthropic", "gemini") else "openai"
+        else:
+            provider = choice
+        if not model:
+            default_m = reranker.DEFAULT_CLOUD_MODELS.get(provider, "")
+            model = input(f"Model name for {provider} (default: {default_m}): ").strip() or default_m
+        if provider == "openai" and not base_url:
+            base_url = input("Custom OpenAI-compatible base URL (blank for api.openai.com/v1, e.g. OpenRouter/Groq): ").strip()
+        return provider, base_url, model
+
+    # Local server selection
+    if choice in ("2", "local"):
+        if detected:
+            print("Detected local servers:")
+            for i, d in enumerate(detected, 1):
+                print(f"  [{i}] {d['provider']} @ {d['base_url']} — models: {', '.join(d['models'][:6])}")
+        lp = input("Local runtime [number / ollama / lmstudio / llamacpp / jan / local] (default: ollama): ").strip().lower()
+        if lp.isdigit() and 1 <= int(lp) <= len(detected):
+            picked = detected[int(lp) - 1]
+            provider = picked["provider"]
+            if not base_url:
+                base_url = picked["base_url"]
+        else:
+            provider = lp if lp in ("ollama", "lmstudio", "llamacpp", "jan", "local", "vllm", "localai") else "ollama"
+    else:
+        provider = choice if choice in ("ollama", "lmstudio", "llamacpp", "jan", "local", "vllm", "localai") else "auto"
+
+    if provider in reranker.LOCAL_PROVIDER_DEFAULTS or provider == "local":
+        default_url = reranker.LOCAL_PROVIDER_DEFAULTS.get(provider, "http://127.0.0.1:1234/v1")
+        if not base_url:
+            base_url = input(f"Local server URL (default: {default_url}): ").strip() or default_url
+        matching = next((d for d in detected if d["base_url"].rstrip("/") == base_url.rstrip("/")), None)
+        if not model:
+            if matching and matching["models"]:
+                print(f"Available models at {base_url}: {', '.join(matching['models'])}")
+                default_m = matching["models"][0]
+                model = input(f"Which local model to use (default: {default_m}): ").strip() or default_m
+            else:
+                model = input("Which local model name to use (blank = auto-pick first available): ").strip()
+    return provider, base_url, model
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     print(f"[init] Workspace: {BASE_DIR}")
     preset_name = args.preset
@@ -126,6 +206,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         if ans_priv in ("public", "private"):
             yt_privacy = ans_priv
     yt_privacy = yt_privacy if yt_privacy in ("public", "private") else "public"
+
+    llm_provider, llm_base_url, llm_model = _prompt_llm_config(args)
 
     brand = args.brand
     email = args.email
@@ -157,14 +239,17 @@ def cmd_init(args: argparse.Namespace) -> int:
     if not env_path.exists():
         env_example = (BASE_DIR / ".env.example") if (BASE_DIR / ".env.example").exists() else (DATA_DIR / ".env.example")
         env_text = env_example.read_text()
-        env_text = env_text.replace("CLIPFORGE_PRESET=gaming", f"CLIPFORGE_PRESET={preset_name}", 1)
-        env_text = env_text.replace("YOUTUBE_PRIVACY=public", f"YOUTUBE_PRIVACY={yt_privacy}", 1)
+        env_text = _set_env_var(env_text, "CLIPFORGE_PRESET", preset_name)
+        env_text = _set_env_var(env_text, "YOUTUBE_PRIVACY", yt_privacy)
+        env_text = _set_env_var(env_text, "CLIPFORGE_LLM_PROVIDER", llm_provider)
+        env_text = _set_env_var(env_text, "CLIPFORGE_LLM_BASE_URL", llm_base_url)
+        env_text = _set_env_var(env_text, "CLIPFORGE_LLM_MODEL", llm_model)
         env_path.write_text(env_text)
         try:
             os.chmod(env_path, 0o600)
         except OSError:
             pass
-        print(f"[init] Created .env (0600, YOUTUBE_PRIVACY={yt_privacy}) from .env.example — fill in your YouTube, IG, and Netlify values.")
+        print(f"[init] Created .env (0600, YOUTUBE_PRIVACY={yt_privacy}, LLM={llm_provider}{':' + llm_model if llm_model else ''}) from .env.example — fill in your YouTube, IG, and Netlify values.")
     else:
         print("[init] Kept existing .env.")
 
@@ -321,6 +406,32 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         except ImportError:
             ok = False
             print(f"pkg {mod:<12} : MISSING (pip install -r requirements.txt)")
+
+    try:
+        import reranker
+        llm_prov = os.getenv("CLIPFORGE_LLM_PROVIDER", "auto").strip().lower()
+        llm_url = os.getenv("CLIPFORGE_LLM_BASE_URL", "").strip()
+        llm_model = os.getenv("CLIPFORGE_LLM_MODEL", "").strip()
+        if llm_prov in ("none", "off", "disabled"):
+            print("LLM reranker     : disabled (heuristics only)")
+        elif llm_prov in ("openai", "anthropic", "gemini"):
+            print(f"LLM reranker     : provider={llm_prov} model={llm_model or reranker.DEFAULT_CLOUD_MODELS.get(llm_prov, 'default')}")
+        elif llm_prov == "agent":
+            agent_clis = reranker.detect_agent_clis()
+            print(f"LLM reranker     : provider=agent | agent CLIs={', '.join(agent_clis) or 'none (uses host AI agent handoff)'}")
+        else:
+            probe_url = llm_url if (llm_url and reranker._is_local_url(llm_url)) else ""
+            local_srvs = reranker.discover_local_models(custom_base_url=probe_url)
+            agent_clis = reranker.detect_agent_clis()
+            if local_srvs:
+                srv_desc = "; ".join(f"{s['provider']}@{s['base_url']} ({', '.join(s['models'][:3])})" for s in local_srvs)
+                print(f"LLM reranker     : provider={llm_prov} model={llm_model or 'auto'} | local={srv_desc}")
+            elif agent_clis:
+                print(f"LLM reranker     : provider={llm_prov} | no local server; agent CLI fallback={', '.join(agent_clis)}")
+            else:
+                print(f"LLM reranker     : provider={llm_prov} | no local server or CLI; falls back to host AI agent handoff (Antigravity/Claude Code/Gemini/Cursor)")
+    except Exception:
+        pass
 
     print("\n--- Publishing Credentials ---")
     rc = _run_module("autopost.py", ["--check"])
@@ -510,6 +621,14 @@ def main() -> int:
     p_init = sub.add_parser("init", aliases=["setup"], help="Initialize .env, creators.json preset, queue/history, and build/privacy_site/")
     p_init.add_argument("--preset", choices=["gaming", "podcast"], default="gaming")
     p_init.add_argument("--youtube-privacy", choices=["public", "private"], default="", help="Default YOUTUBE_PRIVACY in .env (public or private)")
+    p_init.add_argument(
+        "--llm-provider",
+        choices=["auto", "ollama", "lmstudio", "llamacpp", "jan", "local", "vllm", "localai", "openai", "anthropic", "gemini", "agent", "none"],
+        default="",
+        help="Semantic reranker backend (default: auto with local->API->CLI->host agent fallback)",
+    )
+    p_init.add_argument("--llm-base-url", default="", help="Optional custom endpoint for local/OpenAI-compatible model server")
+    p_init.add_argument("--llm-model", default="", help="Optional model name (local model tag or cloud model ID)")
     p_init.add_argument("--brand", default="")
     p_init.add_argument("--email", default="")
     p_init.add_argument("--non-interactive", action="store_true")
@@ -567,7 +686,7 @@ def main() -> int:
     if args.command in ("scout", "stats", "publish") and not (BASE_DIR / ".env").exists() and sys.stdin.isatty():
         ans = input("ClipForge is not set up in this folder yet. Launch interactive setup now? [Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
-            wiz = argparse.Namespace(preset="gaming", preset_explicit=False, youtube_privacy="", brand="", email="", non_interactive=False, force=False)
+            wiz = argparse.Namespace(preset="gaming", preset_explicit=False, youtube_privacy="", llm_provider="", llm_base_url="", llm_model="", brand="", email="", non_interactive=False, force=False)
             cmd_init(wiz)
             cmd_guide()
             return 0

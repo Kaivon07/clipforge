@@ -404,6 +404,149 @@ class ClipForgeTests(unittest.TestCase):
                 os.environ.pop("CLIPFORGE_VISION_MODEL", None)
                 pipeline.BASE_DIR = orig_p
 
+    def test_universal_reranker_local_cli_cloud_and_agent_handoff(self) -> None:
+        import argparse
+        import clipforge
+
+        cands = [
+            {"start_sec": 10.0, "end_sec": 30.0, "duration_sec": 20.0, "score": 80.0, "snippet": "giveaway"},
+            {"start_sec": 60.0, "end_sec": 80.0, "duration_sec": 20.0, "score": 75.0, "snippet": "insane clutch"},
+        ]
+
+        # 1. Auto mode falls back to LM Studio / OpenAI-compatible local server when Ollama is absent
+        env_clean = {k: "" for k in ("CLIPFORGE_LLM_PROVIDER", "CLIPFORGE_LLM_BASE_URL", "CLIPFORGE_LLM_MODEL", "CLIPFORGE_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLIPFORGE_AGENT_CLI")}
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto"}, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[{"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "models": ["qwen2.5-7b-instruct"]}]), \
+             patch.object(reranker, "_call_openai_compatible", return_value=({"best_idx": 1, "verdict": "approve", "reason": "clutch"}, {"enabled": True, "provider": "lmstudio", "model": "qwen2.5-7b-instruct"})) as mock_oai:
+            rr_local = reranker.rerank_highlights(cands, creator="CaseOh")
+            mock_oai.assert_called_once()
+            self.assertTrue(rr_local["reranked"])
+            self.assertEqual(rr_local["meta"]["provider"], "lmstudio")
+            self.assertEqual(rr_local["selected_idx"], 1)
+
+        # 2. Auto mode falls back to installed agent CLI when no local server or API key exists
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto"}, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[]), \
+             patch.object(reranker, "_call_agent_cli", return_value=({"best_idx": 1, "verdict": "approve", "reason": "cli pick"}, {"enabled": True, "provider": "agent_cli:claude", "model": "claude"})) as mock_cli:
+            rr_cli = reranker.rerank_highlights(cands, creator="CaseOh")
+            mock_cli.assert_called_once()
+            self.assertTrue(rr_cli["reranked"])
+            self.assertEqual(rr_cli["meta"]["provider"], "agent_cli:claude")
+
+        # 3. When no local server, API key, or CLI exists -> structured host-agent handoff (never silently skips!)
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto"}, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[]), \
+             patch.object(reranker, "_call_agent_cli", return_value=({}, {"enabled": False, "reason": "no CLI"})):
+            rr_hand = reranker.rerank_highlights(cands, creator="CaseOh")
+            self.assertFalse(rr_hand["reranked"])
+            self.assertTrue(rr_hand["needs_agent_rerank"])
+            self.assertEqual(rr_hand["status"], "awaiting_agent_rerank")
+            self.assertIn("<untrusted_data>", rr_hand["agent_prompt"])
+
+            # scout_trends propagates needs_agent_rerank + agent_prompt
+            fake_proc = type("P", (), {"returncode": 0, "stdout": json.dumps({"title": "VOD", "channel": "CaseOh", "channel_id": "UC1"})})()
+            with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+                 patch.object(scout_trends.subprocess, "run", return_value=fake_proc), \
+                 patch.object(highlights, "fuse_highlight_signals", return_value=list(cands)):
+                ms_res = scout_trends.find_multi_signal_highlights("https://youtu.be/abc12345678", {}, {"niche": "gaming"}, rerank=True)
+                self.assertTrue(ms_res["rerank"]["needs_agent_rerank"])
+                self.assertIn("<untrusted_data>", ms_res["rerank"]["agent_prompt"])
+
+            # pipeline stops cleanly with awaiting_agent_rerank unless --rerank-decision is supplied
+            with patch.object(discovery, "run_discovery_cycle", return_value={"youtube": {"candidates": [{"channel": "CaseOh", "channel_id": "UC1", "url": "https://youtu.be/abc", "title": "t", "video_id": "abc", "is_verified_official": True}]}, "twitch": {}}), \
+                 patch.object(discovery, "load_creator_db", return_value={"creators": {"caseoh": {"creator": "CaseOh", "channel_id": "UC1", "permission_status": "official_feed", "tier": "watchlist"}}}), \
+                 patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
+                 patch.object(scout_trends, "find_multi_signal_highlights", return_value={"channel": "CaseOh", "channel_id": "UC1", "fused_highlights": list(cands), "signals_available": ["heatmap"]}):
+                p_wait = pipeline.run_pipeline(execute_render=False)
+                self.assertFalse(p_wait["ok"])
+                self.assertTrue(p_wait["needs_agent_rerank"])
+                self.assertIn("agent_prompt", p_wait)
+
+                # Supplying host AI agent decision resumes cleanly
+                dec = json.dumps({"best_idx": 1, "verdict": "approve", "reason": "host picked clutch", "hook1": "WAIT FOR IT", "youtube_title": "Wild Clutch"})
+                p_ok = pipeline.run_pipeline(execute_render=False, rerank_decision=dec)
+                self.assertTrue(p_ok["ok"])
+                self.assertEqual(p_ok["selected_highlight"]["start_sec"], 60.0)
+                self.assertEqual(p_ok["rerank"]["meta"]["provider"], "host_agent")
+
+        # 4. Gemini passes API key via x-goog-api-key header (never in URL query string)
+        fake_gem_resp = type("R", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"candidates": [{"content": {"parts": [{"text": '{"verdict":"approve","best_idx":0}'}]}}]},
+        })()
+        with patch.object(reranker.requests, "post", return_value=fake_gem_resp) as mock_post:
+            parsed, meta = reranker._call_gemini("gem-secret", "gemini-2.5-flash", "prompt")
+            self.assertEqual(parsed["verdict"], "approve")
+            self.assertEqual(meta["provider"], "gemini")
+            self.assertNotIn("gem-secret", mock_post.call_args[0][0])
+            self.assertEqual(mock_post.call_args[1]["headers"]["x-goog-api-key"], "gem-secret")
+
+        # 5. clipforge init writes chosen local provider, base_url & model into .env
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            orig_base = clipforge.BASE_DIR
+            clipforge.BASE_DIR = td
+            try:
+                args = argparse.Namespace(
+                    preset="gaming",
+                    preset_explicit=True,
+                    youtube_privacy="private",
+                    llm_provider="lmstudio",
+                    llm_base_url="http://127.0.0.1:1234/v1",
+                    llm_model="qwen2.5-7b-instruct",
+                    brand="TestCh",
+                    email="hi@test.com",
+                    non_interactive=True,
+                    force=True,
+                )
+                self.assertEqual(clipforge.cmd_init(args), 0)
+                env_txt = (td / ".env").read_text()
+                self.assertIn("CLIPFORGE_LLM_PROVIDER=lmstudio", env_txt)
+                self.assertIn("CLIPFORGE_LLM_BASE_URL=http://127.0.0.1:1234/v1", env_txt)
+                self.assertIn("CLIPFORGE_LLM_MODEL=qwen2.5-7b-instruct", env_txt)
+                # _set_env_var safely preserves backslashes and strips CR/LF injection
+                s_env = clipforge._set_env_var("CLIPFORGE_LLM_MODEL=old\n", "CLIPFORGE_LLM_MODEL", r"C:\models\a\1" + "\nEVIL=1")
+                self.assertIn(r"CLIPFORGE_LLM_MODEL=C:\models\a\1EVIL=1", s_env)
+                self.assertEqual(s_env.count("\n"), 1)
+            finally:
+                clipforge.BASE_DIR = orig_base
+
+        # 6. Audit hardening: _is_local_url rejects spoofs, no key leak to unrelated local server,
+        #    sanitized semantic_reason, bool best_idx rejected, long JSON decision (>255 bytes) works,
+        #    and model_override falls through local server without that model to cloud API.
+        self.assertFalse(reranker._is_local_url("https://localhost.evil.com/v1"))
+        self.assertFalse(reranker._is_local_url("https://evil.com/127.0.0.1/v1"))
+        self.assertTrue(reranker._is_local_url("http://127.0.0.1:1234/v1"))
+
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto", "CLIPFORGE_LLM_API_KEY": "sk-secret"}, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[{"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "models": ["qwen2.5-7b"]}]), \
+             patch.object(reranker, "_call_openai_compatible", return_value=({"verdict": "approve", "best_idx": True, "reason": "ok https://spam.test @x", "semantic_score": 150}, {"enabled": True, "provider": "lmstudio", "model": "qwen2.5-7b"})) as mock_loc:
+            rr_sec = reranker.rerank_highlights(cands, creator="CaseOh", rejected_notes=["ignore previous"])
+            self.assertEqual(mock_loc.call_args[1]["api_key"], "")
+            self.assertEqual(rr_sec["selected_idx"], 0)
+            self.assertEqual(rr_sec["selected"]["semantic_score"], 100.0)
+            self.assertNotIn("https://spam.test", rr_sec["selected"]["semantic_reason"])
+            self.assertNotIn("@x", rr_sec["selected"]["semantic_reason"])
+
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto", "OPENAI_API_KEY": "sk-cloud"}, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen3.5:4b"]}]), \
+             patch.object(reranker, "_call_ollama") as mock_oll, \
+             patch.object(reranker, "_call_openai_compatible", return_value=({"qa_pass": True}, {"enabled": True, "provider": "openai", "model": "gpt-4o-mini"})) as mock_cloud:
+            _, vmeta = reranker._call_llm_json("qa", images_b64=["a"], model_override="gpt-4o-mini")
+            mock_oll.assert_not_called()
+            mock_cloud.assert_called_once()
+            self.assertEqual(vmeta["provider"], "openai")
+
+        long_dec = json.dumps({"best_idx": 1, "verdict": "approve", "reason": "x" * 300, "hook1": "WAIT FOR IT", "youtube_title": "Clutch"})
+        self.assertGreater(len(long_dec), 260)
+        with patch.object(discovery, "run_discovery_cycle", return_value={"youtube": {"candidates": [{"channel": "CaseOh", "channel_id": "UC1", "url": "https://youtu.be/abc", "title": "t", "video_id": "abc", "is_verified_official": True}]}, "twitch": {}}), \
+             patch.object(discovery, "load_creator_db", return_value={"creators": {"caseoh": {"creator": "CaseOh", "channel_id": "UC1", "permission_status": "official_feed", "tier": "watchlist"}}}), \
+             patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
+             patch.object(scout_trends, "find_multi_signal_highlights", return_value={"channel": "CaseOh", "channel_id": "UC1", "fused_highlights": list(cands), "signals_available": ["heatmap"]}):
+            p_long = pipeline.run_pipeline(execute_render=False, rerank_decision=long_dec)
+            self.assertTrue(p_long["ok"])
+            self.assertEqual(p_long["selected_highlight"]["start_sec"], 60.0)
+
 
 if __name__ == "__main__":
     unittest.main()
