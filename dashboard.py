@@ -849,6 +849,26 @@ HTML_PAGE = r"""<!doctype html>
 """
 
 
+MAX_JSON_BODY_BYTES = 1024 * 1024  # 1 MiB cap for local dashboard API requests
+
+
+def _read_json_limit(rfile, headers) -> dict:
+    raw_len = headers.get("Content-Length", "0") or "0"
+    try:
+        length = int(raw_len)
+    except ValueError as exc:
+        raise ValueError("Invalid Content-Length header.") from exc
+    if length < 0:
+        raise ValueError("Negative Content-Length header.")
+    if length > MAX_JSON_BODY_BYTES:
+        raise ValueError(f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes).")
+    raw = rfile.read(length) if length > 0 else b"{}"
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON request body must be an object.")
+    return parsed
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "ClipForgeDashboard/1.1"
 
@@ -881,9 +901,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        return _read_json_limit(self.rfile, self.headers)
 
     def _serve_file(self, path: Path, content_type: str) -> None:
         size = path.stat().st_size
@@ -1090,7 +1108,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if data.get("duration_sec"):
                         entry["duration_sec"] = float(data["duration_sec"])
                     items.append(entry)
-                    qpath.write_text(json.dumps(items, indent=2) + "\n")
+                    _ap._atomic_write_json(qpath, items)
                 self._send_json(HTTPStatus.OK, {"ok": True, "id": clip_id})
             except RuntimeError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
@@ -1196,7 +1214,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 with _ap.acquire_publish_lock(base_dir / ".publish.lock"):
                     items = json.loads(qpath.read_text())
                     new_items = [it for it in items if not (it.get("id") == target_id and it.get("status", "pending") == "pending")]
-                    qpath.write_text(json.dumps(new_items, indent=2) + "\n")
+                    _ap._atomic_write_json(qpath, new_items)
                 self._send_json(HTTPStatus.OK, {"ok": True, "removed": len(items) - len(new_items)})
             except RuntimeError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})

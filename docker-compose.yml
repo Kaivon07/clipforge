@@ -1,6 +1,11 @@
 services:
   clipforge-worker:
-    build: .
+    build:
+      context: .
+      args:
+        UID: ${CLIPFORGE_UID:-1000}
+        GID: ${CLIPFORGE_GID:-1000}
+    user: "${CLIPFORGE_UID:-1000}:${CLIPFORGE_GID:-1000}"
     container_name: clipforge-worker
     restart: unless-stopped
     volumes:
@@ -9,3 +14,7 @@ services:
       - ./render_clip.py:/app/render_clip.py:ro
     mem_limit: 2g
     cpus: "2.0"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

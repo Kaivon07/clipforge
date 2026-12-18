@@ -27,8 +27,14 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY render_clip.py /app/render_clip.py
 COPY crop_profiles.json /app/crop_profiles.json
 
-RUN mkdir -p /app/assets /app/clips /tmp/clipforge_verify
+ARG UID=1000
+ARG GID=1000
+RUN groupadd -g "${GID}" -o clipforge && useradd -m -u "${UID}" -g "${GID}" -o clipforge \
+    && mkdir -p /app/assets /app/clips /tmp/clipforge_verify \
+    && chown -R clipforge:clipforge /app /tmp/clipforge_verify
 
 ENV CLIPFORGE_FONTS_DIR=/app/fonts
+
+USER clipforge
 
 CMD ["sleep", "infinity"]

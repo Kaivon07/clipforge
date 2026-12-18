@@ -419,8 +419,6 @@ def main() -> None:
     target_fps = args.fps if args.fps > 0 else detect_source_fps(src_path)
     fonts_dir = resolve_fonts_dir(args.fonts_dir)
 
-    work = Path(tempfile.gettempdir()) / "clipforge_work"
-    work.mkdir(parents=True, exist_ok=True)
     vdir = Path(args.verify_dir)
     vdir.mkdir(parents=True, exist_ok=True)
 
@@ -430,7 +428,6 @@ def main() -> None:
         else [(args.start, args.start + args.dur)]
     )
 
-    ass = work / "sub.ass"
     words = []
     if args.subs_json:
         sp = Path(args.subs_json)
@@ -439,69 +436,71 @@ def main() -> None:
 
     words, final_dur = remap_words_for_segments(words, args.start, keep_segments)
 
-    write_ass(
-        ass,
-        args.hook1,
-        args.hook2,
-        args.cta,
-        final_dur,
-        words,
-        args.mode,
-        hook_font=args.hook_font,
-        cap_font=args.cap_font,
-        platform_preset=args.platform_preset,
-    )
-
-    esc_ass = _escape_ffmpeg_filter_path(ass)
-    esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
-    trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps)
-    fade_out_st = max(0.1, final_dur - 0.08)
-    audio_tail = (
-        f"{a_lbl}aresample=async=1:first_pts=0,"
-        f"afade=t=in:st=0:d=0.04,afade=t=out:st={fade_out_st:.3f}:d=0.08,"
-        f"dynaudnorm=f=150:g=15[a]"
-    )
-    if args.mode == "blur_card":
-        fg_h = 1140
-        y_pos = (1920 - fg_h) // 2 - 40
-        fc = (
-            f"{trim_pre}"
-            f"{v_lbl}{args.crop},split=2[bg][fg];"
-            f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
-            f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
-            f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{fg_h},setsar=1[fg2];"
-            f"[bg2][fg2]overlay=0:{y_pos},ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
-            f"{audio_tail}"
-        )
-    else:
-        if not args.cam_crop:
-            raise ValueError("--cam-crop is required for split_cam mode")
-        top_h = max(320, min(1400, int(args.cam_height)))
-        bot_h = 1920 - top_h
-        seam_y = top_h - 3
-        fc = (
-            f"{trim_pre}"
-            f"{v_lbl}split=2[cam][gp];"
-            f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h},setsar=1[topcam];"
-            f"[gp]{args.crop},scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h},setsar=1[bot];"
-            f"[topcam][bot]vstack=inputs=2,drawbox=x=0:y={seam_y}:w=1080:h=6:color=white@0.85:t=fill,"
-            f"ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
-            f"{audio_tail}"
+    with tempfile.TemporaryDirectory(prefix="clipforge_work_") as work_tmp:
+        ass = Path(work_tmp) / "sub.ass"
+        write_ass(
+            ass,
+            args.hook1,
+            args.hook2,
+            args.cta,
+            final_dur,
+            words,
+            args.mode,
+            hook_font=args.hook_font,
+            cap_font=args.cap_font,
+            platform_preset=args.platform_preset,
         )
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    run([
-        "ffmpeg", "-y", "-i", str(src_path),
-        "-filter_complex", fc,
-        "-map", "[v]", "-map", "[a]",
-        "-fps_mode", "cfr", "-r", str(target_fps),
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-        "-maxrate", "10M", "-bufsize", "16M", "-threads", "1", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
-        "-movflags", "+faststart", "-shortest",
-        str(out_path),
-    ])
+        esc_ass = _escape_ffmpeg_filter_path(ass)
+        esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
+        trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps)
+        fade_out_st = max(0.1, final_dur - 0.08)
+        audio_tail = (
+            f"{a_lbl}aresample=async=1:first_pts=0,"
+            f"afade=t=in:st=0:d=0.04,afade=t=out:st={fade_out_st:.3f}:d=0.08,"
+            f"dynaudnorm=f=150:g=15[a]"
+        )
+        if args.mode == "blur_card":
+            fg_h = 1140
+            y_pos = (1920 - fg_h) // 2 - 40
+            fc = (
+                f"{trim_pre}"
+                f"{v_lbl}{args.crop},split=2[bg][fg];"
+                f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
+                f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
+                f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{fg_h},setsar=1[fg2];"
+                f"[bg2][fg2]overlay=0:{y_pos},ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
+                f"{audio_tail}"
+            )
+        else:
+            if not args.cam_crop:
+                raise ValueError("--cam-crop is required for split_cam mode")
+            top_h = max(320, min(1400, int(args.cam_height)))
+            bot_h = 1920 - top_h
+            seam_y = top_h - 3
+            fc = (
+                f"{trim_pre}"
+                f"{v_lbl}split=2[cam][gp];"
+                f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h},setsar=1[topcam];"
+                f"[gp]{args.crop},scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h},setsar=1[bot];"
+                f"[topcam][bot]vstack=inputs=2,drawbox=x=0:y={seam_y}:w=1080:h=6:color=white@0.85:t=fill,"
+                f"ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
+                f"{audio_tail}"
+            )
+
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        run([
+            "ffmpeg", "-y", "-i", str(src_path),
+            "-filter_complex", fc,
+            "-map", "[v]", "-map", "[a]",
+            "-fps_mode", "cfr", "-r", str(target_fps),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-maxrate", "10M", "-bufsize", "16M", "-threads", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+            "-movflags", "+faststart", "-shortest",
+            str(out_path),
+        ])
 
     probe = json.loads(subprocess.check_output([
         "ffprobe", "-v", "error",

@@ -471,6 +471,30 @@ def find_transcript_peaks(
     return {"video_url": video_url, "used_segments": blocked, "scoring_model": "multi_signal_v2", "top_peaks": top}
 
 
+def _select_preferred_sub_file(sub_files: list[Path], lang_arg: str) -> Path | None:
+    """Pick the subtitle file matching language priority order, preferring exact match over hyphenated variants."""
+    if not sub_files:
+        return None
+    prefs = [tok.strip().lower() for tok in (lang_arg or "").split(",") if tok.strip() and tok.strip().lower() != "live_chat"]
+    for pref in prefs:
+        exact = None
+        prefix_hit = None
+        for sf in sub_files:
+            parts = sf.name.lower().split(".")
+            if len(parts) < 3:
+                continue
+            code = parts[-2]
+            if code == pref and exact is None:
+                exact = sf
+            elif code.startswith(pref + "-") and prefix_hit is None:
+                prefix_hit = sf
+        if exact is not None:
+            return exact
+        if prefix_hit is not None:
+            return prefix_hit
+    return sub_files[0]
+
+
 def find_multi_signal_highlights(
     video_url: str,
     used_segments: dict[str, list[list[float]]],
@@ -501,7 +525,10 @@ def find_multi_signal_highlights(
         worker_py = (
             "import json, subprocess, sys; from pathlib import Path; url, langs = sys.argv[1], sys.argv[2]; "
             "p = subprocess.run(['yt-dlp','-J','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o','/tmp/cfms',url], capture_output=True, text=True); "
-            "sfiles = sorted(Path('/tmp').glob('cfms.*.json3')); sf = sfiles[0] if sfiles else None; "
+            "sfiles = sorted(Path('/tmp').glob('cfms.*.json3')); "
+            "prefs = [t.strip().lower() for t in langs.split(',') if t.strip() and t.strip().lower() != 'live_chat']; "
+            "sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2] == pr), None) "
+            "or next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2].startswith(pr + '-')), sfiles[0] if sfiles else None); "
             "cf = Path('/tmp/cfms.live_chat.json'); "
             "print(json.dumps({'meta': json.loads(p.stdout or '{}'), 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''})); "
             "[f.unlink(missing_ok=True) for f in sfiles]; cf.unlink(missing_ok=True)"
@@ -525,7 +552,7 @@ def find_multi_signal_highlights(
         except Exception:
             meta = {}
         sub_files = sorted(tmp_base.parent.glob(f"{tmp_base.name}.*.json3"))
-        sub_file = sub_files[0] if sub_files else None
+        sub_file = _select_preferred_sub_file(sub_files, lang_arg)
         chat_file = Path(f"{tmp_base}.live_chat.json")
         subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
         chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""

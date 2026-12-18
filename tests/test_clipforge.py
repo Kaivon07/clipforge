@@ -547,6 +547,67 @@ class ClipForgeTests(unittest.TestCase):
             self.assertTrue(p_long["ok"])
             self.assertEqual(p_long["selected_highlight"]["start_sec"], 60.0)
 
+    def test_hardening_mfk_atomic_json_sub_priority_body_limit_and_docker(self) -> None:
+        # 1. Subtitle language priority picks hi before en when CLIPFORGE_SUB_LANGS=hi,en
+        picked = scout_trends._select_preferred_sub_file(
+            [Path("/tmp/vid.en.json3"), Path("/tmp/vid.hi-orig.json3")],
+            "hi,en",
+        )
+        self.assertIsNotNone(picked)
+        self.assertIn("hi-orig", picked.name)
+        picked_en = scout_trends._select_preferred_sub_file(
+            [Path("/tmp/vid.en-hi.json3"), Path("/tmp/vid.en.json3"), Path("/tmp/vid.hi.json3")],
+            "en,hi",
+        )
+        self.assertIsNotNone(picked_en)
+        self.assertEqual(picked_en.name, "vid.en.json3")
+
+        # 2. Dashboard JSON reader rejects oversized, negative Content-Length, and non-object JSON
+        with self.assertRaises(ValueError):
+            dashboard._read_json_limit(io.BytesIO(b"{}"), {"Content-Length": str(dashboard.MAX_JSON_BODY_BYTES + 1)})
+        with self.assertRaises(ValueError):
+            dashboard._read_json_limit(io.BytesIO(b"{}"), {"Content-Length": "-5"})
+        with self.assertRaises(ValueError):
+            dashboard._read_json_limit(io.BytesIO(b"[]"), {"Content-Length": "2"})
+        self.assertEqual(dashboard._read_json_limit(io.BytesIO(b'{"a":1}'), {"Content-Length": "7"}), {"a": 1})
+
+        # 3. Atomic JSON write creates clean JSON with no leftover .tmp files
+        with tempfile.TemporaryDirectory() as tmp:
+            q = Path(tmp) / "queue.json"
+            autopost._atomic_write_json(q, [{"id": "c1"}])
+            self.assertEqual(json.loads(q.read_text()), [{"id": "c1"}])
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
+        # 4. _parse_bool_flag & upload_youtube made_for_kids respect explicit True/False & reject typos
+        self.assertTrue(autopost._parse_bool_flag("true"))
+        self.assertFalse(autopost._parse_bool_flag("false", default=True))
+        with self.assertRaises(ValueError):
+            autopost._parse_bool_flag("treu")
+        captured_body = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            tok = Path(tmp) / "tok.json"
+            tok.write_text(json.dumps({"scopes": []}))
+            vid = Path(tmp) / "v.mp4"
+            vid.write_bytes(b"mp4")
+            fake_yt = type("YT", (), {
+                "videos": lambda _s: type("V", (), {
+                    "insert": lambda _v, part, body, media_body: (captured_body.update(body) or type("Req", (), {"next_chunk": lambda _r: (None, {"id": "vid1", "status": {"privacyStatus": "private"}})})())
+                })()
+            })()
+            fake_creds = type("C", (), {"expired": False, "refresh_token": "r"})()
+            with patch.object(autopost.Credentials, "from_authorized_user_file", return_value=fake_creds), \
+                 patch.object(autopost, "build", return_value=fake_yt):
+                autopost.upload_youtube({"yt_token": tok, "yt_privacy": "private", "yt_made_for_kids": False}, vid, "T", "D", [], made_for_kids=True)
+        self.assertTrue(captured_body["status"]["selfDeclaredMadeForKids"])
+
+        # 5. Dockerfile uses non-root USER clipforge and docker-compose drops caps
+        df_txt = (ROOT / "Dockerfile").read_text()
+        dc_txt = (ROOT / "docker-compose.yml").read_text()
+        self.assertIn("USER clipforge", df_txt)
+        self.assertIn("no-new-privileges:true", dc_txt)
+        self.assertIn("cap_drop:", dc_txt)
+        self.assertIn("TemporaryDirectory(", (ROOT / "render_clip.py").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

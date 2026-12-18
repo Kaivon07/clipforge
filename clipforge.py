@@ -591,8 +591,12 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
     if args.hook1:
         entry["hook1"] = args.hook1
 
+    if getattr(args, "made_for_kids", None) is not None:
+        entry["made_for_kids"] = args.made_for_kids == "true"
+
     items.append(entry)
-    queue_path.write_text(json.dumps(items, indent=2) + "\n")
+    import autopost as _ap
+    _ap._atomic_write_json(queue_path, items)
     print(f"[queue-add] Added '{args.id}' to {queue_path.name} (platforms={target_platforms}, scheduled={args.scheduled_date or 'immediate'}).")
     return 0
 
@@ -665,6 +669,7 @@ def main() -> int:
     p_qa.add_argument("--game", default="")
     p_qa.add_argument("--render-mode", default="")
     p_qa.add_argument("--hook1", default="")
+    p_qa.add_argument("--made-for-kids", choices=["true", "false"], default=None, help="Explicit YouTube Made-for-Kids classification for this clip")
 
     sub.add_parser("queue-list", help="Show items and status in queue.json")
     sub.add_parser("dashboard", aliases=["ui"], add_help=False, help="Open local web dashboard to view clips, QA frames, queue & stats")

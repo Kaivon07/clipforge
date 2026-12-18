@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import zipfile
 from datetime import date, datetime, timezone
@@ -76,10 +77,46 @@ def load_preset_defaults() -> dict:
     return {"youtube_category_id": "22", "default_youtube_tags": ["shorts"], "topic_label": "topic"}
 
 
+def _atomic_write_json(path: Path, data: object) -> None:
+    """Write JSON atomically via same-directory temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_bool_flag(val: object, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if not low:
+            return default
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise ValueError(f"Invalid boolean flag value: {val!r} (expected true/false)")
+
+
 def load_config() -> dict:
     load_dotenv(BASE_DIR / ".env", override=True)
     return {
         "yt_privacy": os.getenv("YOUTUBE_PRIVACY", "private").strip().lower(),
+        "yt_made_for_kids": _parse_bool_flag(os.getenv("YOUTUBE_MADE_FOR_KIDS", "false"), default=False),
         "yt_secret": BASE_DIR / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json"),
         "yt_token": BASE_DIR / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json"),
         "ig_ver": os.getenv("IG_GRAPH_VERSION", "v27.0").strip(),
@@ -244,6 +281,7 @@ def upload_youtube(
     description: str,
     tags: list[str],
     category_id: str = "22",
+    made_for_kids: bool | None = None,
 ) -> dict:
     if not cfg["yt_token"].exists():
         raise RuntimeError(f"Missing YouTube token at {cfg['yt_token']}. Run auth_youtube.py first.")
@@ -254,6 +292,7 @@ def upload_youtube(
         creds.refresh(Request())
         cfg["yt_token"].write_text(creds.to_json())
 
+    mfk = bool(cfg.get("yt_made_for_kids", False)) if made_for_kids is None else bool(made_for_kids)
     yt = build("youtube", "v3", credentials=creds)
     body = {
         "snippet": {
@@ -264,7 +303,7 @@ def upload_youtube(
         },
         "status": {
             "privacyStatus": cfg["yt_privacy"],
-            "selfDeclaredMadeForKids": False,
+            "selfDeclaredMadeForKids": mfk,
         },
     }
     media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
@@ -372,7 +411,7 @@ def _record_failed_cleanup(deploy_id: str) -> None:
         items = []
     if deploy_id not in items:
         items.append(deploy_id)
-        p.write_text(json.dumps(items, indent=2) + "\n")
+        _atomic_write_json(p, items)
 
 
 def cleanup_netlify_media(cfg: dict, deploy_id: str | None = None) -> bool:
@@ -409,7 +448,7 @@ def retry_failed_netlify_cleanups(cfg: dict) -> None:
         return
     remaining = [did for did in pending if not cleanup_netlify_media(cfg, did)]
     if remaining:
-        p.write_text(json.dumps(remaining, indent=2) + "\n")
+        _atomic_write_json(p, remaining)
     else:
         p.unlink(missing_ok=True)
 
@@ -659,7 +698,7 @@ def append_history(entry: dict) -> None:
     hist_path = BASE_DIR / "post_history.json"
     hist = json.loads(hist_path.read_text()) if hist_path.exists() else []
     hist.append(entry)
-    hist_path.write_text(json.dumps(hist, indent=2) + "\n")
+    _atomic_write_json(hist_path, hist)
 
 
 def main() -> int:
@@ -702,7 +741,7 @@ def main() -> int:
                 retry_failed_netlify_cleanups(cfg)
             items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
             if not args.dry_run and queue_path.exists():
-                queue_path.write_text(json.dumps(items, indent=2) + "\n")
+                _atomic_write_json(queue_path, items)
             if idx is None:
                 print("No due valid pending items in queue.json.")
                 return 0
@@ -714,7 +753,7 @@ def main() -> int:
             print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(run_platforms)}")
 
             if args.dry_run:
-                print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(run_platforms), "yt_privacy": cfg["yt_privacy"]}, indent=2))
+                print(json.dumps({"dry_run": True, "item": item, "platforms": sorted(run_platforms), "yt_privacy": cfg["yt_privacy"], "yt_made_for_kids": cfg["yt_made_for_kids"]}, indent=2))
                 return 0
 
             results = item.setdefault("results", {
@@ -737,6 +776,11 @@ def main() -> int:
 
             if "youtube" in run_platforms and "youtube" not in results:
                 try:
+                    item_mfk = (
+                        _parse_bool_flag(item.get("made_for_kids"), default=bool(cfg.get("yt_made_for_kids", False)))
+                        if "made_for_kids" in item and item.get("made_for_kids") is not None
+                        else None
+                    )
                     yt_res = upload_youtube(
                         cfg,
                         video_path,
@@ -744,10 +788,11 @@ def main() -> int:
                         item["youtube_description"],
                         item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
                         category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
+                        made_for_kids=item_mfk,
                     )
                     results["youtube"] = yt_res
                     print(f"[YouTube] Done: {results['youtube']}")
-                    queue_path.write_text(json.dumps(items, indent=2) + "\n")
+                    _atomic_write_json(queue_path, items)
                 except Exception as exc:
                     errors.append(f"youtube: {exc}")
                     print(f"[YouTube] ERROR: {exc}")
@@ -769,7 +814,7 @@ def main() -> int:
                         item.get("instagram_first_comment"),
                     )
                     print(f"[Instagram] Done: {results['instagram']}")
-                    queue_path.write_text(json.dumps(items, indent=2) + "\n")
+                    _atomic_write_json(queue_path, items)
                 except Exception as exc:
                     msg = _redact(cfg, exc)
                     errors.append(f"instagram: {msg}")
@@ -784,11 +829,11 @@ def main() -> int:
                 item.pop("last_error", None)
                 item["status"] = "posted"
                 item["posted_at"] = results["timestamp"]
-                queue_path.write_text(json.dumps(items, indent=2) + "\n")
+                _atomic_write_json(queue_path, items)
                 append_history(results)
                 return 0
 
-            queue_path.write_text(json.dumps(items, indent=2) + "\n")
+            _atomic_write_json(queue_path, items)
             if errors:
                 print(f"Incomplete ({'; '.join(errors)}). Completed uploads saved so retry won't duplicate.")
                 return 1

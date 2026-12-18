@@ -328,7 +328,10 @@ def run_pipeline(
             raise FileNotFoundError("Downloaded source MP4 missing after yt-dlp --download-sections")
         raw_mp4 = matches[0]
     sub_files = sorted(assets_dir.glob(f"src_{slug}_{stamp}.*.json3"))
-    subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
+    if hasattr(scout_trends, "_select_preferred_sub_file"):
+        subs_json = scout_trends._select_preferred_sub_file(sub_files, lang_arg) or Path(f"{raw_base}.en.json3")
+    else:
+        subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
 
     # Measure audio RMS peaks inside the padded download; refine start ONLY when a strong peak lies nearby
     rel_start = float(clip_start - sec_s)
@@ -424,7 +427,8 @@ def run_pipeline(
             "thumbnail_path": str(thumb_jpg) if thumb_jpg.exists() else "",
         }
         items.append(entry)
-        qpath.write_text(json.dumps(items, indent=2) + "\n")
+        import autopost as _ap
+        _ap._atomic_write_json(qpath, items)
         plan["queued_id"] = entry["id"]
 
     return plan
