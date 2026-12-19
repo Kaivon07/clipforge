@@ -114,7 +114,7 @@ def run_pipeline(
     video_url: str = "",
     creator: str = "",
     topic: str = "",
-    target_dur: float = 20.0,
+    target_dur: float = 0.0,
     execute_render: bool = False,
     auto_queue: bool = False,
     trim_dead_air: bool = True,
@@ -146,7 +146,7 @@ def run_pipeline(
     playbook = perf.get("adaptation_playbook") or {}
     rec_dur_str = str(playbook.get("target_duration_sec") or "20")
     nums = [int(n) for n in re.findall(r"\d+", rec_dur_str)]
-    chosen_dur = round(sum(nums) / len(nums), 1) if nums else float(target_dur)
+    chosen_dur = round(sum(nums) / len(nums), 1) if nums else (float(target_dur) if target_dur > 0 else 20.0)
     if target_dur > 0:
         chosen_dur = float(target_dur)
 

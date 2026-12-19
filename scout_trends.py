@@ -235,9 +235,9 @@ def _recency_weight(ts_str: str | None, half_life_days: float = 14.0) -> float:
 
 
 def _confidence_label(n: int) -> str:
-    if n >= 3:
+    if n >= 15:
         return "high"
-    if n == 2:
+    if n >= 6:
         return "medium"
     return "low"
 
@@ -279,9 +279,28 @@ def score_transcript_windows(
     """
     if not words:
         return []
-    kw = preset.get("hook_keywords") or ["why", "never", "always", "wait", "insane", "truth", "actually"]
-    kw_set = {k.lower() for k in kw}
-    hook_re = re.compile(r"\b(" + "|".join(re.escape(k) for k in kw) + r")\b", re.I)
+    base_kw = list(preset.get("hook_keywords") or ["why", "never", "always", "wait", "insane", "truth", "actually"])
+    by_lang = preset.get("hook_keywords_by_lang") or {}
+    lang_prefs = [t.strip().lower().split("-")[0] for t in (os.getenv("CLIPFORGE_SUB_LANGS", "en") or "en").split(",") if t.strip()]
+    kw_merged: list[str] = list(base_kw)
+    for lp in lang_prefs:
+        for extra in (by_lang.get(lp) or []):
+            if extra and extra not in kw_merged:
+                kw_merged.append(extra)
+    # Also include Devanagari/Hindi keywords automatically if script appears in transcript
+    if by_lang.get("hi") and any("\u0900" <= ch <= "\u097f" for _, w in words[:80] for ch in w):
+        for extra in by_lang["hi"]:
+            if extra and extra not in kw_merged:
+                kw_merged.append(extra)
+    kw_set = {k.lower() for k in kw_merged}
+    ascii_kw = [k for k in kw_merged if k.isascii()]
+    unicode_kw = [k for k in kw_merged if not k.isascii()]
+    hook_parts = []
+    if ascii_kw:
+        hook_parts.append(r"\b(?:" + "|".join(re.escape(k) for k in ascii_kw) + r")\b")
+    if unicode_kw:
+        hook_parts.append(r"(?:" + "|".join(re.escape(k) for k in unicode_kw) + r")")
+    hook_re = re.compile("|".join(hook_parts), re.I) if hook_parts else re.compile(r"(?!x)x")
     contrast_words = [w for w in ("but", "however", "until", "except", "nobody", "secret", "mistake", "finally") if w not in kw_set]
     contrast_re = re.compile(r"\b(" + "|".join(contrast_words) + r")\b", re.I) if contrast_words else re.compile(r"(?!x)x")
     num_re = re.compile(r"(\$?\d+[\d,]*(?:\.\d+)?[%kKmMbBxX]?|\b\d{2,}\b)")
@@ -289,7 +308,7 @@ def score_transcript_windows(
     min_words = max(12, int(preset.get("transcript_min_words") or int(window_sec * 1.1)))
     max_t = words[-1][0]
     step = 6.0 if window_sec <= 24.0 else 10.0
-    t = 30.0 if max_t > 180.0 else 0.0
+    t = 10.0 if max_t > 180.0 else 0.0
     scored = []
 
     while t < max_t - 8.0:
@@ -582,7 +601,12 @@ def find_multi_signal_highlights(
             subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
             chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""
 
-    heatmap_peaks = highlights.extract_heatmap_peaks(meta.get("heatmap"), used_segments=blocked, window_sec=win_sec)
+    heatmap_peaks = highlights.extract_heatmap_peaks(
+        meta.get("heatmap"),
+        used_segments=blocked,
+        window_sec=win_sec,
+        video_duration_sec=meta.get("duration"),
+    )
     chat_peaks = highlights.score_live_chat_bursts(chat_raw, used_segments=blocked, window_sec=win_sec)
 
     words = highlights.parse_json3_words(subs_raw)
@@ -787,7 +811,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                             startDate=(today - timedelta(days=30)).isoformat(),
                             endDate=today.isoformat(),
                             dimensions="video",
-                            metrics="views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,shares",
+                            metrics="views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,shares",
                             maxResults=50,
                             sort="-views",
                         )
@@ -830,6 +854,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                         "render_mode": meta.get("render_mode") or "",
                         "hook1": meta.get("hook1") or "",
                         "views": eff_views,
+                        "engaged_views": int(ana.get("engagedViews", 0) or 0) if (ana and "engagedViews" in ana) else None,
                         "likes": likes,
                         "comments": comments,
                         "avg_view_pct": round(float(ana.get("averageViewPercentage", 0.0) or 0.0), 1) if ana else None,
@@ -967,7 +992,9 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     ig_with_views = [r for r in ig_rows if r.get("views") is not None]
     avg_ig_views = round(sum(r["views"] for r in ig_with_views) / len(ig_with_views)) if ig_with_views else None
     avg_yt_views = round(sum(r["views"] for r in yt_rows) / len(yt_rows), 1) if yt_rows else 0.0
-    median_yt_views = round(statistics.median([r["views"] for r in yt_rows]), 1) if yt_rows else 0.0
+    sorted_yt_views = sorted(r["views"] for r in yt_rows)
+    median_yt_views = round(statistics.median(sorted_yt_views), 1) if sorted_yt_views else 0.0
+    p25_yt_views = round(sorted_yt_views[max(0, (len(sorted_yt_views) - 1) // 4)], 1) if sorted_yt_views else 0.0
     ret_vals = [r["avg_view_pct"] for r in yt_rows if r.get("avg_view_pct") is not None]
     avg_yt_ret = round(sum(ret_vals) / len(ret_vals), 1) if ret_vals else None
     median_yt_ret = round(statistics.median(ret_vals), 1) if ret_vals else None
@@ -1184,6 +1211,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         "target_duration_sec": target_duration,
         "channel_baselines": {
             "median_yt_views": median_yt_views,
+            "p25_yt_views": p25_yt_views,
             "median_yt_retention_pct": median_yt_ret,
             "avg_ig_views": avg_ig_views,
         },

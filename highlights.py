@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Callable
 
 CHAT_REACTION_RE = re.compile(
-    r"\b(kekw|omegalul|lulw|pog|poggers|pogchamp|clip|clipped|insane|clutch|no way|omg|wtf|holy|cooked|crazy|gg|w+|l+)\b",
-    re.I,
+    r"(?i:\b(?:kekw|omegalul|lulw|pog|poggers|pogchamp|clip|clipped|insane|clutch|no way|omg|wtf|holy|cooked|crazy|gg|w{2,}|l{2,})\b)"
+    r"|(?-i:\b[WL]\b)"
 )
 CHAT_NOISE_RE = re.compile(
     r"\b(giveaway|raffle|enter to win|type !|use code|drop your|discord\.gg|subscribe)\b",
@@ -79,11 +79,17 @@ def extract_heatmap_peaks(
     heatmap: list[dict] | None,
     used_segments: list[list[float]] | None = None,
     window_sec: float = 20.0,
+    video_duration_sec: float | None = None,
 ) -> list[dict]:
-    """Rank YouTube 'Most Replayed' heatmap segments into target clip windows."""
+    """Rank YouTube 'Most Replayed' heatmap segments into target clip windows, filtering t=0 intro spikes on long videos."""
     if not heatmap:
         return []
     win = max(10.0, float(window_sec))
+    max_end = max(
+        [float(e.get("end_time") or e.get("start_time") or 0.0) for e in heatmap] or [0.0]
+    )
+    total_dur = max(float(video_duration_sec or 0.0), max_end)
+    skip_intro_sec = 10.0 if total_dur > 60.0 else 0.0
     scored: list[dict] = []
     for entry in heatmap:
         val = float(entry.get("value") or 0.0)
@@ -91,6 +97,9 @@ def extract_heatmap_peaks(
             continue
         seg_s = float(entry.get("start_time") or 0.0)
         seg_e = float(entry.get("end_time") or (seg_s + 5.0))
+        if skip_intro_sec > 0.0 and seg_s < skip_intro_sec:
+            # Skip opening/intro replay bumps that artificially peak at t=0 on long videos
+            continue
         mid = (seg_s + seg_e) / 2.0
         # Center clip window slightly earlier so viewer gets setup before peak
         clip_s = max(0.0, round(mid - win * 0.6, 1))
@@ -268,11 +277,14 @@ def fuse_highlight_signals(
     for cl in clusters:
         vals = sorted(cl["raw_scores"].values(), reverse=True)
         strongest = vals[0]
-        support_avg = sum(vals[1:]) / len(vals[1:]) if len(vals) > 1 else strongest
-        # Calibrated score balances strongest signal peak with corroborating signal boost
-        agreement_bonus = min(24.0, (len(cl["signals_matched"]) - 1) * 12.0)
+        # Monotonic fusion: corroborating signals only add confidence bonus and never lower `strongest`.
+        if len(vals) > 1:
+            support_avg = sum(vals[1:]) / len(vals[1:])
+            agreement_bonus = min(18.0, (len(vals) - 1) * 9.0 * (0.4 + 0.6 * (max(0.0, min(100.0, support_avg)) / 100.0)))
+        else:
+            agreement_bonus = 0.0
         cl["signal_agreement_count"] = len(cl["signals_matched"])
-        cl["score"] = round(strongest * 0.65 + support_avg * 0.35 + agreement_bonus, 1)
+        cl["score"] = round(min(100.0, strongest + agreement_bonus), 1)
 
     clusters.sort(key=lambda x: (x["score"], x["signal_agreement_count"]), reverse=True)
     return clusters[:8]
@@ -284,6 +296,7 @@ def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic
         "question_hook": [],
         "number_or_stat_hook": [],
         "exclamation_or_caps_hook": [],
+        "statement_hook": [],
         "no_hook_text": [],
     }
     topic_split: dict[str, list[dict]] = defaultdict(list)
@@ -302,8 +315,10 @@ def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic
             hook_groups["question_hook"].append(m)
         elif re.search(r"\d", probe_t):
             hook_groups["number_or_stat_hook"].append(m)
-        else:
+        elif "!" in probe_t or any(len(tok) >= 3 and tok.isupper() and tok.isalpha() for tok in h1.split()):
             hook_groups["exclamation_or_caps_hook"].append(m)
+        else:
+            hook_groups["statement_hook"].append(m)
 
         t_name = (m.get(topic_field) or "General").strip() or "General"
         topic_split[t_name].append(m)

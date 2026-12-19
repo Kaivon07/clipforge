@@ -20,6 +20,17 @@
     "percent", "why", "nobody", "everyone", "problem", "danger", "stop",
     "biggest", "rule", "actually", "literally"
   ],
+  "hook_keywords_by_lang": {
+    "en": [
+      "truth", "never", "always", "secret", "mistake", "million", "billion",
+      "percent", "why", "nobody", "everyone", "problem", "danger", "stop",
+      "biggest", "rule", "actually", "literally"
+    ],
+    "hi": [
+      "सच", "सच में", "गलती", "क्यों", "कभी नहीं", "हमेशा", "रुको", "असली", "राज", "खतरा",
+      "sach", "galti", "kyun", "kabhi nahi", "asli", "raaz", "khatra", "ruko"
+    ]
+  },
   "official_channels": [
     {"creator": "The Diary Of A CEO", "bucket": "business_ai", "channel_id": "UCGq-a57w-aPwyi3pW7XLiHw", "feeds": ["https://www.youtube.com/@TheDiaryOfACEO/videos"]},
     {"creator": "Chris Williamson", "bucket": "mindset_psychology", "channel_id": "UCIaH-gZIVC432YRjNVvnyCA", "feeds": ["https://www.youtube.com/@ChrisWillx/videos"]},

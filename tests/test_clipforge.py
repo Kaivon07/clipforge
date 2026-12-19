@@ -703,6 +703,66 @@ class ClipForgeTests(unittest.TestCase):
         self.assertNotIn("cfpeak_local", scout_src)
         self.assertIn("--no-playlist", scout_src)
 
+    def test_batch2_monotonic_fusion_intro_filter_chat_regex_and_analytics(self) -> None:
+        # 1. Monotonic fusion: corroborating weaker signal never lowers strongest signal score
+        lone = highlights.fuse_highlight_signals(heatmap_peaks=[{"start_sec": 120, "end_sec": 140, "score": 90.0}])
+        paired = highlights.fuse_highlight_signals(
+            heatmap_peaks=[{"start_sec": 120, "end_sec": 140, "score": 90.0}],
+            chat_peaks=[{"start_sec": 122, "end_sec": 142, "score": 40.0}],
+        )
+        self.assertEqual(lone[0]["score"], 90.0)
+        self.assertGreater(paired[0]["score"], lone[0]["score"])
+        self.assertLessEqual(paired[0]["score"], 100.0)
+
+        # 2. Heatmap intro spike filter ignores t=0 bump on long videos (>60s)
+        peaks = highlights.extract_heatmap_peaks(
+            [
+                {"start_time": 0.0, "end_time": 5.0, "value": 1.0},
+                {"start_time": 90.0, "end_time": 95.0, "value": 0.7},
+            ],
+            window_sec=20.0,
+            video_duration_sec=300.0,
+        )
+        self.assertEqual(len(peaks), 1)
+        self.assertGreaterEqual(peaks[0]["start_sec"], 60)
+
+        # 3. Tightened chat regex ignores lowercase single-letter w/l while keeping W/L, www, clutch, pog
+        self.assertIsNone(highlights.CHAT_REACTION_RE.search("hello world"))
+        self.assertIsNone(highlights.CHAT_REACTION_RE.search("w l"))
+        self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("W"))
+        self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("L"))
+        self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("www"))
+        self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("insane clutch"))
+
+        # 4. hook_groups distinguishes exclamation/caps hooks from plain statement hooks
+        extra = highlights.compute_extra_analytics([
+            {"hook1": "Wait until you hear this", "yt_title": "Podcast clip", "topic": "AI", "yt_views": 100, "ig_views": 80, "composite_score": 50},
+            {"hook1": "OH MY GOD!", "yt_title": "Crazy", "topic": "AI", "yt_views": 200, "ig_views": 220, "composite_score": 70},
+            {"hook1": "Why did he quit?", "yt_title": "Quit", "topic": "AI", "yt_views": 150, "ig_views": 100, "composite_score": 60},
+        ])
+        self.assertEqual(extra["hook_style_performance"]["statement_hook"]["clips"], 1)
+        self.assertEqual(extra["hook_style_performance"]["exclamation_or_caps_hook"]["clips"], 1)
+        self.assertEqual(extra["hook_style_performance"]["question_hook"]["clips"], 1)
+
+        # 5. Confidence labels are honest on small sample sizes
+        self.assertEqual(scout_trends._confidence_label(3), "low")
+        self.assertEqual(scout_trends._confidence_label(6), "medium")
+        self.assertEqual(scout_trends._confidence_label(15), "high")
+
+        # 6. Hindi hook keywords from preset boost Devanagari transcript scoring
+        podcast_preset = json.loads((ROOT / "presets" / "podcast.json").read_text(encoding="utf-8"))
+        self.assertIn("hi", podcast_preset["hook_keywords_by_lang"])
+        hi_words = [(i * 0.4, tok) for i, tok in enumerate((["रुको", "सच", "गलती", "क्यों"] + ["यह", "बात", "बहुत", "अहम", "है"]) * 8)]
+        hi_peaks = scout_trends.score_transcript_windows(hi_words, [], podcast_preset, window_sec=24.0)
+        self.assertTrue(hi_peaks)
+        self.assertGreater(hi_peaks[0]["opening_hook_score"], 0.0)
+
+        # 7. engagedViews & target_dur=0.0 default in pipeline
+        self.assertIn("engagedViews", (ROOT / "scout_trends.py").read_text(encoding="utf-8"))
+        self.assertIn("p25_yt_views", (ROOT / "scout_trends.py").read_text(encoding="utf-8"))
+        import inspect
+        self.assertEqual(inspect.signature(pipeline.run_pipeline).parameters["target_dur"].default, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

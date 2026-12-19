@@ -19,6 +19,16 @@
     "what", "wait", "bro", "no way", "oh my", "insane", "actually", "literally",
     "clutch", "watch", "never", "stop", "impossible", "crazy", "chat"
   ],
+  "hook_keywords_by_lang": {
+    "en": [
+      "what", "wait", "bro", "no way", "oh my", "insane", "actually", "literally",
+      "clutch", "watch", "never", "stop", "impossible", "crazy", "chat"
+    ],
+    "hi": [
+      "रुको", "भाई", "क्या", "अरे", "सच में", "कमाल", "ध्यान", "खतरनाक",
+      "bhai", "ruko", "kya", "are", "sach mein", "op", "clutch"
+    ]
+  },
   "official_channels": [
     {"creator": "CaseOh", "bucket": "streamers", "channel_id": "UCmqinXbP83P07DS97vFXxDw", "feeds": ["https://www.youtube.com/@caseohgames/videos"], "twitch": "https://www.twitch.tv/caseoh_/videos"},
     {"creator": "Jynxzi", "bucket": "streamers", "channel_id": "UCjiXtODGCCulmhwypZAWSag", "feeds": ["https://www.youtube.com/@Jynxzi/videos", "https://www.youtube.com/@Jynxzi/streams"], "twitch": "https://www.twitch.tv/jynxzi/videos"},
