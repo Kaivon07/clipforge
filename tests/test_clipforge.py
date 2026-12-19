@@ -608,6 +608,101 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("cap_drop:", dc_txt)
         self.assertIn("TemporaryDirectory(", (ROOT / "render_clip.py").read_text())
 
+    def test_batch1_security_and_integrity_hardening(self) -> None:
+        # 1. render_clip.validate_crop_filter allows valid crop exprs and blocks filter injection
+        self.assertEqual(
+            render_clip.validate_crop_filter("crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03"),
+            "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03",
+        )
+        self.assertEqual(
+            render_clip.validate_crop_filter("crop=in_w/2:in_h"),
+            "crop=in_w/2:in_h",
+        )
+        for bad in (
+            "crop=100:100:0:0,movie=/etc/passwd",
+            "movie=evil.png[m];overlay",
+            "crop=100:100:0:0'test",
+            "scale=1080:1920",
+            "crop=100:100:0",
+            "",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                render_clip.validate_crop_filter(bad)
+
+        # 2. render_clip.build_trim_preamble emits anullsrc when source has no audio stream
+        pre_no_a, v_lbl, a_lbl = render_clip.build_trim_preamble([(2.0, 10.0)], 30, has_audio=False)
+        self.assertIn("anullsrc=", pre_no_a)
+        self.assertNotIn("[0:a]", pre_no_a)
+        self.assertEqual((v_lbl, a_lbl), ("[vbase]", "[abase]"))
+        pre_multi_no_a, _, _ = render_clip.build_trim_preamble([(1.0, 4.0), (6.0, 9.0)], 30, has_audio=False)
+        self.assertEqual(pre_multi_no_a.count("anullsrc="), 2)
+        self.assertNotIn("[0:a]", pre_multi_no_a)
+
+        # 3. discovery.load_creator_db fails closed on corrupt JSON and save_creator_db writes atomically
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            db_path = td / "creators_db.json"
+            db_path.write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                discovery.load_creator_db(td)
+            self.assertEqual(db_path.read_text(encoding="utf-8"), "{corrupt")
+            discovery.save_creator_db(td, {"version": 1, "creators": {"a": {"permission_status": "blocked"}}, "games": {}})
+            self.assertEqual(json.loads(db_path.read_text())["creators"]["a"]["permission_status"], "blocked")
+            self.assertEqual(list(td.glob(".creators_db_*.tmp")), [])
+
+        # 4. reranker fails closed on invalid verdict or invalid external JSON
+        cands = [{"start_sec": 10, "end_sec": 25, "score": 80, "snippet": "hi"}]
+        bad_verdict = reranker._finalize_rerank_decision({"verdict": "maybe"}, {"provider": "test", "model": "m"}, cands)
+        self.assertFalse(bad_verdict["reranked"])
+        self.assertTrue(bad_verdict["needs_agent_rerank"])
+        self.assertIsNone(bad_verdict["selected"])
+        bad_ext = reranker.apply_external_rerank_decision("not json", cands)
+        self.assertFalse(bad_ext["reranked"])
+        self.assertTrue(bad_ext["needs_agent_rerank"])
+        self.assertIsNone(bad_ext["selected"])
+        self.assertEqual(reranker.DEFAULT_CLOUD_MODELS["anthropic"], "claude-haiku-5-5")
+
+        # 5. scout_trends.validate_media_url blocks non-http(s) and option-like URLs
+        self.assertEqual(scout_trends.validate_media_url("https://www.youtube.com/watch?v=abc123def45"), "https://www.youtube.com/watch?v=abc123def45")
+        for bad_url in ("file:///etc/passwd", "ftp://example.com/a", "--exec=id", "javascript:alert(1)", ""):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_url!r}"):
+                scout_trends.validate_media_url(bad_url)
+
+        # 6. autopost.validate_queue_item enforces title/caption lengths & URL-encodes Netlify filename
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            clips = td / "clips"
+            clips.mkdir()
+            mp4 = clips / "my clip #1.mp4"
+            mp4.write_bytes(b"mp4")
+            with patch.object(autopost, "BASE_DIR", td):
+                with self.assertRaises(ValueError):
+                    autopost.validate_queue_item(
+                        {"id": "c1", "video_path": str(mp4), "youtube_title": "x" * 101, "youtube_description": "d"},
+                        {"youtube"},
+                    )
+                with self.assertRaises(ValueError):
+                    autopost.validate_queue_item(
+                        {"id": "c2", "video_path": str(mp4), "instagram_caption": "y" * 2201},
+                        {"instagram"},
+                    )
+            fake_head = type("R", (), {"status_code": 200})()
+            captured_urls = []
+            with patch.object(autopost, "_deploy_netlify_zip", return_value=("dep1", "https://dep1.netlify.app")), \
+                 patch.object(autopost.requests, "head", side_effect=lambda u, **kw: (captured_urls.append(u) or fake_head)):
+                _, purl = autopost.stage_public_mp4_netlify({"netlify_token": "t"}, mp4)
+            self.assertEqual(purl, "https://dep1.netlify.app/media/my%20clip%20%231.mp4")
+
+        # 7. Static checks for Batch 1 fixes across dashboard/scout_trends/ci/privacy
+        dash_src = (ROOT / "dashboard.py").read_text(encoding="utf-8")
+        self.assertIn('"source_video_id"', dash_src)
+        self.assertIn("proc.terminate()", dash_src)
+        self.assertIn("\\x00", dash_src)
+        scout_src = (ROOT / "scout_trends.py").read_text(encoding="utf-8")
+        self.assertNotIn("/tmp/cfpeak", scout_src)
+        self.assertNotIn("cfpeak_local", scout_src)
+        self.assertIn("--no-playlist", scout_src)
+
 
 if __name__ == "__main__":
     unittest.main()

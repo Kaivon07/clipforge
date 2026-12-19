@@ -301,18 +301,21 @@ def run_pipeline(
     sec_s = max(0, clip_start - 10)
     sec_e = clip_start + int(round(clip_dur)) + 10
 
+    video_url = scout_trends.validate_media_url(video_url)
     ytdlp_bin = shutil.which("yt-dlp")
     base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
     try:
         subprocess.run(
             [
                 *base_cmd,
+                "--no-playlist",
                 "--download-sections", f"*{sec_s}-{sec_e}",
                 "--force-keyframes-at-cuts",
                 "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
                 "--merge-output-format", "mp4",
                 "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
                 "-o", f"{raw_base}.%(ext)s",
+                "--",
                 video_url,
             ],
             check=True,

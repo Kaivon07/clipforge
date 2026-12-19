@@ -38,7 +38,7 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    load_dotenv(BASE_DIR / ".env")
+    load_dotenv(BASE_DIR / ".env", override=True)
     secret_path = BASE_DIR / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json")
     token_path = BASE_DIR / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json")
     token_path.parent.mkdir(parents=True, exist_ok=True)

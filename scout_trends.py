@@ -23,6 +23,7 @@ import tempfile
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -50,8 +51,19 @@ HIST_PATH = BASE_DIR / "post_history.json"
 QUEUE_PATH = BASE_DIR / "queue.json"
 
 
+def validate_media_url(url: str) -> str:
+    """Restrict media/feed URLs passed to yt-dlp to http(s) schemes and reject option-like strings."""
+    s = str(url or "").strip()
+    if not s or s.startswith("-") or any(ord(ch) < 32 for ch in s):
+        raise ValueError(f"Invalid media URL: {s!r}")
+    p = urlparse(s)
+    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+        raise ValueError(f"Only http/https media URLs are allowed (got {s!r})")
+    return s
+
+
 def load_preset(preset_arg: str = "") -> dict:
-    load_dotenv(BASE_DIR / ".env")
+    load_dotenv(BASE_DIR / ".env", override=True)
     if preset_arg:
         p = Path(preset_arg)
         if not p.exists():
@@ -114,6 +126,7 @@ def load_used_segments_and_history() -> tuple[dict[str, list[list[float]]], list
 
 
 def run_ytdlp_flat(target: str, limit: int = 5) -> dict:
+    target = validate_media_url(target)
     mode, container = resolve_worker_mode()
     if mode == "docker":
         cmd = [
@@ -122,12 +135,13 @@ def run_ytdlp_flat(target: str, limit: int = 5) -> dict:
             "--flat-playlist",
             "--playlist-items", f"1:{limit}",
             "--dump-single-json",
+            "--",
             target,
         ]
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-        cmd = [*base_cmd, "--flat-playlist", "--playlist-items", f"1:{limit}", "--dump-single-json", target]
+        cmd = [*base_cmd, "--flat-playlist", "--playlist-items", f"1:{limit}", "--dump-single-json", "--", target]
     out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=45)
     return json.loads(out)
 
@@ -423,45 +437,51 @@ def find_transcript_peaks(
     preset: dict,
     window_sec: float | None = None,
 ) -> dict:
-    """Fetch English json3 auto-subs (local or Docker worker) and run multi-signal retention scoring."""
-    if len(video_url) == 11 and "/" not in video_url:
+    """Fetch json3 auto-subs (local or Docker worker) and run multi-signal retention scoring."""
+    if len(video_url) == 11 and "/" not in video_url and not video_url.startswith("-"):
         video_url = f"https://www.youtube.com/watch?v={video_url}"
+    video_url = validate_media_url(video_url)
     vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
     vid_id = vid_match.group(1) if vid_match else ""
     blocked = used_segments.get(vid_id, [])
 
     win_sec = float(window_sec or preset.get("transcript_peak_window_sec") or 24.0)
+    lang_arg = (os.getenv("CLIPFORGE_SUB_LANGS", "en") or "en").strip() or "en"
 
     mode, container = resolve_worker_mode()
     if mode == "docker":
         worker_py = (
-            "import subprocess, sys; "
-            "url = sys.argv[1]; "
-            "subprocess.run(['yt-dlp','--skip-download','--write-auto-subs','--sub-format','json3','--sub-langs','en','-o','/tmp/cfpeak',url], "
-            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-            "from pathlib import Path; "
-            "p = Path('/tmp/cfpeak.en.json3'); "
-            "print(p.read_text(encoding='utf-8', errors='ignore') if p.exists() else '{}'); "
-            "p.unlink(missing_ok=True)"
+            "import subprocess, sys, tempfile\n"
+            "from pathlib import Path\n"
+            "url, langs = sys.argv[1], sys.argv[2]\n"
+            "with tempfile.TemporaryDirectory(prefix='cfpeak_') as td:\n"
+            "    subprocess.run(['yt-dlp','--no-playlist','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o',f'{td}/sub','--',url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    sfiles = sorted(Path(td).glob('sub.*.json3'))\n"
+            "    prefs = [t.strip().lower() for t in langs.split(',') if t.strip()]\n"
+            "    sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2] == pr), None)\n"
+            "    if sf is None:\n"
+            "        sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2].startswith(pr + '-')), sfiles[0] if sfiles else None)\n"
+            "    print(sf.read_text(encoding='utf-8', errors='ignore') if sf else '{}')\n"
         )
         raw = subprocess.check_output(
-            ["docker", "exec", container, "python3", "-c", worker_py, video_url],
+            ["docker", "exec", container, "python3", "-c", worker_py, video_url, lang_arg],
             text=True,
             timeout=60,
         )
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-        tmp_base = Path(tempfile.gettempdir()) / "cfpeak_local"
-        subprocess.run(
-            [*base_cmd, "--skip-download", "--write-auto-subs", "--sub-format", "json3", "--sub-langs", "en", "-o", str(tmp_base), video_url],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=60,
-        )
-        sub_file = Path(f"{tmp_base}.en.json3")
-        raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file.exists() else "{}"
-        sub_file.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cfpeak_") as td:
+            tmp_base = Path(td) / "sub"
+            subprocess.run(
+                [*base_cmd, "--no-playlist", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", lang_arg, "-o", str(tmp_base), "--", video_url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            sub_files = sorted(Path(td).glob("sub.*.json3"))
+            sub_file = _select_preferred_sub_file(sub_files, lang_arg)
+            raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
 
     words = highlights.parse_json3_words(raw or "{}")
     if not words:
@@ -508,8 +528,9 @@ def find_multi_signal_highlights(
     Fuse YouTube 'Most Replayed' heatmap + live-chat bursts + transcript retention
     + optional FFmpeg RMS audio spikes into multi-signal highlight candidates.
     """
-    if len(video_url) == 11 and "/" not in video_url:
+    if len(video_url) == 11 and "/" not in video_url and not video_url.startswith("-"):
         video_url = f"https://www.youtube.com/watch?v={video_url}"
+    video_url = validate_media_url(video_url)
     vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
     vid_id = vid_match.group(1) if vid_match else ""
     blocked = used_segments.get(vid_id, [])
@@ -523,42 +544,43 @@ def find_multi_signal_highlights(
     chat_raw = ""
     if mode == "docker":
         worker_py = (
-            "import json, subprocess, sys; from pathlib import Path; url, langs = sys.argv[1], sys.argv[2]; "
-            "p = subprocess.run(['yt-dlp','-J','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o','/tmp/cfms',url], capture_output=True, text=True); "
-            "sfiles = sorted(Path('/tmp').glob('cfms.*.json3')); "
-            "prefs = [t.strip().lower() for t in langs.split(',') if t.strip() and t.strip().lower() != 'live_chat']; "
-            "sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2] == pr), None) "
-            "or next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2].startswith(pr + '-')), sfiles[0] if sfiles else None); "
-            "cf = Path('/tmp/cfms.live_chat.json'); "
-            "print(json.dumps({'meta': json.loads(p.stdout or '{}'), 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''})); "
-            "[f.unlink(missing_ok=True) for f in sfiles]; cf.unlink(missing_ok=True)"
+            "import json, subprocess, sys, tempfile\n"
+            "from pathlib import Path\n"
+            "url, langs = sys.argv[1], sys.argv[2]\n"
+            "with tempfile.TemporaryDirectory(prefix='cfms_') as td:\n"
+            "    p = subprocess.run(['yt-dlp','-J','--no-playlist','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o',f'{td}/ms','--',url], capture_output=True, text=True)\n"
+            "    sfiles = sorted(Path(td).glob('ms.*.json3'))\n"
+            "    prefs = [t.strip().lower() for t in langs.split(',') if t.strip() and t.strip().lower() != 'live_chat']\n"
+            "    sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2] == pr), None)\n"
+            "    if sf is None:\n"
+            "        sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2].startswith(pr + '-')), sfiles[0] if sfiles else None)\n"
+            "    cf = Path(td) / 'ms.live_chat.json'\n"
+            "    print(json.dumps({'meta': json.loads(p.stdout or '{}'), 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''}))\n"
         )
-        bundle = json.loads(subprocess.check_output(["docker", "exec", container, "python3", "-c", worker_py, video_url, sub_langs_flag], text=True, timeout=90) or "{}")
+        bundle = json.loads(subprocess.check_output(["docker", "exec", container, "python3", "-c", worker_py, video_url, sub_langs_flag], text=True, timeout=180) or "{}")
         meta = bundle.get("meta") or {}
         subs_raw = bundle.get("subs") or "{}"
         chat_raw = bundle.get("chat") or ""
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-        tmp_base = Path(tempfile.gettempdir()) / f"cfms_{vid_id or 'local'}"
-        proc = subprocess.run(
-            [*base_cmd, "-J", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", sub_langs_flag, "-o", str(tmp_base), video_url],
-            capture_output=True,
-            text=True,
-            timeout=90,
-        )
-        try:
-            meta = json.loads(proc.stdout or "{}")
-        except Exception:
-            meta = {}
-        sub_files = sorted(tmp_base.parent.glob(f"{tmp_base.name}.*.json3"))
-        sub_file = _select_preferred_sub_file(sub_files, lang_arg)
-        chat_file = Path(f"{tmp_base}.live_chat.json")
-        subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
-        chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""
-        for sf in sub_files:
-            sf.unlink(missing_ok=True)
-        chat_file.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cfms_") as td:
+            tmp_base = Path(td) / "ms"
+            proc = subprocess.run(
+                [*base_cmd, "-J", "--no-playlist", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", sub_langs_flag, "-o", str(tmp_base), "--", video_url],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            try:
+                meta = json.loads(proc.stdout or "{}")
+            except Exception:
+                meta = {}
+            sub_files = sorted(Path(td).glob("ms.*.json3"))
+            sub_file = _select_preferred_sub_file(sub_files, lang_arg)
+            chat_file = Path(td) / "ms.live_chat.json"
+            subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
+            chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""
 
     heatmap_peaks = highlights.extract_heatmap_peaks(meta.get("heatmap"), used_segments=blocked, window_sec=win_sec)
     chat_peaks = highlights.score_live_chat_bursts(chat_raw, used_segments=blocked, window_sec=win_sec)

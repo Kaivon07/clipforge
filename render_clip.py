@@ -146,15 +146,65 @@ def remap_words_for_segments(words: list[dict], clip_start: float, keep_segments
     return remapped, total_dur
 
 
-def build_trim_preamble(keep_segments: list[tuple[float, float]], target_fps: int) -> tuple[str, str, str]:
-    """Build single-segment or concat multi-segment [v] and [a] streams cleanly."""
+_SAFE_CROP_TERM_RE = re.compile(r"^(?:[0-9.]+|\bin_?[wh]\b|\bi[wh]\b|[wh]|[+\-*/()\s])+$")
+
+
+def validate_crop_filter(expr: str, label: str = "crop") -> str:
+    """Strictly allow only safe single FFmpeg crop=w:h[:x:y] expressions to prevent filtergraph injection."""
+    s = str(expr or "").strip()
+    if not s:
+        raise ValueError(f"{label} filter expression cannot be empty")
+    if not s.startswith("crop="):
+        raise ValueError(f"{label} must start with 'crop=' (got {s!r})")
+    body = s[len("crop="):]
+    if any(ch in body for ch in (",", ";", "[", "]", "'", '"', "\\", "\n", "\r", "=", "`", "$")):
+        raise ValueError(f"Unsafe characters in {label} filter expression: {s!r}")
+    parts = body.split(":")
+    if len(parts) not in (2, 4):
+        raise ValueError(f"{label} must have 2 or 4 colon-separated terms (crop=w:h[:x:y]): {s!r}")
+    for part in parts:
+        p = part.strip()
+        if not p or not _SAFE_CROP_TERM_RE.match(p):
+            raise ValueError(f"Invalid term {part!r} in {label} filter expression: {s!r}")
+    return f"crop={':'.join(p.strip() for p in parts)}"
+
+
+def has_audio_stream(src: Path) -> bool:
+    """Return True if the input media file has at least one audio stream (defaults True on probe error)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=index",
+                "-of", "csv=p=0", str(src),
+            ],
+            text=True,
+        )
+        return bool(out.strip())
+    except Exception:
+        return True
+
+
+def build_trim_preamble(
+    keep_segments: list[tuple[float, float]],
+    target_fps: int,
+    *,
+    has_audio: bool = True,
+) -> tuple[str, str, str]:
+    """Build single-segment or concat multi-segment [v] and [a] streams cleanly (supports video-only sources)."""
     if len(keep_segments) <= 1:
         s0, e0 = keep_segments[0]
         dur = max(0.5, e0 - s0)
-        pre = (
-            f"[0:v]trim=start={s0:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,fps={target_fps}[vbase];"
-            f"[0:a]atrim=start={s0:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS[abase];"
-        )
+        if has_audio:
+            pre = (
+                f"[0:v]trim=start={s0:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,fps={target_fps}[vbase];"
+                f"[0:a]atrim=start={s0:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS[abase];"
+            )
+        else:
+            pre = (
+                f"[0:v]trim=start={s0:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,fps={target_fps}[vbase];"
+                f"anullsrc=channel_layout=stereo:sample_rate=44100:d={dur:.3f}[abase];"
+            )
         return pre, "[vbase]", "[abase]"
 
     parts: list[str] = []
@@ -162,7 +212,10 @@ def build_trim_preamble(keep_segments: list[tuple[float, float]], target_fps: in
     for idx, (s_i, e_i) in enumerate(keep_segments):
         d_i = max(0.3, e_i - s_i)
         parts.append(f"[0:v]trim=start={s_i:.3f}:duration={d_i:.3f},setpts=PTS-STARTPTS,fps={target_fps}[vs{idx}];")
-        parts.append(f"[0:a]atrim=start={s_i:.3f}:duration={d_i:.3f},asetpts=PTS-STARTPTS[as{idx}];")
+        if has_audio:
+            parts.append(f"[0:a]atrim=start={s_i:.3f}:duration={d_i:.3f},asetpts=PTS-STARTPTS[as{idx}];")
+        else:
+            parts.append(f"anullsrc=channel_layout=stereo:sample_rate=44100:d={d_i:.3f}[as{idx}];")
         concat_in.append(f"[vs{idx}][as{idx}]")
     parts.append(f"{''.join(concat_in)}concat=n={len(keep_segments)}:v=1:a=1[vbase][abase];")
     return "".join(parts), "[vbase]", "[abase]"
@@ -412,11 +465,14 @@ def main() -> None:
     prof = load_crop_profile(args.crop_profile, args.crop_profiles_file)
     args.mode = args.mode or prof.get("mode") or "blur_card"
     args.cam_height = args.cam_height if args.cam_height > 0 else int(prof.get("cam_height") or 760)
-    args.crop = args.crop or prof.get("crop") or "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03"
-    args.cam_crop = args.cam_crop or prof.get("cam_crop") or ""
+    args.crop = validate_crop_filter(args.crop or prof.get("crop") or "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03", "--crop")
+    raw_cam_crop = args.cam_crop or prof.get("cam_crop") or ""
+    args.cam_crop = validate_crop_filter(raw_cam_crop, "--cam-crop") if raw_cam_crop else ""
 
     src_path = Path(args.src)
     target_fps = args.fps if args.fps > 0 else detect_source_fps(src_path)
+    source_has_audio = has_audio_stream(src_path)
+    ff_threads = str(max(1, min(8, int(os.getenv("CLIPFORGE_FFMPEG_THREADS", "1") or "1"))))
     fonts_dir = resolve_fonts_dir(args.fonts_dir)
 
     vdir = Path(args.verify_dir)
@@ -453,12 +509,14 @@ def main() -> None:
 
         esc_ass = _escape_ffmpeg_filter_path(ass)
         esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
-        trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps)
+        trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps, has_audio=source_has_audio)
         fade_out_st = max(0.1, final_dur - 0.08)
         audio_tail = (
             f"{a_lbl}aresample=async=1:first_pts=0,"
             f"afade=t=in:st=0:d=0.04,afade=t=out:st={fade_out_st:.3f}:d=0.08,"
             f"dynaudnorm=f=150:g=15[a]"
+            if source_has_audio
+            else f"{a_lbl}aresample=async=1:first_pts=0[a]"
         )
         if args.mode == "blur_card":
             fg_h = 1140
@@ -496,7 +554,7 @@ def main() -> None:
             "-map", "[v]", "-map", "[a]",
             "-fps_mode", "cfr", "-r", str(target_fps),
             "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-            "-maxrate", "10M", "-bufsize", "16M", "-threads", "1", "-pix_fmt", "yuv420p",
+            "-maxrate", "10M", "-bufsize", "16M", "-threads", ff_threads, "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
             "-movflags", "+faststart", "-shortest",
             str(out_path),

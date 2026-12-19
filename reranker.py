@@ -60,7 +60,7 @@ LOCAL_PROVIDER_DEFAULTS: dict[str, str] = {
 
 DEFAULT_CLOUD_MODELS: dict[str, str] = {
     "openai": "gpt-4o-mini",
-    "anthropic": "claude-3-5-haiku-latest",
+    "anthropic": "claude-haiku-5-5",
     "gemini": "gemini-2.5-flash",
 }
 
@@ -322,6 +322,9 @@ def _call_agent_cli(prompt: str, preferred_cli: str = "") -> tuple[dict, dict]:
             # Disable tools so untrusted transcript text cannot trigger autonomous actions.
             cmd = [exe, "-p", "--tools", "", "--output-format", "text"]
         elif cli == "gemini":
+            # Gemini CLI auto-mode cannot hard-disable tools via CLI flag here; skip unless explicitly opted in.
+            if pref != "gemini":
+                continue
             cmd = [exe, "-p", "Respond strictly with JSON as instructed on stdin. Do not call any tools."]
         else:
             cmd = [exe, "exec", "-s", "read-only", "-"]
@@ -486,10 +489,11 @@ def _finalize_rerank_decision(parsed: dict, meta: dict, shortlist: list[dict]) -
     if verdict not in ("approve", "reject_all"):
         return {
             "reranked": False,
-            "needs_agent_rerank": False,
+            "needs_agent_rerank": True,
+            "status": "invalid_verdict",
             "reason": f"invalid LLM verdict: {raw_verdict!r}",
             "candidates": shortlist,
-            "selected": shortlist[0],
+            "selected": None,
         }
     raw_idx = parsed.get("best_idx", 0)
     if isinstance(raw_idx, bool):
@@ -537,7 +541,14 @@ def apply_external_rerank_decision(decision: dict | str, candidates: list[dict],
         return {"reranked": False, "reason": "no candidates", "candidates": []}
     parsed = _extract_json_block(decision) if isinstance(decision, str) else (decision if isinstance(decision, dict) else {})
     if not parsed:
-        return {"reranked": False, "reason": "invalid external rerank decision JSON", "candidates": shortlist, "selected": shortlist[0]}
+        return {
+            "reranked": False,
+            "needs_agent_rerank": True,
+            "status": "invalid_json",
+            "reason": "invalid external rerank decision JSON",
+            "candidates": shortlist,
+            "selected": None,
+        }
     return _finalize_rerank_decision(parsed, {"enabled": True, "provider": source, "model": "host_active_model"}, shortlist)
 
 
@@ -615,7 +626,10 @@ def rerank_highlights(
             "selected": shortlist[0],
         }
 
-    return _finalize_rerank_decision(parsed, meta, shortlist)
+    result = _finalize_rerank_decision(parsed, meta, shortlist)
+    if result.get("needs_agent_rerank") and "agent_prompt" not in result:
+        result["agent_prompt"] = prompt
+    return result
 
 
 def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:

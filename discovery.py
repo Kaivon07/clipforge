@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,13 +38,18 @@ def _now_iso() -> str:
 
 
 def load_creator_db(base_dir: Path, seed_channels: list[dict] | None = None) -> dict:
-    """Load creators_db.json and seed any missing watchlist/official channels."""
+    """Load creators_db.json and seed any missing watchlist/official channels. Fails closed on corrupt JSON."""
     db_path = base_dir / "creators_db.json"
     if db_path.exists():
         try:
             db = json.loads(db_path.read_text(encoding="utf-8"))
-        except Exception:
-            db = {"version": 1, "creators": {}, "games": {}}
+            if not isinstance(db, dict):
+                raise ValueError("creators_db.json root must be a JSON object")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Malformed creators_db.json at {db_path} ({exc}). "
+                "Refusing to overwrite blocked/approved creator records — restore or fix the file manually."
+            ) from exc
     else:
         db = {"version": 1, "creators": {}, "games": {}}
 
@@ -97,8 +103,22 @@ def load_creator_db(base_dir: Path, seed_channels: list[dict] | None = None) -> 
 
 def save_creator_db(base_dir: Path, db: dict) -> Path:
     db_path = base_dir / "creators_db.json"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     db["updated_at"] = _now_iso()
-    db_path.write_text(json.dumps(db, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(db, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".creators_db_", suffix=".tmp", dir=str(db_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, db_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return db_path
 
 
@@ -245,7 +265,7 @@ def sync_creator_performance(db: dict, perf_feedback: dict, hist: list[dict]) ->
 
 
 def _get_twitch_token(base_dir: Path) -> tuple[str | None, str | None, str | None]:
-    load_dotenv(base_dir / ".env", override=False)
+    load_dotenv(base_dir / ".env", override=True)
     cid = os.getenv("TWITCH_CLIENT_ID", "").strip()
     csec = os.getenv("TWITCH_CLIENT_SECRET", "").strip()
     tok = os.getenv("TWITCH_APP_TOKEN", "").strip()

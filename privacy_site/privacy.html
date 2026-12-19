@@ -46,10 +46,15 @@
       <li>Meta / Instagram Graph API (<code>instagram_content_publish</code>, <code>instagram_basic</code>, <code>instagram_manage_insights</code>): Publishes Reels and reads Insights for the operator's connected Instagram account.</li>
     </ul>
 
-    <h2>3. Data Storage, Processing &amp; Non-Sharing</h2>
+    <h2>3. Data Storage, Temporary Media Staging &amp; Optional AI Processing</h2>
     <p>
-      OAuth 2.0 tokens (<code>secrets/youtube_token.json</code>) and local upload logs (<code>post_history.json</code>) are stored exclusively on the operator's local workstation. No third-party user data is collected, sold, transferred, or stored on external databases.
+      OAuth 2.0 tokens (<code>secrets/youtube_token.json</code>), creator metadata, and local upload logs (<code>post_history.json</code>) are stored on the operator's local workstation. Depending on operator configuration:
     </p>
+    <ul>
+      <li><strong>Instagram Reels Staging (Netlify):</strong> When publishing to Instagram, the operator's rendered MP4 is temporarily uploaded to a Netlify draft deploy-preview HTTPS URL so Meta's Graph API can fetch it. The App attempts to delete the temporary deploy immediately after publishing (with retry tracking on failure).</li>
+      <li><strong>Optional AI Highlight &amp; Vision Checks:</strong> If a cloud LLM or vision provider (e.g., OpenAI, Anthropic, Google Gemini) is configured instead of a local server (e.g., Ollama, LM Studio), video metadata, short transcript snippets, and up to 3 rendered JPEG frames may be sent to that configured provider solely for clip ranking or quality checks.</li>
+      <li>No third-party viewer personal data is collected, sold, or stored on operator-run external databases.</li>
+    </ul>
 
     <h2>4. Retention, Deletion &amp; Revocation</h2>
     <ul>

@@ -15,9 +15,11 @@ import io
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
+import urllib.parse
 import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -391,7 +393,7 @@ def stage_public_mp4_netlify(cfg: dict, video_path: Path) -> tuple[str, str]:
     so Meta IG Graph API gets a public HTTPS URL without spending production deploy credits.
     """
     deploy_id, deploy_base_url = _deploy_netlify_zip(cfg, video_path, draft=True)
-    public_url = f"{deploy_base_url}/media/{video_path.name}"
+    public_url = f"{deploy_base_url}/media/{urllib.parse.quote(video_path.name, safe='')}"
     try:
         head = requests.head(public_url, timeout=20, allow_redirects=True)
         if head.status_code != 200:
@@ -577,6 +579,14 @@ def validate_queue_item(item: dict, platforms: set[str]) -> Path:
     video_path = (BASE_DIR / raw_vp).resolve() if not raw_vp.is_absolute() else raw_vp.resolve()
     if not video_path.is_file() or not video_path.is_relative_to(clips_root) or video_path.suffix.lower() not in {".mp4", ".mov", ".mkv"}:
         raise ValueError(f"Queued video must be an existing .mp4/.mov/.mkv file inside clips/: {video_path}")
+    if "youtube" in platforms:
+        if len(str(item.get("youtube_title") or "")) > 100:
+            raise ValueError(f"Queue item [{item.get('id', '?')}] youtube_title exceeds 100 chars")
+        if len(str(item.get("youtube_description") or "")) > 5000:
+            raise ValueError(f"Queue item [{item.get('id', '?')}] youtube_description exceeds 5000 chars")
+    if "instagram" in platforms:
+        if len(str(item.get("instagram_caption") or "")) > 2200:
+            raise ValueError(f"Queue item [{item.get('id', '?')}] instagram_caption exceeds 2200 chars")
     return video_path
 
 
@@ -715,6 +725,11 @@ def main() -> int:
     ap.add_argument("--public-video-url", default="", help="Optional existing public HTTPS .mp4 URL for IG")
     ap.add_argument("--keep-staged-media", action="store_true", help="Do not clean Netlify draft deploy after IG publish")
     args = ap.parse_args()
+
+    def _handle_sigterm(signum, frame):
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
 
     cfg = load_config()
     preset = load_preset_defaults()

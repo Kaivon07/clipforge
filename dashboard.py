@@ -995,14 +995,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _redact_env_secrets(self, text: str) -> str:
         base_dir = self.server.base_dir  # type: ignore[attr-defined]
-        out = re.sub(r"(access_token|fb_exchange_token)=[^&\s'\"]+", r"\1=[REDACTED]", str(text))
+        out = re.sub(r"(access_token|fb_exchange_token|input_token)=[^&\s'\"]+", r"\1=[REDACTED]", str(text))
+        secret_key_re = re.compile(r"(TOKEN|SECRET|API_KEY|KEY|PASSWORD|CLIENT_ID)$", re.I)
         env_path = base_dir / ".env"
         if env_path.exists():
-            for line in env_path.read_text().splitlines():
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if "=" in line and not line.lstrip().startswith("#"):
                     k, v = line.split("=", 1)
-                    if k.strip() in ("IG_ACCESS_TOKEN", "META_APP_SECRET", "NETLIFY_AUTH_TOKEN") and v.strip():
-                        out = out.replace(v.strip(), "[REDACTED]")
+                    val = v.strip().strip('"').strip("'")
+                    if val and len(val) >= 6 and secret_key_re.search(k.strip()):
+                        out = out.replace(val, "[REDACTED]")
         return out
 
     def do_GET(self) -> None:
@@ -1011,6 +1013,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         base_dir = self.server.base_dir  # type: ignore[attr-defined]
         parsed = urlparse(self.path)
         req_path = unquote(parsed.path)
+        if "\x00" in req_path or "\x00" in self.path:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid path")
+            return
 
         if req_path == "/":
             token = getattr(self.server, "csrf_token", "") or ""
@@ -1105,8 +1110,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "topic": str(data.get("topic") or "").strip(),
                         "hook1": str(data.get("hook1") or "").strip(),
                     }
+                    if data.get("source_video_id"):
+                        entry["source_video_id"] = str(data["source_video_id"]).strip()
+                    if data.get("source_channel_url"):
+                        entry["source_channel_url"] = str(data["source_channel_url"]).strip()
+                    if data.get("start_sec") is not None and str(data.get("start_sec")).strip() != "":
+                        entry["start_sec"] = float(data["start_sec"])
+                    if data.get("end_sec") is not None and str(data.get("end_sec")).strip() != "":
+                        entry["end_sec"] = float(data["end_sec"])
                     if data.get("duration_sec"):
                         entry["duration_sec"] = float(data["duration_sec"])
+                    if data.get("render_mode"):
+                        entry["render_mode"] = str(data["render_mode"]).strip()
                     items.append(entry)
                     _ap._atomic_write_json(qpath, items)
                 self._send_json(HTTPStatus.OK, {"ok": True, "id": clip_id})
@@ -1187,10 +1202,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     cmd.append("--dry-run")
                 sub_env = os.environ.copy()
                 sub_env["CLIPFORGE_BASE_DIR"] = str(base_dir)
-                proc = subprocess.run(cmd, cwd=base_dir, env=sub_env, capture_output=True, text=True, timeout=180)
+                proc = subprocess.Popen(cmd, cwd=base_dir, env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    stdout, stderr = proc.communicate(timeout=360)
+                except subprocess.TimeoutExpired:
+                    # Send SIGTERM first so autopost.py can execute its finally Netlify cleanup handler.
+                    proc.terminate()
+                    try:
+                        stdout, stderr = proc.communicate(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        stdout, stderr = proc.communicate(timeout=5)
                 self._send_json(
                     HTTPStatus.OK,
-                    {"returncode": proc.returncode, "output": self._redact_env_secrets((proc.stdout + "\n" + proc.stderr).strip())},
+                    {"returncode": proc.returncode, "output": self._redact_env_secrets((stdout + "\n" + stderr).strip())},
                 )
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": self._redact_env_secrets(str(exc))})
