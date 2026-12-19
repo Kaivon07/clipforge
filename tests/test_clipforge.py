@@ -763,6 +763,128 @@ class ClipForgeTests(unittest.TestCase):
         import inspect
         self.assertEqual(inspect.signature(pipeline.run_pipeline).parameters["target_dur"].default, 0.0)
 
+    def test_batch3_init_permission_choice_and_multimodal_3obj_reranker(self) -> None:
+        import argparse
+        import clipforge
+
+        # 1. .env.example keeps defaults untouched while clipforge init lets users pick REQUIRE_PERMISSION_FLAG
+        env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("REQUIRE_PERMISSION_FLAG=false", env_ex)
+        self.assertIn("YOUTUBE_PRIVACY=public", env_ex)
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp)
+            orig_base = clipforge.BASE_DIR
+            orig_ap = autopost.BASE_DIR
+            clipforge.BASE_DIR = child
+            autopost.BASE_DIR = child
+            try:
+                args = argparse.Namespace(
+                    preset="gaming",
+                    preset_explicit=True,
+                    youtube_privacy="private",
+                    require_permission="true",
+                    llm_provider="none",
+                    llm_base_url="",
+                    llm_model="",
+                    brand="PermTest",
+                    email="p@test.com",
+                    non_interactive=True,
+                    force=True,
+                )
+                self.assertEqual(clipforge.cmd_init(args), 0)
+                env_txt = (child / ".env").read_text(encoding="utf-8")
+                self.assertIn("REQUIRE_PERMISSION_FLAG=true", env_txt)
+                self.assertIn("YOUTUBE_PRIVACY=private", env_txt)
+            finally:
+                clipforge.BASE_DIR = orig_base
+                autopost.BASE_DIR = orig_ap
+
+        # 2. Multimodal keyframes, audio stats, and 3-objective (appeal/retention/sharing) reranking
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            f0 = td / "c0_f1.jpg"
+            f1 = td / "c1_f1.jpg"
+            f0.write_bytes(b"\xff\xd8\xff\xe0fake0")
+            f1.write_bytes(b"\xff\xd8\xff\xe0fake1")
+            cands = [
+                {"start_sec": 10, "end_sec": 30, "score": 80, "snippet": "wait bro", "audio_lift_db": 6.2, "audio_spike_db": 12.1},
+                {"start_sec": 50, "end_sec": 70, "score": 76, "snippet": "insane clutch", "audio_lift_db": 9.4, "audio_spike_db": 15.0},
+            ]
+            captured = {}
+
+            def fake_call(prompt, *, images_b64=None, model_override=""):
+                captured["prompt"] = prompt
+                captured["n_images"] = len(images_b64 or [])
+                return (
+                    {
+                        "best_idx": 1,
+                        "verdict": "approve",
+                        "appeal_score": 110,
+                        "retention_score": 88,
+                        "sharing_score": 77,
+                        "reason": "huge facial reaction",
+                        "hook1": "WAIT FOR THIS",
+                        "youtube_title": "Insane 1v4 Clutch",
+                    },
+                    {"enabled": True, "provider": "test_vlm", "model": "vlm-1"},
+                )
+
+            with patch.object(reranker, "_call_llm_json", side_effect=fake_call):
+                res = reranker.rerank_highlights(
+                    cands,
+                    creator="CaseOh",
+                    candidate_frames={0: [f0], 1: [f1]},
+                )
+            self.assertTrue(res["reranked"])
+            self.assertEqual(captured["n_images"], 2)
+            self.assertIn("Image 1: candidate idx=0 frame #1", captured["prompt"])
+            self.assertIn("audio_lift_db", captured["prompt"])
+            self.assertEqual(res["appeal_score"], 100.0)
+            self.assertEqual(res["retention_score"], 88.0)
+            self.assertEqual(res["sharing_score"], 77.0)
+            # semantic_score auto-averages the 3 clamped objective scores when omitted
+            self.assertEqual(res["selected"]["semantic_score"], 88.3)
+            self.assertEqual(res["multimodal_frames_attached"], 2)
+
+            # Backward-compatible external decision without 3-obj scores still succeeds
+            old_dec = reranker.apply_external_rerank_decision({"best_idx": 0, "verdict": "approve", "semantic_score": 81}, cands)
+            self.assertTrue(old_dec["reranked"])
+            self.assertIsNone(old_dec["appeal_score"])
+            self.assertEqual(old_dec["selected"]["semantic_score"], 81.0)
+
+            # Handoff preserves candidate_frame_paths for host agent inspection
+            with patch.object(reranker, "_call_llm_json", return_value=({}, {"enabled": False, "reason": "no llm"})):
+                hand = reranker.rerank_highlights(cands, candidate_frames={0: [f0], 1: [f1]})
+            self.assertTrue(hand["needs_agent_rerank"])
+            self.assertEqual(hand["candidate_frame_paths"], {0: [str(f0)], 1: [str(f1)]})
+
+            # 3. scout_trends wires audio_lift_db/audio_spike_db + media_path into reranker
+            fake_media = td / "vod.mp4"
+            fake_media.write_bytes(b"mp4")
+            seen_rr = {}
+
+            def fake_rerank(candidates, **kw):
+                seen_rr["candidates"] = candidates
+                seen_rr["kw"] = kw
+                return {"reranked": False, "needs_agent_rerank": True, "reason": "handoff", "agent_prompt": "p", "candidate_frame_paths": {0: [str(f0)]}, "multimodal_frames_attached": 1}
+
+            fake_proc = type("P", (), {"stdout": json.dumps({"title": "VOD", "channel": "CaseOh", "duration": 200, "heatmap": [{"start_time": 40, "end_time": 50, "value": 0.9}]})})()
+            with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+                 patch.object(scout_trends.subprocess, "run", return_value=fake_proc), \
+                 patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": [{"start_sec": 44, "end_sec": 64, "score": 70.0, "avg_lift_vs_median_db": 5.5, "peak_spike_vs_median_db": 11.2}]}), \
+                 patch.object(reranker, "rerank_highlights", side_effect=fake_rerank):
+                ms = scout_trends.find_multi_signal_highlights(
+                    "https://www.youtube.com/watch?v=abc123def45",
+                    {},
+                    {"niche": "gaming"},
+                    media_path=str(fake_media),
+                    rerank=True,
+                )
+            self.assertEqual(seen_rr["kw"]["media_path"], str(fake_media))
+            self.assertEqual(seen_rr["candidates"][0]["audio_lift_db"], 5.5)
+            self.assertEqual(seen_rr["candidates"][0]["audio_spike_db"], 11.2)
+            self.assertEqual(ms["rerank"]["multimodal_frames_attached"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -624,6 +624,13 @@ def find_multi_signal_highlights(
         audio_peaks=audio_peaks,
         window_sec=win_sec,
     )
+    if audio_peaks:
+        for cand in fused:
+            cs = int(cand.get("start_sec") or 0)
+            nearest = min(audio_peaks, key=lambda p: abs(int(p.get("start_sec") or 0) - cs))
+            if abs(int(nearest.get("start_sec") or 0) - cs) <= 12:
+                cand["audio_lift_db"] = nearest.get("avg_lift_vs_median_db")
+                cand["audio_spike_db"] = nearest.get("peak_spike_vs_median_db")
     do_rerank = bool(rerank)
     rerank_info: dict | None = None
     rejected_candidates: list[dict] = []
@@ -632,13 +639,16 @@ def find_multi_signal_highlights(
             rerank_info = {"reranked": False, "reason": "reranker module unavailable"}
         else:
             fb = highlights.load_human_feedback(BASE_DIR)
-            rr = reranker.rerank_highlights(
-                fused,
-                video_title=meta.get("title", ""),
-                creator=meta.get("channel") or meta.get("uploader") or "",
-                niche=str(preset.get("niche") or "gaming"),
-                rejected_notes=fb.get("recent_rejection_reasons", []),
-            )
+            rr_kwargs: dict = {
+                "video_title": meta.get("title", ""),
+                "creator": meta.get("channel") or meta.get("uploader") or "",
+                "niche": str(preset.get("niche") or "gaming"),
+                "rejected_notes": fb.get("recent_rejection_reasons", []),
+            }
+            if media_path and Path(media_path).exists():
+                rr_kwargs["media_path"] = media_path
+                rr_kwargs["frames_out_dir"] = BASE_DIR / "build" / "rerank_frames" / (vid_id or "local")
+            rr = reranker.rerank_highlights(fused, **rr_kwargs)
             if rr.get("reranked"):
                 verdict = str(rr.get("verdict") or "").strip().lower()
                 is_filler = rr.get("is_filler_or_giveaway") is True
@@ -671,6 +681,11 @@ def find_multi_signal_highlights(
                         "verdict": "approve",
                         "rejected_all": False,
                         "is_filler_or_giveaway": is_filler,
+                        "appeal_score": rr.get("appeal_score"),
+                        "retention_score": rr.get("retention_score"),
+                        "sharing_score": rr.get("sharing_score"),
+                        "multimodal_frames_attached": rr.get("multimodal_frames_attached", 0),
+                        "candidate_frame_paths": rr.get("candidate_frame_paths", {}),
                         "reason": rr.get("reason", ""),
                         "suggested_hook1": rr.get("suggested_hook1", ""),
                         "suggested_title": rr.get("suggested_title", ""),
@@ -685,6 +700,8 @@ def find_multi_signal_highlights(
                     "status": rr.get("status", "awaiting_agent_rerank"),
                     "reason": rr.get("reason", "no local/API model active; evaluate candidates with host AI agent"),
                     "agent_prompt": rr.get("agent_prompt", ""),
+                    "multimodal_frames_attached": rr.get("multimodal_frames_attached", 0),
+                    "candidate_frame_paths": rr.get("candidate_frame_paths", {}),
                 }
             else:
                 rerank_info = {"reranked": False, "reason": rr.get("reason", "no active LLM")}

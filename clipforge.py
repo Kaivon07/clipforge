@@ -207,6 +207,18 @@ def cmd_init(args: argparse.Namespace) -> int:
             yt_privacy = ans_priv
     yt_privacy = yt_privacy if yt_privacy in ("public", "private") else "public"
 
+    req_perm = (getattr(args, "require_permission", "") or "").strip().lower()
+    if not args.non_interactive and not req_perm:
+        ans_perm = input(
+            "Require explicit creator permission flag before publishing? [true/false] "
+            "(default: false; choose 'true' to block official_feed clips until creator_approved): "
+        ).strip().lower()
+        if ans_perm in ("true", "yes", "1", "y"):
+            req_perm = "true"
+        elif ans_perm in ("false", "no", "0", "n"):
+            req_perm = "false"
+    req_perm = "true" if req_perm in ("true", "yes", "1", "y") else "false"
+
     llm_provider, llm_base_url, llm_model = _prompt_llm_config(args)
 
     brand = args.brand
@@ -241,6 +253,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         env_text = env_example.read_text()
         env_text = _set_env_var(env_text, "CLIPFORGE_PRESET", preset_name)
         env_text = _set_env_var(env_text, "YOUTUBE_PRIVACY", yt_privacy)
+        env_text = _set_env_var(env_text, "REQUIRE_PERMISSION_FLAG", req_perm)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_PROVIDER", llm_provider)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_BASE_URL", llm_base_url)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_MODEL", llm_model)
@@ -249,7 +262,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             os.chmod(env_path, 0o600)
         except OSError:
             pass
-        print(f"[init] Created .env (0600, YOUTUBE_PRIVACY={yt_privacy}, LLM={llm_provider}{':' + llm_model if llm_model else ''}) from .env.example — fill in your YouTube, IG, and Netlify values.")
+        print(f"[init] Created .env (0600, YOUTUBE_PRIVACY={yt_privacy}, REQUIRE_PERMISSION_FLAG={req_perm}, LLM={llm_provider}{':' + llm_model if llm_model else ''}) from .env.example — fill in your YouTube, IG, and Netlify values.")
     else:
         print("[init] Kept existing .env.")
 
@@ -625,6 +638,7 @@ def main() -> int:
     p_init = sub.add_parser("init", aliases=["setup"], help="Initialize .env, creators.json preset, queue/history, and build/privacy_site/")
     p_init.add_argument("--preset", choices=["gaming", "podcast"], default="gaming")
     p_init.add_argument("--youtube-privacy", choices=["public", "private"], default="", help="Default YOUTUBE_PRIVACY in .env (public or private)")
+    p_init.add_argument("--require-permission", choices=["true", "false"], default="", help="Set REQUIRE_PERMISSION_FLAG in .env (true or false)")
     p_init.add_argument(
         "--llm-provider",
         choices=["auto", "ollama", "lmstudio", "llamacpp", "jan", "local", "vllm", "localai", "openai", "anthropic", "gemini", "agent", "none"],
@@ -691,7 +705,7 @@ def main() -> int:
     if args.command in ("scout", "stats", "publish") and not (BASE_DIR / ".env").exists() and sys.stdin.isatty():
         ans = input("ClipForge is not set up in this folder yet. Launch interactive setup now? [Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
-            wiz = argparse.Namespace(preset="gaming", preset_explicit=False, youtube_privacy="", llm_provider="", llm_base_url="", llm_model="", brand="", email="", non_interactive=False, force=False)
+            wiz = argparse.Namespace(preset="gaming", preset_explicit=False, youtube_privacy="", require_permission="", llm_provider="", llm_base_url="", llm_model="", brand="", email="", non_interactive=False, force=False)
             cmd_init(wiz)
             cmd_guide()
             return 0
