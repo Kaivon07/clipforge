@@ -633,6 +633,8 @@ def find_multi_signal_highlights(
             "from pathlib import Path\n"
             "url, langs = sys.argv[1], sys.argv[2]\n"
             "env = dict(os.environ)\n"
+            "if '/root/.deno/bin' not in (env.get('PATH') or '').split(':'):\n"
+            "    env['PATH'] = '/root/.deno/bin:' + (env.get('PATH') or '/usr/local/bin:/usr/bin:/bin')\n"
             "if os.path.isdir('/tmp/ytpkg/yt_dlp'):\n"
             "    env['PYTHONPATH'] = '/tmp/ytpkg' + (':' + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')\n"
             "    yt_cmd = [sys.executable, '-m', 'yt_dlp']\n"
@@ -831,6 +833,12 @@ def find_multi_signal_highlights(
     }
     if cached_sub_path:
         out["cached_sub_path"] = cached_sub_path
+    if meta and fetch_errors:
+        joined_errs = " | ".join(fetch_errors)
+        low_errs = joined_errs.lower()
+        if "unable to download video subtitles" in low_errs or ("429" in low_errs and "subtitle" in low_errs) or "timedtext" in low_errs:
+            out["subtitle_warning"] = joined_errs
+            out["subtitle_fallback_needed"] = True
     if not meta and fetch_errors:
         out["error"] = "Failed to fetch video metadata: " + " | ".join(fetch_errors)
     if rerank_info is not None:

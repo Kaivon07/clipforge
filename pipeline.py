@@ -132,6 +132,97 @@ def _pick_source_candidate(
     return None
 
 
+def _whisper_segments_to_json3(segments: list[dict]) -> dict:
+    """Convert Whisper word-timestamped segments into YouTube json3 event format."""
+    events: list[dict] = []
+    for seg in segments or []:
+        words = seg.get("words") or []
+        seg_start = float(seg.get("start") or 0.0)
+        seg_end = float(seg.get("end") or seg_start)
+        if words:
+            t0_ms = max(0, int(round(float(words[0].get("start") or seg_start) * 1000)))
+            t1_ms = max(t0_ms + 100, int(round(float(words[-1].get("end") or seg_end) * 1000)))
+            segs_out = []
+            for wi, w in enumerate(words):
+                txt = str(w.get("word") or "")
+                if not txt:
+                    continue
+                if wi > 0 and not txt.startswith(" "):
+                    txt = " " + txt
+                ws_ms = max(t0_ms, int(round(float(w.get("start") or seg_start) * 1000)))
+                segs_out.append({"utf8": txt, "tOffsetMs": ws_ms - t0_ms})
+            if segs_out:
+                events.append({"tStartMs": t0_ms, "dDurationMs": max(100, t1_ms - t0_ms), "segs": segs_out})
+        else:
+            txt = str(seg.get("text") or "").strip()
+            if txt:
+                t0_ms = max(0, int(round(seg_start * 1000)))
+                t1_ms = max(t0_ms + 100, int(round(seg_end * 1000)))
+                events.append({"tStartMs": t0_ms, "dDurationMs": t1_ms - t0_ms, "segs": [{"utf8": txt}]})
+    return {"events": events}
+
+
+def _transcribe_whisper_to_json3(
+    media_path: str | Path,
+    out_json3: Path,
+    *,
+    use_worker: bool = False,
+    worker_container: str = "",
+    model_name: str = "",
+    lang_arg: str = "en",
+) -> tuple[bool, str]:
+    """Optional local openai-whisper fallback (word_timestamps=True, fp16=False) -> json3."""
+    if os.getenv("CLIPFORGE_WHISPER_FALLBACK", "auto").strip().lower() in ("0", "false", "no", "off"):
+        return False, "disabled"
+    model = (model_name or os.getenv("CLIPFORGE_WHISPER_MODEL", "base.en")).strip() or "base.en"
+    primary_lang = (lang_arg or "en").split(",")[0].strip().split("-")[0].lower() or "en"
+    lang_kw = f"language={primary_lang!r}, " if (not model.endswith(".en") and primary_lang not in ("", "auto")) else ""
+    try:
+        if use_worker and worker_container:
+            w_py = (
+                "import json, sys\n"
+                "try:\n"
+                "    import whisper\n"
+                "except Exception as e:\n"
+                "    print(json.dumps({'ok': False, 'error': str(e)})); sys.exit(0)\n"
+                "m = whisper.load_model(sys.argv[2])\n"
+                f"r = m.transcribe(sys.argv[1], {lang_kw}word_timestamps=True, fp16=False)\n"
+                "print(json.dumps({'ok': True, 'segments': r.get('segments') or []}))\n"
+            )
+            proc = subprocess.run(
+                ["docker", "exec", worker_container, "python3", "-c", w_py, str(media_path), model],
+                capture_output=True, text=True, timeout=300,
+            )
+            if proc.returncode != 0 or not (proc.stdout or "").strip():
+                return False, f"worker whisper failed: {(proc.stderr or '')[-200:]}"
+            payload = json.loads(proc.stdout.splitlines()[-1])
+            if not payload.get("ok"):
+                return False, f"whisper unavailable in worker: {payload.get('error', '')}"
+            j3 = _whisper_segments_to_json3(payload.get("segments") or [])
+            if not j3.get("events"):
+                return False, "empty whisper transcript"
+            write_py = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read(), encoding='utf-8')"
+            subprocess.run(
+                ["docker", "exec", "-i", worker_container, "python3", "-c", write_py, str(out_json3)],
+                input=json.dumps(j3), text=True, check=True, timeout=30,
+            )
+            return True, f"docker_whisper:{model}"
+        import whisper  # type: ignore[import-not-found]
+        wm = whisper.load_model(model)
+        tr_kw: dict = {"word_timestamps": True, "fp16": False}
+        if not model.endswith(".en") and primary_lang not in ("", "auto"):
+            tr_kw["language"] = primary_lang
+        res = wm.transcribe(str(media_path), **tr_kw)
+        j3 = _whisper_segments_to_json3(res.get("segments") or [])
+        if not j3.get("events"):
+            return False, "empty whisper transcript"
+        out_json3.parent.mkdir(parents=True, exist_ok=True)
+        out_json3.write_text(json.dumps(j3), encoding="utf-8")
+        return True, f"host_whisper:{model}"
+    except Exception as exc:
+        return False, str(exc)[:200]
+
+
 def _suggest_hook1(snippet: str, title: str) -> str:
     src = (snippet or title or "WATCH THIS MOMENT").strip()
     words = re.findall(r"[A-Za-z0-9'?!-]+", src)
@@ -449,11 +540,12 @@ def run_pipeline(
         c_raw_base = f"{worker_assets_dir}/src_{slug}_{stamp}"
         try:
             subprocess.run(["docker", "exec", worker_container, "mkdir", "-p", worker_assets_dir], check=True, timeout=30)
-            dl_sub_args = [] if has_cached_sub else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
+            dl_sub_args = [] if (has_cached_sub or ms.get("subtitle_fallback_needed")) else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
             subprocess.run(
                 [
                     "docker", "exec", worker_container,
                     "sh", "-c",
+                    'case ":$PATH:" in *:/root/.deno/bin:*) ;; *) export PATH="/root/.deno/bin:$PATH" ;; esac; '
                     'if [ -d /tmp/ytpkg/yt_dlp ]; then PYTHONPATH=/tmp/ytpkg exec python3 -m yt_dlp "$@"; '
                     'elif command -v yt-dlp >/dev/null 2>&1; then exec yt-dlp "$@"; '
                     'elif [ -x .venv/bin/yt-dlp ]; then exec .venv/bin/yt-dlp "$@"; '
@@ -504,7 +596,7 @@ def run_pipeline(
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-        dl_sub_args = [] if has_cached_sub else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
+        dl_sub_args = [] if (has_cached_sub or ms.get("subtitle_fallback_needed")) else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
         try:
             subprocess.run(
                 [
@@ -541,6 +633,22 @@ def run_pipeline(
                 subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
 
     # Measure audio RMS peaks inside the padded download; refine start ONLY when a strong peak lies nearby
+    if use_worker and not worker_subs_json:
+        c_whisper_out = f"{worker_assets_dir}/src_{slug}_{stamp}.whisper.json3"
+        w_ok, w_info = _transcribe_whisper_to_json3(
+            raw_mp4, Path(c_whisper_out), use_worker=True, worker_container=worker_container, lang_arg=lang_arg
+        )
+        plan["whisper_fallback"] = w_info
+        if w_ok:
+            worker_subs_json = c_whisper_out
+            subs_json = Path(c_whisper_out)
+    elif not use_worker and not subs_json.exists():
+        w_path = Path(f"{raw_base}.whisper.json3")
+        w_ok, w_info = _transcribe_whisper_to_json3(raw_mp4, w_path, use_worker=False, lang_arg=lang_arg)
+        plan["whisper_fallback"] = w_info
+        if w_ok:
+            subs_json = w_path
+
     rel_start = float(clip_start - sec_s)
     try:
         audio_info = scout_trends.find_audio_peaks(str(raw_mp4), preset=preset, window_sec=clip_dur) if has_preset else scout_trends.find_audio_peaks(str(raw_mp4), window_sec=clip_dur)

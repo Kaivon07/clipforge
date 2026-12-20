@@ -1360,10 +1360,48 @@ class ClipForgeTests(unittest.TestCase):
                 self.assertEqual(len(dl_cmds), 1)
                 self.assertNotIn("--write-auto-subs", dl_cmds[0])
                 self.assertIn("/tmp/ytpkg/yt_dlp", " ".join(dl_cmds[0]))
+                self.assertIn("/root/.deno/bin", " ".join(dl_cmds[0]))
                 self.assertTrue(any(c[:2] == ["docker", "cp"] and c[2] == saved for c in seen_cmds))
             finally:
                 scout_trends.BASE_DIR = orig_st
                 pipeline.BASE_DIR = orig_p
+
+    def test_deno_path_subtitle_429_warning_and_whisper_json3_converter(self) -> None:
+        import pipeline
+
+        # 1. scout_trends worker_py includes /root/.deno/bin in PATH and handles subtitle-only 429 gracefully when meta exists
+        st_src = (ROOT / "scout_trends.py").read_text(encoding="utf-8")
+        self.assertIn("/root/.deno/bin", st_src)
+        meta_429 = json.dumps({
+            "meta": {"title": "Long Podcast", "channel": "Chris Williamson", "duration": 3600, "heatmap": [{"start_time": 120, "end_time": 150, "value": 0.9}]},
+            "rc": 1,
+            "stderr": "ERROR: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests",
+            "subs": "{}",
+            "chat": "",
+        })
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("docker", "supoclip-worker")), \
+             patch.object(scout_trends.subprocess, "check_output", return_value=meta_429):
+            ms_429 = scout_trends.find_multi_signal_highlights("https://www.youtube.com/watch?v=3DJrWfBP6vM", {}, {"niche": "podcast"})
+        self.assertNotIn("error", ms_429)
+        self.assertTrue(ms_429.get("subtitle_fallback_needed"))
+        self.assertIn("429", ms_429.get("subtitle_warning", ""))
+        self.assertTrue(ms_429.get("fused_highlights"))
+
+        # 2. _whisper_segments_to_json3 emits valid word-timestamped json3 parseable by highlights.parse_json3_words
+        j3 = pipeline._whisper_segments_to_json3([
+            {
+                "start": 1.0,
+                "end": 2.4,
+                "words": [
+                    {"word": "Insane", "start": 1.0, "end": 1.4},
+                    {"word": "clutch", "start": 1.5, "end": 2.0},
+                ],
+            }
+        ])
+        words = highlights.parse_json3_words(json.dumps(j3))
+        self.assertEqual([w[1] for w in words], ["Insane", "clutch"])
+        self.assertAlmostEqual(words[0][0], 1.0, places=2)
+        self.assertAlmostEqual(words[1][0], 1.5, places=2)
 
 
 if __name__ == "__main__":
