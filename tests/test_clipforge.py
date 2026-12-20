@@ -1226,6 +1226,82 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("hstack=inputs=3", (ROOT / "render_clip.py").read_text(encoding="utf-8"))
         self.assertIn("reranker_calibration", (ROOT / "scout_trends.py").read_text(encoding="utf-8"))
 
+    def test_pipeline_docker_worker_error_and_creator_lane(self) -> None:
+        import discovery
+        import pipeline
+
+        # 1. _pick_source_candidate enforces preferred_creator lane instead of picking another creator
+        disc_two = {
+            "youtube": {
+                "candidates": [
+                    {"channel": "Huberman", "is_verified_official": True, "url": "https://www.youtube.com/watch?v=11111111111", "title": "H"},
+                    {"channel": "Chris Williamson", "is_verified_official": True, "url": "https://www.youtube.com/watch?v=22222222222", "title": "CW"},
+                ]
+            }
+        }
+        picked = pipeline._pick_source_candidate(disc_two, {}, scout_trends, {"official_channels": []}, preferred_creator="Chris Williamson")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["creator"], "Chris Williamson")
+        none_picked = pipeline._pick_source_candidate(disc_two, {}, scout_trends, {"official_channels": []}, preferred_creator="MissingCreator")
+        self.assertIsNone(none_picked)
+
+        # 2. ms.get("error") surfaces immediately instead of misleading allowlist error
+        with patch.object(scout_trends, "load_preset", return_value={"niche": "gaming", "official_channels": []}), \
+             patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
+             patch.object(scout_trends, "fetch_own_performance_feedback", return_value={}), \
+             patch.object(discovery, "run_discovery_cycle", return_value={}), \
+             patch.object(scout_trends, "find_multi_signal_highlights", return_value={"error": "HTTP 429 timedtext", "fused_highlights": [{"start_sec": 1, "end_sec": 20}]}):
+            err_res = pipeline.run_pipeline(video_url="https://www.youtube.com/watch?v=abc12345678")
+        self.assertFalse(err_res["ok"])
+        self.assertEqual(err_res["error"], "HTTP 429 timedtext")
+
+        # 3. Docker worker fallback runs yt-dlp/render in container and copies outputs back to host paths
+        seen_cmds: list[list[str]] = []
+
+        def fake_subproc(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            if "python3" in cmd and "-c" in cmd:
+                return type("P", (), {"returncode": 0, "stdout": json.dumps({"mp4s": ["/tmp/clipforge_assets/src_cw_1.mp4"], "subs": ["/tmp/clipforge_assets/src_cw_1.en.json3"]})})()
+            if "CLIPFORGE_FFMPEG_THREADS=" in " ".join(cmd):
+                return type("P", (), {
+                    "returncode": 0,
+                    "stdout": json.dumps({
+                        "out": "/tmp/clipforge_assets/out.mp4",
+                        "thumbnail": "/tmp/clipforge_assets/out_thumb.jpg",
+                        "verify_frames": ["/tmp/clipforge_verify/f/out_f1.jpg"],
+                        "contact_sheet": "/tmp/clipforge_verify/f/out_sheet.jpg",
+                        "final_duration_sec": 20.0,
+                    }),
+                })()
+            return type("P", (), {"returncode": 0, "stdout": ""})()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            orig_b = pipeline.BASE_DIR
+            pipeline.BASE_DIR = td
+            try:
+                fake_ms = {"channel": "Chris Williamson", "channel_id": "UCcw", "title": "Ep", "signals_available": ["heatmap"], "fused_highlights": [{"start_sec": 30, "end_sec": 50, "duration_sec": 20, "score": 88, "snippet": "good point"}]}
+                fake_rr = {"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": fake_ms["fused_highlights"][0], "appeal_score": 82, "retention_score": 80, "sharing_score": 78, "suggested_hook1": "GREAT HOOK", "suggested_title": "Great Title"}
+                with patch.object(scout_trends, "load_preset", return_value={"niche": "podcast", "official_channels": []}), \
+                     patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
+                     patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"target_duration_sec": "20"}}), \
+                     patch.object(discovery, "run_discovery_cycle", return_value=disc_two), \
+                     patch.object(scout_trends, "find_multi_signal_highlights", return_value=fake_ms), \
+                     patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
+                     patch.object(pipeline, "_should_use_worker", return_value=(True, "clipforge-worker")), \
+                     patch.object(reranker, "rerank_highlights", return_value=fake_rr), \
+                     patch.object(reranker, "check_rendered_keyframes_vision", return_value={"checked": False}), \
+                     patch.object(pipeline.subprocess, "run", side_effect=fake_subproc):
+                    res = pipeline.run_pipeline(creator="Chris Williamson", execute_render=True, auto_queue=False)
+                self.assertTrue(res["ok"])
+                self.assertTrue(any(c[:3] == ["docker", "exec", "clipforge-worker"] and "--download-sections" in c for c in seen_cmds))
+                self.assertTrue(any(c[:2] == ["docker", "cp"] and "clipforge-worker:/tmp/clipforge_assets/" in c[2] for c in seen_cmds))
+                self.assertTrue(res["render_result"]["out"].startswith(str(td / "clips")))
+                self.assertTrue(res["render_result"]["thumbnail"].startswith(str(td / "clips")))
+                self.assertTrue(res["render_result"]["contact_sheet"].startswith(str(td / "clips" / "_verify")))
+            finally:
+                pipeline.BASE_DIR = orig_b
+
 
 if __name__ == "__main__":
     unittest.main()

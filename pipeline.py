@@ -13,6 +13,7 @@ Connects:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -39,6 +40,27 @@ def _resolve_base_dir() -> Path:
 BASE_DIR = _resolve_base_dir()
 
 
+def _host_has_media_tools() -> bool:
+    has_ytdlp = bool(shutil.which("yt-dlp")) or (importlib.util.find_spec("yt_dlp") is not None)
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe") and has_ytdlp)
+
+
+def _should_use_worker(scout_mod) -> tuple[bool, str]:
+    """Return (use_docker_worker, container_name) respecting CLIPFORGE_WORKER_MODE."""
+    if hasattr(scout_mod, "resolve_worker_mode"):
+        mode, container = scout_mod.resolve_worker_mode()
+        if mode == "docker" and container:
+            return True, container
+        return False, ""
+    raw_mode = os.getenv("CLIPFORGE_WORKER_MODE", "auto").strip().lower()
+    container = os.getenv("CLIPFORGE_WORKER_CONTAINER", "clipforge-worker").strip() or "clipforge-worker"
+    if raw_mode == "local":
+        return False, ""
+    if raw_mode == "docker":
+        return True, container
+    return (not _host_has_media_tools() and bool(shutil.which("docker"))), container
+
+
 def _pick_source_candidate(
     disc_res: dict,
     perf_feedback: dict,
@@ -46,10 +68,12 @@ def _pick_source_candidate(
     preset: dict | None,
     *,
     allow_unverified: bool = False,
+    preferred_creator: str = "",
 ) -> dict | None:
-    """Pick top eligible verified official VOD respecting back-to-back rotation and blocked creators."""
+    """Pick top eligible verified official VOD respecting creator lane, rotation, and blocked creators."""
     playbook = perf_feedback.get("adaptation_playbook") or {}
     eligible = {c.lower() for c in playbook.get("eligible_creators_not_in_last_3", [])}
+    pref = preferred_creator.strip().lower()
 
     # Check YouTube discovery candidates first: require verified official channel unless allow_unverified=True
     yt_cands = (disc_res.get("youtube") or {}).get("candidates") or []
@@ -57,7 +81,9 @@ def _pick_source_candidate(
         if not c.get("is_verified_official") and not (allow_unverified and c.get("is_likely_original_creator")):
             continue
         cr = (c.get("channel") or "").strip()
-        if eligible and cr and cr.lower() not in eligible:
+        if pref and pref not in cr.lower():
+            continue
+        if not pref and eligible and cr and cr.lower() not in eligible:
             continue
         return {
             "platform": "youtube",
@@ -79,7 +105,9 @@ def _pick_source_candidate(
     )
     for ch in channels or []:
         cname = ch.get("creator", "")
-        if eligible and cname.lower() not in eligible:
+        if pref and pref not in cname.lower():
+            continue
+        if not pref and eligible and cname.lower() not in eligible:
             continue
         feed = (ch.get("feeds") or [""])[0]
         if not feed:
@@ -99,6 +127,7 @@ def _pick_source_candidate(
                 "video_id": vid,
                 "channel_id": ch.get("channel_id", ""),
                 "view_count": e.get("view_count", 0),
+                "is_verified_official": True,
             }
     return None
 
@@ -165,9 +194,18 @@ def run_pipeline(
 
     picked_verified = False
     if not video_url:
-        cand = _pick_source_candidate(disc_res, perf, scout_trends, preset, allow_unverified=allow_unverified)
+        cand = _pick_source_candidate(
+            disc_res, perf, scout_trends, preset,
+            allow_unverified=allow_unverified,
+            preferred_creator=creator,
+        )
         if not cand:
-            return {"ok": False, "error": "No eligible verified creator VOD discovered (pass --allow-unverified to include new channels)."}
+            msg = (
+                f"No eligible verified creator VOD found for '{creator}'."
+                if creator
+                else "No eligible verified creator VOD discovered (pass --allow-unverified to include new channels)."
+            )
+            return {"ok": False, "error": msg}
         video_url = cand["url"]
         creator = creator or cand["creator"]
         title_hint = cand["title"]
@@ -180,7 +218,7 @@ def run_pipeline(
         ms = scout_trends.find_multi_signal_highlights(video_url, used_segments, preset=preset, window_sec=chosen_dur, sub_lang=lang_arg)
     else:
         ms = scout_trends.find_multi_signal_highlights(video_url, window_sec=chosen_dur, sub_lang=lang_arg)
-    if ms.get("error") and not ms.get("fused_highlights"):
+    if ms.get("error"):
         return {
             "ok": False,
             "error": ms["error"],
@@ -223,7 +261,8 @@ def run_pipeline(
             rejected_notes = []
 
     niche_label = preset.get("niche") if preset else "gaming"
-    do_probe = execute_render if probe_multimodal is None else bool(probe_multimodal)
+    use_worker, worker_container = _should_use_worker(scout_trends)
+    do_probe = (execute_render and not use_worker) if probe_multimodal is None else (bool(probe_multimodal) and not use_worker)
     probe_ctx = None
     probe_frames: dict[int, list[str]] = {}
     probe_attempted = False
@@ -395,39 +434,90 @@ def run_pipeline(
     sec_e = clip_start + int(round(clip_dur)) + 10
 
     video_url = scout_trends.validate_media_url(video_url)
-    ytdlp_bin = shutil.which("yt-dlp")
-    base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-    try:
-        subprocess.run(
-            [
-                *base_cmd,
-                "--no-playlist",
-                "--download-sections", f"*{sec_s}-{sec_e}",
-                "--force-keyframes-at-cuts",
-                "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
-                "--merge-output-format", "mp4",
-                "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
-                "-o", f"{raw_base}.%(ext)s",
-                "--",
-                video_url,
-            ],
-            check=True,
-            timeout=240,
-        )
-    except (subprocess.SubprocessError, OSError) as exc:
-        return {"ok": False, "error": f"yt-dlp download failed: {exc}", "video_url": video_url, "creator": creator}
-
-    raw_mp4 = Path(f"{raw_base}.mp4")
-    if not raw_mp4.exists():
-        matches = sorted(assets_dir.glob(f"src_{slug}_{stamp}*.mp4"))
-        if not matches:
-            raise FileNotFoundError("Downloaded source MP4 missing after yt-dlp --download-sections")
-        raw_mp4 = matches[0]
-    sub_files = sorted(assets_dir.glob(f"src_{slug}_{stamp}.*.json3"))
-    if hasattr(scout_trends, "_select_preferred_sub_file"):
-        subs_json = scout_trends._select_preferred_sub_file(sub_files, lang_arg) or Path(f"{raw_base}.en.json3")
+    worker_assets_dir = "/tmp/clipforge_assets"
+    worker_subs_json = ""
+    if use_worker:
+        c_raw_base = f"{worker_assets_dir}/src_{slug}_{stamp}"
+        try:
+            subprocess.run(["docker", "exec", worker_container, "mkdir", "-p", worker_assets_dir], check=True, timeout=30)
+            subprocess.run(
+                [
+                    "docker", "exec", worker_container,
+                    "sh", "-c",
+                    'if [ -x .venv/bin/yt-dlp ]; then exec .venv/bin/yt-dlp "$@"; '
+                    'elif command -v yt-dlp >/dev/null 2>&1; then exec yt-dlp "$@"; '
+                    'else PYTHONPATH=/tmp/ytpkg exec python3 -m yt_dlp "$@"; fi',
+                    "_",
+                    "--no-playlist",
+                    "--download-sections", f"*{sec_s}-{sec_e}",
+                    "--force-keyframes-at-cuts",
+                    "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
+                    "--merge-output-format", "mp4",
+                    "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
+                    "-o", f"{c_raw_base}.%(ext)s",
+                    "--",
+                    video_url,
+                ],
+                check=True,
+                timeout=240,
+            )
+            ls_py = (
+                "import glob, json, sys; "
+                "base = sys.argv[1]; "
+                "print(json.dumps({'mp4s': sorted(glob.glob(base + '*.mp4')), 'subs': sorted(glob.glob(base + '.*.json3'))}))"
+            )
+            ls_proc = subprocess.run(
+                ["docker", "exec", worker_container, "python3", "-c", ls_py, c_raw_base],
+                capture_output=True, text=True, check=True, timeout=30,
+            )
+            found = json.loads(ls_proc.stdout or "{}")
+            mp4s = found.get("mp4s") or []
+            if not mp4s:
+                raise FileNotFoundError(f"Downloaded source MP4 missing inside {worker_container} after yt-dlp --download-sections")
+            raw_mp4 = Path(mp4s[0])
+            sub_cands = [Path(s) for s in (found.get("subs") or [])]
+            if sub_cands and hasattr(scout_trends, "_select_preferred_sub_file"):
+                chosen_sub = scout_trends._select_preferred_sub_file(sub_cands, lang_arg)
+                worker_subs_json = str(chosen_sub) if chosen_sub else str(sub_cands[0])
+            elif sub_cands:
+                worker_subs_json = str(sub_cands[0])
+            subs_json = Path(worker_subs_json) if worker_subs_json else Path(f"{raw_base}.en.json3")
+        except (subprocess.SubprocessError, OSError, FileNotFoundError) as exc:
+            return {"ok": False, "error": f"Docker worker yt-dlp download failed: {exc}", "video_url": video_url, "creator": creator}
     else:
-        subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
+        ytdlp_bin = shutil.which("yt-dlp")
+        base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
+        try:
+            subprocess.run(
+                [
+                    *base_cmd,
+                    "--no-playlist",
+                    "--download-sections", f"*{sec_s}-{sec_e}",
+                    "--force-keyframes-at-cuts",
+                    "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
+                    "--merge-output-format", "mp4",
+                    "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
+                    "-o", f"{raw_base}.%(ext)s",
+                    "--",
+                    video_url,
+                ],
+                check=True,
+                timeout=240,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            return {"ok": False, "error": f"yt-dlp download failed: {exc}", "video_url": video_url, "creator": creator}
+
+        raw_mp4 = Path(f"{raw_base}.mp4")
+        if not raw_mp4.exists():
+            matches = sorted(assets_dir.glob(f"src_{slug}_{stamp}*.mp4"))
+            if not matches:
+                raise FileNotFoundError("Downloaded source MP4 missing after yt-dlp --download-sections")
+            raw_mp4 = matches[0]
+        sub_files = sorted(assets_dir.glob(f"src_{slug}_{stamp}.*.json3"))
+        if hasattr(scout_trends, "_select_preferred_sub_file"):
+            subs_json = scout_trends._select_preferred_sub_file(sub_files, lang_arg) or Path(f"{raw_base}.en.json3")
+        else:
+            subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
 
     # Measure audio RMS peaks inside the padded download; refine start ONLY when a strong peak lies nearby
     rel_start = float(clip_start - sec_s)
@@ -450,30 +540,80 @@ def run_pipeline(
     except Exception:
         pass
     rel_start = float(clip_start - sec_s)
-    render_entry = (
-        [sys.executable, str(PKG_DIR / "clipforge.py"), "render"]
-        if (PKG_DIR / "clipforge.py").exists()
-        else [sys.executable, str(PKG_DIR / render_script)]
-    )
-    render_cmd = [
-        *render_entry,
-        "--src", str(raw_mp4),
-        "--start", str(rel_start),
-        "--dur", str(clip_dur),
-        "--crop-profile", creator,
-        "--platform-preset", platform_preset,
-        "--hook1", hook1,
-        "--out", str(out_mp4),
-        "--thumb-out", str(thumb_jpg),
-        "--verify-dir", str(verify_dir),
-    ]
-    if trim_dead_air:
-        render_cmd.append("--trim-dead-air")
-    if subs_json.exists():
-        render_cmd.extend(["--subs-json", str(subs_json), "--subs-offset", str(sec_s)])
+    if use_worker:
+        ff_threads = str(max(1, min(8, int(os.getenv("CLIPFORGE_FFMPEG_THREADS", "1") or "1"))))
+        c_render_script = f"/tmp/{render_script}"
+        c_crop_profiles = "/tmp/crop_profiles.json"
+        c_out_mp4 = f"{worker_assets_dir}/{out_mp4.name}"
+        c_thumb_jpg = f"{worker_assets_dir}/{thumb_jpg.name}"
+        c_verify_dir = f"/tmp/clipforge_verify/{verify_dir.name}"
+        subprocess.run(["docker", "cp", str(PKG_DIR / render_script), f"{worker_container}:{c_render_script}"], check=True, timeout=30)
+        prof_src = (BASE_DIR / "crop_profiles.json") if (BASE_DIR / "crop_profiles.json").is_file() else (PKG_DIR / "crop_profiles.json")
+        has_profiles = prof_src.is_file()
+        if has_profiles:
+            subprocess.run(["docker", "cp", str(prof_src), f"{worker_container}:{c_crop_profiles}"], check=True, timeout=30)
+        subprocess.run(["docker", "exec", worker_container, "mkdir", "-p", worker_assets_dir, c_verify_dir], check=True, timeout=30)
+        render_cmd = [
+            "docker", "exec",
+            "-e", f"CLIPFORGE_FFMPEG_THREADS={ff_threads}",
+            worker_container,
+            "python3", c_render_script,
+            "--src", str(raw_mp4),
+            "--start", str(rel_start),
+            "--dur", str(clip_dur),
+            "--crop-profile", creator,
+            "--platform-preset", platform_preset,
+            "--hook1", hook1,
+            "--out", c_out_mp4,
+            "--thumb-out", c_thumb_jpg,
+            "--verify-dir", c_verify_dir,
+        ]
+        if has_profiles:
+            render_cmd.extend(["--crop-profiles-file", c_crop_profiles])
+        if trim_dead_air:
+            render_cmd.append("--trim-dead-air")
+        if worker_subs_json:
+            render_cmd.extend(["--subs-json", worker_subs_json, "--subs-offset", str(sec_s)])
+        proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
+        plan["render_result"] = json.loads(proc.stdout or "{}")
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        verify_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["docker", "cp", f"{worker_container}:{c_out_mp4}", str(out_mp4)], check=True, timeout=60)
+        if plan["render_result"].get("thumbnail"):
+            subprocess.run(["docker", "cp", f"{worker_container}:{c_thumb_jpg}", str(thumb_jpg)], check=True, timeout=30)
+            plan["render_result"]["thumbnail"] = str(thumb_jpg)
+        subprocess.run(["docker", "cp", f"{worker_container}:{c_verify_dir}/.", str(verify_dir)], check=True, timeout=30)
+        plan["render_result"]["out"] = str(out_mp4)
+        plan["render_result"]["verify_frames"] = [
+            str(verify_dir / Path(f).name) for f in (plan["render_result"].get("verify_frames") or [])
+        ]
+        if plan["render_result"].get("contact_sheet"):
+            plan["render_result"]["contact_sheet"] = str(verify_dir / Path(plan["render_result"]["contact_sheet"]).name)
+    else:
+        render_entry = (
+            [sys.executable, str(PKG_DIR / "clipforge.py"), "render"]
+            if (PKG_DIR / "clipforge.py").exists()
+            else [sys.executable, str(PKG_DIR / render_script)]
+        )
+        render_cmd = [
+            *render_entry,
+            "--src", str(raw_mp4),
+            "--start", str(rel_start),
+            "--dur", str(clip_dur),
+            "--crop-profile", creator,
+            "--platform-preset", platform_preset,
+            "--hook1", hook1,
+            "--out", str(out_mp4),
+            "--thumb-out", str(thumb_jpg),
+            "--verify-dir", str(verify_dir),
+        ]
+        if trim_dead_air:
+            render_cmd.append("--trim-dead-air")
+        if subs_json.exists():
+            render_cmd.extend(["--subs-json", str(subs_json), "--subs-offset", str(sec_s)])
 
-    proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
-    plan["render_result"] = json.loads(proc.stdout or "{}")
+        proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
+        plan["render_result"] = json.loads(proc.stdout or "{}")
     v_frames = plan["render_result"].get("verify_frames") or []
     v_frames = [
         str(verify_dir / Path(f).name)
