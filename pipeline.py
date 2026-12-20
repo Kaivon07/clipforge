@@ -434,26 +434,37 @@ def run_pipeline(
     sec_e = clip_start + int(round(clip_dur)) + 10
 
     video_url = scout_trends.validate_media_url(video_url)
+    cached_sub_raw = str(ms.get("cached_sub_path") or "").strip()
+    cached_sub = Path(cached_sub_raw) if cached_sub_raw else None
+    if (cached_sub is None or not cached_sub.is_file()) and hasattr(scout_trends, "_sub_cache_path"):
+        vm = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
+        if vm:
+            cand_cache = scout_trends._sub_cache_path(vm.group(1), lang_arg)
+            if cand_cache is not None and cand_cache.is_file():
+                cached_sub = cand_cache
+    has_cached_sub = bool(cached_sub is not None and cached_sub.is_file() and cached_sub.stat().st_size > 2)
     worker_assets_dir = "/tmp/clipforge_assets"
     worker_subs_json = ""
     if use_worker:
         c_raw_base = f"{worker_assets_dir}/src_{slug}_{stamp}"
         try:
             subprocess.run(["docker", "exec", worker_container, "mkdir", "-p", worker_assets_dir], check=True, timeout=30)
+            dl_sub_args = [] if has_cached_sub else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
             subprocess.run(
                 [
                     "docker", "exec", worker_container,
                     "sh", "-c",
-                    'if [ -x .venv/bin/yt-dlp ]; then exec .venv/bin/yt-dlp "$@"; '
+                    'if [ -d /tmp/ytpkg/yt_dlp ]; then PYTHONPATH=/tmp/ytpkg exec python3 -m yt_dlp "$@"; '
                     'elif command -v yt-dlp >/dev/null 2>&1; then exec yt-dlp "$@"; '
-                    'else PYTHONPATH=/tmp/ytpkg exec python3 -m yt_dlp "$@"; fi',
+                    'elif [ -x .venv/bin/yt-dlp ]; then exec .venv/bin/yt-dlp "$@"; '
+                    'else exec python3 -m yt_dlp "$@"; fi',
                     "_",
                     "--no-playlist",
                     "--download-sections", f"*{sec_s}-{sec_e}",
                     "--force-keyframes-at-cuts",
                     "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
                     "--merge-output-format", "mp4",
-                    "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
+                    *dl_sub_args,
                     "-o", f"{c_raw_base}.%(ext)s",
                     "--",
                     video_url,
@@ -475,18 +486,25 @@ def run_pipeline(
             if not mp4s:
                 raise FileNotFoundError(f"Downloaded source MP4 missing inside {worker_container} after yt-dlp --download-sections")
             raw_mp4 = Path(mp4s[0])
-            sub_cands = [Path(s) for s in (found.get("subs") or [])]
-            if sub_cands and hasattr(scout_trends, "_select_preferred_sub_file"):
-                chosen_sub = scout_trends._select_preferred_sub_file(sub_cands, lang_arg)
-                worker_subs_json = str(chosen_sub) if chosen_sub else str(sub_cands[0])
-            elif sub_cands:
-                worker_subs_json = str(sub_cands[0])
-            subs_json = Path(worker_subs_json) if worker_subs_json else Path(f"{raw_base}.en.json3")
+            if has_cached_sub and cached_sub is not None:
+                c_cached_sub = f"{worker_assets_dir}/{cached_sub.name}"
+                subprocess.run(["docker", "cp", str(cached_sub), f"{worker_container}:{c_cached_sub}"], check=True, timeout=30)
+                worker_subs_json = c_cached_sub
+                subs_json = cached_sub
+            else:
+                sub_cands = [Path(s) for s in (found.get("subs") or [])]
+                if sub_cands and hasattr(scout_trends, "_select_preferred_sub_file"):
+                    chosen_sub = scout_trends._select_preferred_sub_file(sub_cands, lang_arg)
+                    worker_subs_json = str(chosen_sub) if chosen_sub else str(sub_cands[0])
+                elif sub_cands:
+                    worker_subs_json = str(sub_cands[0])
+                subs_json = Path(worker_subs_json) if worker_subs_json else Path(f"{raw_base}.en.json3")
         except (subprocess.SubprocessError, OSError, FileNotFoundError) as exc:
             return {"ok": False, "error": f"Docker worker yt-dlp download failed: {exc}", "video_url": video_url, "creator": creator}
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
+        dl_sub_args = [] if has_cached_sub else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
         try:
             subprocess.run(
                 [
@@ -496,7 +514,7 @@ def run_pipeline(
                     "--force-keyframes-at-cuts",
                     "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
                     "--merge-output-format", "mp4",
-                    "--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg,
+                    *dl_sub_args,
                     "-o", f"{raw_base}.%(ext)s",
                     "--",
                     video_url,
@@ -513,11 +531,14 @@ def run_pipeline(
             if not matches:
                 raise FileNotFoundError("Downloaded source MP4 missing after yt-dlp --download-sections")
             raw_mp4 = matches[0]
-        sub_files = sorted(assets_dir.glob(f"src_{slug}_{stamp}.*.json3"))
-        if hasattr(scout_trends, "_select_preferred_sub_file"):
-            subs_json = scout_trends._select_preferred_sub_file(sub_files, lang_arg) or Path(f"{raw_base}.en.json3")
+        if has_cached_sub and cached_sub is not None:
+            subs_json = cached_sub
         else:
-            subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
+            sub_files = sorted(assets_dir.glob(f"src_{slug}_{stamp}.*.json3"))
+            if hasattr(scout_trends, "_select_preferred_sub_file"):
+                subs_json = scout_trends._select_preferred_sub_file(sub_files, lang_arg) or Path(f"{raw_base}.en.json3")
+            else:
+                subs_json = sub_files[0] if sub_files else Path(f"{raw_base}.en.json3")
 
     # Measure audio RMS peaks inside the padded download; refine start ONLY when a strong peak lies nearby
     rel_start = float(clip_start - sec_s)

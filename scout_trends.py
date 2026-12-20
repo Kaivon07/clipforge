@@ -573,6 +573,32 @@ def _format_fetch_exception(label: str, exc: Exception) -> str:
     return f"{label}: {exc} | {err_tail}" if err_tail else f"{label}: {exc}"
 
 
+def _sub_cache_path(video_id: str, lang_arg: str) -> Path | None:
+    vid = re.sub(r"[^A-Za-z0-9_-]", "", str(video_id or "").strip())
+    if not vid or len(vid) < 6:
+        return None
+    safe_lang = re.sub(r"[^a-zA-Z0-9_-]+", "_", (lang_arg or "en").strip().lower()) or "en"
+    return BASE_DIR / "assets" / ".sub_cache" / f"{vid}.{safe_lang}.json3"
+
+
+def _save_sub_cache(video_id: str, lang_arg: str, subs_raw: str) -> str:
+    """Persist fetched json3 subtitle payload so pipeline.py never re-fetches timedtext twice."""
+    if not subs_raw or subs_raw.strip() in ("", "{}"):
+        return ""
+    cp = _sub_cache_path(video_id, lang_arg)
+    if cp is None:
+        return ""
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{cp.name}.", suffix=".tmp", dir=str(cp.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(subs_raw)
+        os.replace(tmp_name, cp)
+        return str(cp)
+    except OSError:
+        return ""
+
+
 def find_multi_signal_highlights(
     video_url: str,
     used_segments: dict[str, list[list[float]]],
@@ -603,11 +629,19 @@ def find_multi_signal_highlights(
     fetch_errors: list[str] = []
     if mode == "docker":
         worker_py = (
-            "import json, subprocess, sys, tempfile\n"
+            "import json, os, shutil, subprocess, sys, tempfile\n"
             "from pathlib import Path\n"
             "url, langs = sys.argv[1], sys.argv[2]\n"
+            "env = dict(os.environ)\n"
+            "if os.path.isdir('/tmp/ytpkg/yt_dlp'):\n"
+            "    env['PYTHONPATH'] = '/tmp/ytpkg' + (':' + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')\n"
+            "    yt_cmd = [sys.executable, '-m', 'yt_dlp']\n"
+            "elif shutil.which('yt-dlp'):\n"
+            "    yt_cmd = ['yt-dlp']\n"
+            "else:\n"
+            "    yt_cmd = [sys.executable, '-m', 'yt_dlp']\n"
             "with tempfile.TemporaryDirectory(prefix='cfms_') as td:\n"
-            "    p = subprocess.run(['yt-dlp','-J','--no-playlist','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o',f'{td}/ms','--',url], capture_output=True, text=True)\n"
+            "    p = subprocess.run([*yt_cmd,'-J','--no-playlist','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o',f'{td}/ms','--',url], capture_output=True, text=True, env=env)\n"
             "    try:\n"
             "        meta_obj = json.loads(p.stdout or '{}')\n"
             "    except Exception:\n"
@@ -672,6 +706,7 @@ def find_multi_signal_highlights(
             except Exception as exc:
                 fetch_errors.append(_format_fetch_exception("yt-dlp failed", exc))
 
+    cached_sub_path = _save_sub_cache(vid_id, lang_arg, subs_raw)
     heatmap_peaks = highlights.extract_heatmap_peaks(
         meta.get("heatmap"),
         used_segments=blocked,
@@ -794,6 +829,8 @@ def find_multi_signal_highlights(
         "transcript_peaks": transcript_peaks,
         "audio_peaks": audio_peaks,
     }
+    if cached_sub_path:
+        out["cached_sub_path"] = cached_sub_path
     if not meta and fetch_errors:
         out["error"] = "Failed to fetch video metadata: " + " | ".join(fetch_errors)
     if rerank_info is not None:

@@ -1302,6 +1302,69 @@ class ClipForgeTests(unittest.TestCase):
             finally:
                 pipeline.BASE_DIR = orig_b
 
+    def test_sub_cache_prevents_double_timedtext_fetch_and_prefers_ytpkg(self) -> None:
+        import discovery
+        import pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            orig_st = scout_trends.BASE_DIR
+            orig_p = pipeline.BASE_DIR
+            scout_trends.BASE_DIR = td
+            pipeline.BASE_DIR = td
+            try:
+                sub_payload = json.dumps({"events": [{"tStartMs": 1000, "segs": [{"utf8": "insane"}]}]})
+                saved = scout_trends._save_sub_cache("abc12345678", "en", sub_payload)
+                self.assertTrue(saved and Path(saved).is_file())
+                self.assertEqual(Path(saved).read_text(encoding="utf-8"), sub_payload)
+
+                seen_cmds: list[list[str]] = []
+
+                def fake_subproc(cmd, **_kw):
+                    seen_cmds.append(list(cmd))
+                    if "python3" in cmd and "-c" in cmd:
+                        return type("P", (), {"returncode": 0, "stdout": json.dumps({"mp4s": ["/tmp/clipforge_assets/src_cw_1.mp4"], "subs": []})})()
+                    if "CLIPFORGE_FFMPEG_THREADS=" in " ".join(cmd):
+                        return type("P", (), {
+                            "returncode": 0,
+                            "stdout": json.dumps({
+                                "out": "/tmp/clipforge_assets/out.mp4",
+                                "thumbnail": "",
+                                "verify_frames": [],
+                                "contact_sheet": "",
+                                "final_duration_sec": 20.0,
+                            }),
+                        })()
+                    return type("P", (), {"returncode": 0, "stdout": ""})()
+
+                fake_ms = {
+                    "channel": "CaseOh", "channel_id": "UC1", "title": "VOD",
+                    "signals_available": ["heatmap"],
+                    "cached_sub_path": saved,
+                    "fused_highlights": [{"start_sec": 30, "end_sec": 50, "duration_sec": 20, "score": 88, "snippet": "insane"}],
+                }
+                fake_rr = {"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": fake_ms["fused_highlights"][0], "appeal_score": 82, "retention_score": 80, "sharing_score": 78, "suggested_hook1": "INSANE", "suggested_title": "Insane Moment"}
+                with patch.object(scout_trends, "load_preset", return_value={"niche": "gaming", "official_channels": []}), \
+                     patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
+                     patch.object(scout_trends, "fetch_own_performance_feedback", return_value={}), \
+                     patch.object(discovery, "run_discovery_cycle", return_value={}), \
+                     patch.object(discovery, "load_creator_db", return_value={"creators": {}}), \
+                     patch.object(scout_trends, "find_multi_signal_highlights", return_value=fake_ms), \
+                     patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
+                     patch.object(pipeline, "_should_use_worker", return_value=(True, "clipforge-worker")), \
+                     patch.object(reranker, "rerank_highlights", return_value=fake_rr), \
+                     patch.object(pipeline.subprocess, "run", side_effect=fake_subproc):
+                    res = pipeline.run_pipeline(video_url="https://www.youtube.com/watch?v=abc12345678", allow_unverified=True, execute_render=True)
+                self.assertTrue(res["ok"])
+                dl_cmds = [c for c in seen_cmds if "--download-sections" in c]
+                self.assertEqual(len(dl_cmds), 1)
+                self.assertNotIn("--write-auto-subs", dl_cmds[0])
+                self.assertIn("/tmp/ytpkg/yt_dlp", " ".join(dl_cmds[0]))
+                self.assertTrue(any(c[:2] == ["docker", "cp"] and c[2] == saved for c in seen_cmds))
+            finally:
+                scout_trends.BASE_DIR = orig_st
+                pipeline.BASE_DIR = orig_p
+
 
 if __name__ == "__main__":
     unittest.main()
