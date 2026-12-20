@@ -128,6 +128,7 @@ def run_pipeline(
     probe_multimodal: bool | None = None,
 ) -> dict:
     import discovery
+    import highlights
     import reranker
     import scout_trends
 
