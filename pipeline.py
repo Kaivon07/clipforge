@@ -177,6 +177,13 @@ def run_pipeline(
         ms = scout_trends.find_multi_signal_highlights(video_url, used_segments, preset=preset, window_sec=chosen_dur, sub_lang=lang_arg)
     else:
         ms = scout_trends.find_multi_signal_highlights(video_url, window_sec=chosen_dur, sub_lang=lang_arg)
+    if ms.get("error") and not ms.get("fused_highlights"):
+        return {
+            "ok": False,
+            "error": ms["error"],
+            "video_url": video_url,
+            "creator": creator or ms.get("channel") or "",
+        }
 
     if not picked_verified:
         ms_cid = str(ms.get("channel_id") or "").strip()

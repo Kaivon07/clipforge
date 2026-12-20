@@ -534,6 +534,27 @@ def _select_preferred_sub_file(sub_files: list[Path], lang_arg: str) -> Path | N
     return sub_files[0]
 
 
+def _coerce_stderr_tail(stderr: object, max_chars: int = 400) -> str:
+    if isinstance(stderr, bytes):
+        text = stderr.decode("utf-8", errors="ignore")
+    else:
+        text = str(stderr or "")
+    return text.strip()[-max_chars:]
+
+
+def _record_metadata_fetch_error(label: str, meta: dict, rc: object, stderr: object, fetch_errors: list[str]) -> None:
+    err_tail = _coerce_stderr_tail(stderr)
+    if rc not in (0, None) or (not meta and err_tail):
+        fetch_errors.append(f"{label} rc={rc}: {err_tail or 'empty output'}")
+    elif not meta:
+        fetch_errors.append(f"{label} rc={rc}: empty/non-JSON metadata")
+
+
+def _format_fetch_exception(label: str, exc: Exception) -> str:
+    err_tail = _coerce_stderr_tail(getattr(exc, "stderr", ""))
+    return f"{label}: {exc} | {err_tail}" if err_tail else f"{label}: {exc}"
+
+
 def find_multi_signal_highlights(
     video_url: str,
     used_segments: dict[str, list[list[float]]],
@@ -561,6 +582,7 @@ def find_multi_signal_highlights(
     meta: dict = {}
     subs_raw = "{}"
     chat_raw = ""
+    fetch_errors: list[str] = []
     if mode == "docker":
         worker_py = (
             "import json, subprocess, sys, tempfile\n"
@@ -568,38 +590,69 @@ def find_multi_signal_highlights(
             "url, langs = sys.argv[1], sys.argv[2]\n"
             "with tempfile.TemporaryDirectory(prefix='cfms_') as td:\n"
             "    p = subprocess.run(['yt-dlp','-J','--no-playlist','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs,'-o',f'{td}/ms','--',url], capture_output=True, text=True)\n"
+            "    try:\n"
+            "        meta_obj = json.loads(p.stdout or '{}')\n"
+            "    except Exception:\n"
+            "        meta_obj = {}\n"
+            "    if not isinstance(meta_obj, dict):\n"
+            "        meta_obj = {}\n"
             "    sfiles = sorted(Path(td).glob('ms.*.json3'))\n"
             "    prefs = [t.strip().lower() for t in langs.split(',') if t.strip() and t.strip().lower() != 'live_chat']\n"
             "    sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2] == pr), None)\n"
             "    if sf is None:\n"
             "        sf = next((f for pr in prefs for f in sfiles if len(f.name.split('.')) >= 3 and f.name.lower().split('.')[-2].startswith(pr + '-')), sfiles[0] if sfiles else None)\n"
             "    cf = Path(td) / 'ms.live_chat.json'\n"
-            "    print(json.dumps({'meta': json.loads(p.stdout or '{}'), 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''}))\n"
+            "    print(json.dumps({'meta': meta_obj, 'rc': p.returncode, 'stderr': (p.stderr or '')[-400:], 'subs': sf.read_text(encoding='utf-8', errors='ignore') if sf else '{}', 'chat': cf.read_text(encoding='utf-8', errors='ignore') if cf.exists() else ''}))\n"
         )
-        bundle = json.loads(subprocess.check_output(["docker", "exec", container, "python3", "-c", worker_py, video_url, sub_langs_flag], text=True, timeout=180) or "{}")
-        meta = bundle.get("meta") or {}
-        subs_raw = bundle.get("subs") or "{}"
-        chat_raw = bundle.get("chat") or ""
+        try:
+            raw_bundle = subprocess.check_output(
+                ["docker", "exec", container, "python3", "-c", worker_py, video_url, sub_langs_flag],
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=180,
+            )
+            bundle = json.loads(raw_bundle or "{}")
+            if not isinstance(bundle, dict):
+                bundle = {}
+            raw_meta = bundle.get("meta")
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            subs_raw = bundle.get("subs") or "{}"
+            chat_raw = bundle.get("chat") or ""
+            rc = bundle.get("rc")
+            _record_metadata_fetch_error("docker yt-dlp", meta, rc, bundle.get("stderr"), fetch_errors)
+        except Exception as exc:
+            fetch_errors.append(_format_fetch_exception("docker exec failed", exc))
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
         with tempfile.TemporaryDirectory(prefix="cfms_") as td:
             tmp_base = Path(td) / "ms"
-            proc = subprocess.run(
-                [*base_cmd, "-J", "--no-playlist", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", sub_langs_flag, "-o", str(tmp_base), "--", video_url],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
             try:
-                meta = json.loads(proc.stdout or "{}")
-            except Exception:
-                meta = {}
-            sub_files = sorted(Path(td).glob("ms.*.json3"))
-            sub_file = _select_preferred_sub_file(sub_files, lang_arg)
-            chat_file = Path(td) / "ms.live_chat.json"
-            subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
-            chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""
+                proc = subprocess.run(
+                    [*base_cmd, "-J", "--no-playlist", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", sub_langs_flag, "-o", str(tmp_base), "--", video_url],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                try:
+                    parsed_meta = json.loads(proc.stdout or "{}")
+                    meta = parsed_meta if isinstance(parsed_meta, dict) else {}
+                except Exception:
+                    meta = {}
+                _record_metadata_fetch_error(
+                    "yt-dlp",
+                    meta,
+                    getattr(proc, "returncode", 0),
+                    getattr(proc, "stderr", ""),
+                    fetch_errors,
+                )
+                sub_files = sorted(Path(td).glob("ms.*.json3"))
+                sub_file = _select_preferred_sub_file(sub_files, lang_arg)
+                chat_file = Path(td) / "ms.live_chat.json"
+                subs_raw = sub_file.read_text(encoding="utf-8", errors="ignore") if sub_file else "{}"
+                chat_raw = chat_file.read_text(encoding="utf-8", errors="ignore") if chat_file.exists() else ""
+            except Exception as exc:
+                fetch_errors.append(_format_fetch_exception("yt-dlp failed", exc))
 
     heatmap_peaks = highlights.extract_heatmap_peaks(
         meta.get("heatmap"),
@@ -723,6 +776,8 @@ def find_multi_signal_highlights(
         "transcript_peaks": transcript_peaks,
         "audio_peaks": audio_peaks,
     }
+    if not meta and fetch_errors:
+        out["error"] = "Failed to fetch video metadata: " + " | ".join(fetch_errors)
     if rerank_info is not None:
         out["rerank"] = rerank_info
     if rejected_candidates:
@@ -1348,8 +1403,9 @@ def main() -> int:
 
     if args.multi_signal:
         auto_rr = args.rerank or os.getenv("CLIPFORGE_AUTO_RERANK", "").strip().lower() in ("1", "true", "yes")
-        print(json.dumps(find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media, sub_lang=args.sub_lang, rerank=auto_rr), indent=2))
-        return 0
+        res = find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media, sub_lang=args.sub_lang, rerank=auto_rr)
+        print(json.dumps(res, indent=2))
+        return 1 if res.get("error") else 0
 
     if args.transcript_peaks:
         print(json.dumps(find_transcript_peaks(args.transcript_peaks, used_segments, preset=preset), indent=2))

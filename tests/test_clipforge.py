@@ -885,6 +885,64 @@ class ClipForgeTests(unittest.TestCase):
             self.assertEqual(seen_rr["candidates"][0]["audio_spike_db"], 11.2)
             self.assertEqual(ms["rerank"]["multimodal_frames_attached"], 1)
 
+    def test_multi_signal_surfaces_ytdlp_and_docker_metadata_errors(self) -> None:
+        url = "https://www.youtube.com/watch?v=abc123def45"
+
+        # 1. Local yt-dlp fails with non-JSON stdout, non-zero rc, and stderr -> out["error"] populated
+        bad_proc = type("P", (), {
+            "returncode": 1,
+            "stdout": "not json at all",
+            "stderr": "ERROR: [youtube] abc123def45: Private video. Sign in if you've been granted access",
+        })()
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.subprocess, "run", return_value=bad_proc):
+            res = scout_trends.find_multi_signal_highlights(url, {}, {"niche": "gaming"})
+        self.assertIn("error", res)
+        self.assertTrue(res["error"].startswith("Failed to fetch video metadata: "))
+        self.assertIn("rc=1", res["error"])
+        self.assertIn("Private video", res["error"])
+
+        # 2. Local yt-dlp returns rc=0 with empty stdout -> still flags out["error"]
+        empty_proc = type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.subprocess, "run", return_value=empty_proc):
+            res_empty = scout_trends.find_multi_signal_highlights(url, {}, {"niche": "gaming"})
+        self.assertIn("error", res_empty)
+        self.assertIn("empty/non-JSON metadata", res_empty["error"])
+
+        # 3. Local yt-dlp raises subprocess exception -> captured in out["error"]
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.subprocess, "run", side_effect=scout_trends.subprocess.TimeoutExpired("yt-dlp", 180, stderr=b"timed out fetching")):
+            res_exc = scout_trends.find_multi_signal_highlights(url, {}, {"niche": "gaming"})
+        self.assertIn("error", res_exc)
+        self.assertIn("timed out fetching", res_exc["error"])
+
+        # 4. Docker worker branch surfaces rc/stderr from bundle and docker exec exceptions
+        docker_bundle = json.dumps({"meta": {}, "rc": 1, "stderr": "ERROR: Video unavailable", "subs": "{}", "chat": ""})
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("docker", "clipforge-worker")), \
+             patch.object(scout_trends.subprocess, "check_output", return_value=docker_bundle):
+            res_dock = scout_trends.find_multi_signal_highlights(url, {}, {"niche": "gaming"})
+        self.assertIn("error", res_dock)
+        self.assertIn("docker yt-dlp rc=1", res_dock["error"])
+        self.assertIn("Video unavailable", res_dock["error"])
+
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("docker", "clipforge-worker")), \
+             patch.object(scout_trends.subprocess, "check_output", side_effect=scout_trends.subprocess.CalledProcessError(125, ["docker"], stderr="daemon stopped")):
+            res_dock_exc = scout_trends.find_multi_signal_highlights(url, {}, {"niche": "gaming"})
+        self.assertIn("error", res_dock_exc)
+        self.assertIn("daemon stopped", res_dock_exc["error"])
+
+        # 5. CLI scout --multi-signal exits non-zero (1) instead of 0 when metadata fetch fails
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.subprocess, "run", return_value=bad_proc), \
+             patch.object(sys, "argv", ["scout_trends.py", "--multi-signal", url]):
+            buf = io.StringIO()
+            with patch.object(sys, "stdout", buf):
+                rc = scout_trends.main()
+        self.assertEqual(rc, 1)
+        cli_out = json.loads(buf.getvalue())
+        self.assertIn("Private video", cli_out["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
