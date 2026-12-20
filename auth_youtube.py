@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
 from google.auth.transport.requests import Request
@@ -27,6 +28,25 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
 ]
+
+
+def _atomic_write_secret(path: Path, payload: str) -> None:
+    """Atomically write secret JSON with strict 0600 mode from creation (no readable race)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def main() -> None:
@@ -59,11 +79,7 @@ def main() -> None:
         else:
             flow = InstalledAppFlow.from_client_secrets_file(str(secret_path), SCOPES)
             creds = flow.run_local_server(port=0, prompt="consent", access_type="offline")
-        token_path.write_text(creds.to_json())
-        try:
-            os.chmod(token_path, 0o600)
-        except OSError:
-            pass
+        _atomic_write_secret(token_path, creds.to_json())
 
     yt = build("youtube", "v3", credentials=creds)
     resp = yt.channels().list(part="snippet,statistics", mine=True).execute()

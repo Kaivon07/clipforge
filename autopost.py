@@ -21,7 +21,7 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -79,16 +79,17 @@ def load_preset_defaults() -> dict:
     return {"youtube_category_id": "22", "default_youtube_tags": ["shorts"], "topic_label": "topic"}
 
 
-def _atomic_write_json(path: Path, data: object) -> None:
-    """Write JSON atomically via same-directory temp file + fsync + os.replace."""
+def _atomic_write_text(path: Path, payload: str, mode: int | None = None) -> None:
+    """Write UTF-8 text atomically via same-directory temp file + fsync + optional mode + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -96,6 +97,11 @@ def _atomic_write_json(path: Path, data: object) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json(path: Path, data: object, mode: int | None = None) -> None:
+    """Write JSON atomically via same-directory temp file + fsync + os.replace."""
+    _atomic_write_text(path, json.dumps(data, indent=2) + "\n", mode=mode)
 
 
 def _parse_bool_flag(val: object, default: bool = False) -> bool:
@@ -143,17 +149,19 @@ def _redact(cfg: dict, text: str) -> str:
 
 
 def _update_env_key(key: str, value: str) -> None:
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"Refusing newline in .env value for {key}")
     env_path = BASE_DIR / ".env"
     if not env_path.exists():
         return
-    text = env_path.read_text()
+    text = env_path.read_text(encoding="utf-8")
     pattern = re.compile(rf"^{re.escape(key)}=.*$", re.MULTILINE)
     line = f"{key}={value}"
     if pattern.search(text):
-        text = pattern.sub(line, text, count=1)
+        text = pattern.sub(lambda _m: line, text, count=1)
     else:
         text = text.rstrip() + f"\n{line}\n"
-    env_path.write_text(text)
+    _atomic_write_text(env_path, text, mode=0o600)
 
 
 def maybe_exchange_meta_long_lived_token(cfg: dict) -> str:
@@ -245,7 +253,7 @@ def check_status(cfg: dict, live: bool = False) -> int:
             creds = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
             if creds.expired and creds.refresh_token:
                 creds.refresh(Request())
-                cfg["yt_token"].write_text(creds.to_json())
+                _atomic_write_text(cfg["yt_token"], creds.to_json(), mode=0o600)
             yt = build("youtube", "v3", credentials=creds)
             ch = yt.channels().list(part="snippet", mine=True).execute()["items"][0]
             has_yta = "https://www.googleapis.com/auth/yt-analytics.readonly" in tok_scopes
@@ -284,6 +292,8 @@ def upload_youtube(
     tags: list[str],
     category_id: str = "22",
     made_for_kids: bool | None = None,
+    paid_product_placement: bool | None = None,
+    thumbnail_path: Path | None = None,
 ) -> dict:
     if not cfg["yt_token"].exists():
         raise RuntimeError(f"Missing YouTube token at {cfg['yt_token']}. Run auth_youtube.py first.")
@@ -292,9 +302,11 @@ def upload_youtube(
     creds = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        cfg["yt_token"].write_text(creds.to_json())
+        _atomic_write_text(cfg["yt_token"], creds.to_json(), mode=0o600)
 
     mfk = bool(cfg.get("yt_made_for_kids", False)) if made_for_kids is None else bool(made_for_kids)
+    env_ppp = _parse_bool_flag(os.getenv("YOUTUBE_PAID_PRODUCT_PLACEMENT", "false"), default=False)
+    has_ppp = env_ppp if paid_product_placement is None else bool(paid_product_placement)
     yt = build("youtube", "v3", credentials=creds)
     body = {
         "snippet": {
@@ -307,9 +319,12 @@ def upload_youtube(
             "privacyStatus": cfg["yt_privacy"],
             "selfDeclaredMadeForKids": mfk,
         },
+        "paidProductPlacementDetails": {
+            "hasPaidProductPlacement": has_ppp,
+        },
     }
     media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
-    req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
+    req = yt.videos().insert(part="snippet,status,paidProductPlacementDetails", body=body, media_body=media)
 
     response = None
     retries = 0
@@ -331,6 +346,13 @@ def upload_youtube(
     if actual_privacy != cfg["yt_privacy"]:
         out["privacy_mismatch"] = f"requested={cfg['yt_privacy']} actual={actual_privacy}"
         print(f"[YouTube] WARNING: {out['privacy_mismatch']}")
+    if thumbnail_path is not None and thumbnail_path.is_file() and _parse_bool_flag(os.getenv("CLIPFORGE_UPLOAD_THUMBNAIL", "true"), default=True):
+        mime = "image/png" if thumbnail_path.suffix.lower() == ".png" else "image/jpeg"
+        try:
+            yt.thumbnails().set(videoId=vid, media_body=MediaFileUpload(str(thumbnail_path), mimetype=mime)).execute()
+            out["thumbnail_uploaded"] = True
+        except Exception as exc:
+            out["thumbnail_warning"] = str(exc)[:180]
     return out
 
 
@@ -654,13 +676,44 @@ def _parse_targets(raw: object) -> set[str]:
     return set(vals)
 
 
+def _max_queue_attempts() -> int:
+    try:
+        return max(1, int(os.getenv("CLIPFORGE_QUEUE_MAX_ATTEMPTS", "3") or "3"))
+    except ValueError:
+        return 3
+
+
+def _retry_due(next_retry_raw: object, now: datetime) -> bool:
+    if not next_retry_raw:
+        return True
+    try:
+        dt = datetime.fromisoformat(str(next_retry_raw))
+        if dt.tzinfo is not None and now.tzinfo is None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        elif dt.tzinfo is None and now.tzinfo is not None:
+            dt = dt.replace(tzinfo=now.tzinfo)
+        return now >= dt
+    except Exception:
+        return True
+
+
 def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_run: bool = False) -> tuple[list[dict], int | None]:
     if not queue_path.exists():
         return [], None
     items = json.loads(queue_path.read_text())
     today = date.today().isoformat()
+    now = datetime.now()
+    max_attempts = _max_queue_attempts()
     for idx, item in enumerate(items):
         if item.get("status", "pending") != "pending":
+            continue
+        attempts = int(item.get("attempts") or 0)
+        if attempts >= max_attempts:
+            if not dry_run:
+                item["status"] = "failed"
+                item.pop("next_retry_at", None)
+            continue
+        if not _retry_due(item.get("next_retry_at"), now):
             continue
         sched = item.get("scheduled_date")
         if sched and sched > today:
@@ -682,18 +735,22 @@ def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_ru
 
 
 def check_duplicate_segment(item: dict) -> None:
-    """Prevent re-posting the same source video or overlapping timestamp range."""
-    vid = str(item.get("source_video_id") or "").strip()
-    if not vid:
-        return
+    """Prevent re-posting the same clip ID/file or overlapping source video timestamp range."""
     hist_path = BASE_DIR / "post_history.json"
     if not hist_path.exists():
         return
     hist = json.loads(hist_path.read_text())
+    item_id = str(item.get("id") or "").strip()
+    vid_name = Path(str(item.get("video_path") or "")).name.strip() if item.get("video_path") else ""
+    vid = str(item.get("source_video_id") or "").strip()
     s_new = item.get("start_sec")
     e_new = item.get("end_sec")
     for h in hist:
-        if str(h.get("source_video_id") or "").strip() != vid:
+        if item_id and str(h.get("id") or "").strip() == item_id:
+            raise RuntimeError(f"Duplicate queue clip id={item_id} already logged in post_history.json")
+        if vid_name and h.get("video") and Path(str(h.get("video"))).name.strip() == vid_name:
+            raise RuntimeError(f"Duplicate rendered file={vid_name} already logged in post_history.json")
+        if not vid or str(h.get("source_video_id") or "").strip() != vid:
             continue
         s_old, e_old = h.get("start_sec"), h.get("end_sec")
         if s_new is None or e_new is None or s_old is None or e_old is None:
@@ -783,6 +840,12 @@ def main() -> int:
                 "creator": item.get("creator", ""),
                 "render_mode": item.get("render_mode", ""),
                 "hook1": item.get("hook1", ""),
+                "hook_style": item.get("hook_style", ""),
+                "signals_matched": item.get("signals_matched", []),
+                "appeal_score": item.get("appeal_score"),
+                "retention_score": item.get("retention_score"),
+                "sharing_score": item.get("sharing_score"),
+                "semantic_score": item.get("semantic_score"),
                 "youtube_title": item.get("youtube_title", ""),
                 "video": str(video_path),
             })
@@ -796,6 +859,17 @@ def main() -> int:
                         if "made_for_kids" in item and item.get("made_for_kids") is not None
                         else None
                     )
+                    item_ppp = (
+                        _parse_bool_flag(item.get("paid_product_placement"), default=False)
+                        if "paid_product_placement" in item and item.get("paid_product_placement") is not None
+                        else None
+                    )
+                    thumb_cand: Path | None = None
+                    if item.get("thumbnail_path"):
+                        tp = Path(str(item["thumbnail_path"]))
+                        tp_res = (BASE_DIR / tp).resolve() if not tp.is_absolute() else tp.resolve()
+                        if tp_res.is_file() and tp_res.is_relative_to(BASE_DIR.resolve()):
+                            thumb_cand = tp_res
                     yt_res = upload_youtube(
                         cfg,
                         video_path,
@@ -804,6 +878,8 @@ def main() -> int:
                         item.get("youtube_tags", preset.get("default_youtube_tags", ["shorts"])),
                         category_id=str(item.get("youtube_category_id", preset.get("youtube_category_id", "22"))),
                         made_for_kids=item_mfk,
+                        paid_product_placement=item_ppp,
+                        thumbnail_path=thumb_cand,
                     )
                     results["youtube"] = yt_res
                     print(f"[YouTube] Done: {results['youtube']}")
@@ -842,12 +918,26 @@ def main() -> int:
             required_done = run_platforms if args.mark_posted else target_platforms
             if not errors and all(p in results for p in required_done):
                 item.pop("last_error", None)
+                item.pop("next_retry_at", None)
                 item["status"] = "posted"
                 item["posted_at"] = results["timestamp"]
                 _atomic_write_json(queue_path, items)
                 append_history(results)
                 return 0
 
+            if errors:
+                attempts = int(item.get("attempts") or 0) + 1
+                max_attempts = _max_queue_attempts()
+                item["attempts"] = attempts
+                item["last_attempt_at"] = results["timestamp"]
+                item["last_error"] = "; ".join(errors)[:400]
+                if attempts >= max_attempts:
+                    item["status"] = "failed"
+                    item.pop("next_retry_at", None)
+                    print(f"[Queue] Item [{item['id']}] failed {attempts}/{max_attempts} times; marked 'failed' so later items are not blocked.")
+                else:
+                    backoff_min = 15 * (2 ** min(attempts - 1, 4))
+                    item["next_retry_at"] = (datetime.now() + timedelta(minutes=backoff_min)).isoformat()
             _atomic_write_json(queue_path, items)
             if errors:
                 print(f"Incomplete ({'; '.join(errors)}). Completed uploads saved so retry won't duplicate.")

@@ -1138,6 +1138,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 verdict = str(data.get("verdict") or "").strip().lower()
                 if not stem or verdict not in ("approved", "rejected"):
                     raise ValueError("stem and verdict (approved|rejected) are required")
+                import autopost as _ap
                 fb_path = base_dir / "clip_feedback.json"
                 rows = json.loads(fb_path.read_text(encoding="utf-8")) if fb_path.exists() else []
                 rows = [r for r in rows if r.get("stem") != stem]
@@ -1149,7 +1150,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "creator": str(data.get("creator") or "").strip(),
                     "timestamp": datetime.now().isoformat(),
                 })
-                fb_path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+                _ap._atomic_write_json(fb_path, rows)
                 self._send_json(HTTPStatus.OK, {"ok": True, "stem": stem, "verdict": verdict})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

@@ -12,6 +12,7 @@ and adapts duration/hooks/titles using YouTube Analytics v2 + Instagram Insights
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -52,13 +53,30 @@ QUEUE_PATH = BASE_DIR / "queue.json"
 
 
 def validate_media_url(url: str) -> str:
-    """Restrict media/feed URLs passed to yt-dlp to http(s) schemes and reject option-like strings."""
+    """Restrict media/feed URLs passed to yt-dlp to public http(s) hosts and reject SSRF/option strings."""
     s = str(url or "").strip()
     if not s or s.startswith("-") or any(ord(ch) < 32 for ch in s):
         raise ValueError(f"Invalid media URL: {s!r}")
     p = urlparse(s)
-    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+    host = (p.hostname or "").strip().rstrip(".").lower()
+    if p.scheme.lower() not in ("http", "https") or not host:
         raise ValueError(f"Only http/https media URLs are allowed (got {s!r})")
+    if (
+        host in ("localhost", "localhost.localdomain")
+        or host.endswith((".localhost", ".local", ".internal", ".arpa"))
+        or "." not in host
+    ):
+        raise ValueError(f"Private or non-public media host blocked: {host!r}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        check_ips = [ip_obj] + ([mapped] if mapped is not None else [])
+        for ip in check_ips:
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+                raise ValueError(f"Private/local IP media host blocked: {host!r}")
     return s
 
 
@@ -884,7 +902,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                             endDate=today.isoformat(),
                             dimensions="video",
                             metrics="views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,shares",
-                            maxResults=50,
+                            maxResults=200,
                             sort="-views",
                         )
                         .execute()
@@ -903,10 +921,25 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             yt = build("youtube", "v3", credentials=creds)
             ch = yt.channels().list(part="statistics,contentDetails", mine=True).execute()["items"][0]
             uploads_pl = ch["contentDetails"]["relatedPlaylists"]["uploads"]
-            pl = yt.playlistItems().list(part="contentDetails", playlistId=uploads_pl, maxResults=20).execute().get("items", [])
-            vids = [i["contentDetails"]["videoId"] for i in pl]
-            if vids:
-                for v in yt.videos().list(part="snippet,statistics", id=",".join(vids)).execute().get("items", []):
+            vids: list[str] = []
+            page_token: str | None = None
+            while len(vids) < 100:
+                pl_resp = yt.playlistItems().list(
+                    part="contentDetails",
+                    playlistId=uploads_pl,
+                    maxResults=50,
+                    pageToken=page_token,
+                ).execute()
+                for item_pl in pl_resp.get("items", []):
+                    vid_id = (item_pl.get("contentDetails") or {}).get("videoId")
+                    if vid_id:
+                        vids.append(vid_id)
+                page_token = pl_resp.get("nextPageToken")
+                if not page_token:
+                    break
+            for chunk_start in range(0, len(vids[:100]), 50):
+                chunk = vids[chunk_start:chunk_start + 50]
+                for v in yt.videos().list(part="snippet,statistics", id=",".join(chunk)).execute().get("items", []):
                     vid = v["id"]
                     st = v.get("statistics", {})
                     views = int(st.get("viewCount", 0) or 0)
@@ -1067,6 +1100,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     sorted_yt_views = sorted(r["views"] for r in yt_rows)
     median_yt_views = round(statistics.median(sorted_yt_views), 1) if sorted_yt_views else 0.0
     p25_yt_views = round(sorted_yt_views[max(0, (len(sorted_yt_views) - 1) // 4)], 1) if sorted_yt_views else 0.0
+    engaged_vals = [r["engaged_views"] for r in yt_rows if r.get("engaged_views") is not None]
+    median_yt_engaged = round(statistics.median(engaged_vals), 1) if engaged_vals else None
     ret_vals = [r["avg_view_pct"] for r in yt_rows if r.get("avg_view_pct") is not None]
     avg_yt_ret = round(sum(ret_vals) / len(ret_vals), 1) if ret_vals else None
     median_yt_ret = round(statistics.median(ret_vals), 1) if ret_vals else None
@@ -1104,6 +1139,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         w = _recency_weight(h.get("timestamp"))
 
         yt_v = y.get("views", 0)
+        yt_eng = y.get("engaged_views")
         yt_ret = y.get("avg_view_pct")
         yt_sh = y.get("shares") or 0
         ig_v = g.get("views")
@@ -1118,9 +1154,20 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
 
         ret_lift = round(yt_ret - median_yt_ret, 1) if (yt_ret is not None and median_yt_ret is not None) else None
         view_ratio = round(yt_v / max(1.0, median_yt_views), 2) if median_yt_views > 0 else 1.0
+        engaged_ratio = (
+            round(yt_eng / max(1.0, median_yt_engaged), 2)
+            if (yt_eng is not None and median_yt_engaged and median_yt_engaged > 0)
+            else None
+        )
+        eff_view_ratio = (
+            0.65 * min(3.0, engaged_ratio) + 0.35 * min(3.0, view_ratio)
+            if engaged_ratio is not None
+            else min(3.0, view_ratio)
+        )
+        ret_component = yt_ret if yt_ret is not None else (median_yt_ret if median_yt_ret is not None else 50.0)
         comp_score = round(
-            (yt_ret if yt_ret is not None else 50.0) * 0.45
-            + min(3.0, view_ratio) * 20.0
+            ret_component * 0.45
+            + eff_view_ratio * 20.0
             + min(25.0, save_rate * 5.0 + ig_eng_rate * 2.0 + total_ss * 3.0),
             1,
         )
@@ -1138,6 +1185,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             "hook1": h.get("hook1", ""),
             "yt_title": yt_title,
             "yt_views": yt_v,
+            "yt_engaged_views": yt_eng,
+            "yt_engaged_vs_median": engaged_ratio,
             "yt_views_vs_median": view_ratio,
             "yt_avg_view_pct": yt_ret,
             "yt_retention_lift_pct": ret_lift,
@@ -1284,6 +1333,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         "channel_baselines": {
             "median_yt_views": median_yt_views,
             "p25_yt_views": p25_yt_views,
+            "median_yt_engaged_views": median_yt_engaged,
             "median_yt_retention_pct": median_yt_ret,
             "avg_ig_views": avg_ig_views,
         },
@@ -1341,6 +1391,67 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     return result
 
 
+def _format_scout_json(payload: dict, *, summary: bool = False, top_n: int = 0, compact: bool = False, mode: str = "scout") -> str:
+    """Apply token-saving --summary / --top / --compact transforms without mutating in-memory objects."""
+    out = dict(payload)
+    if mode == "multi_signal" and (summary or top_n > 0):
+        cap = top_n if top_n > 0 else 5
+        fused = out.get("fused_highlights") or []
+        trimmed_fused = []
+        for c in fused[:cap]:
+            cc = dict(c)
+            if summary and cc.get("snippet"):
+                cc["snippet"] = str(cc["snippet"])[:160]
+            trimmed_fused.append(cc)
+        out["fused_highlights"] = trimmed_fused
+        if summary:
+            for k in ("heatmap_peaks", "chat_peaks", "transcript_peaks", "audio_peaks"):
+                if out.get("fused_highlights") and k in out:
+                    out[k] = f"omitted in --summary ({len(out[k] or [])} items)"
+            rr = out.get("rerank")
+            if isinstance(rr, dict) and rr.get("reranked"):
+                rr2 = dict(rr)
+                rr2.pop("agent_prompt", None)
+                out["rerank"] = rr2
+    elif mode == "scout" and (summary or top_n > 0):
+        cap = top_n if top_n > 0 else 3
+        if summary and isinstance(out.get("own_performance_feedback"), dict):
+            pf = dict(out["own_performance_feedback"])
+            for heavy in ("matched_clip_performance", "recent_youtube_shorts", "recent_ig_reels", "top_creators_ranked", "top_topics_ranked"):
+                pf.pop(heavy, None)
+            out["own_performance_feedback"] = pf
+        feeds = []
+        for f in (out.get("official_creator_feeds") or []):
+            ff = dict(f)
+            ents = []
+            for e in (ff.get("entries") or [])[:cap]:
+                ee = dict(e)
+                if summary and not ee.get("used_segments"):
+                    ee.pop("used_segments", None)
+                ents.append(ee)
+            ff["entries"] = ents
+            feeds.append(ff)
+        out["official_creator_feeds"] = feeds
+        sig_out = {}
+        for q, obj in (out.get("trend_signals_discovery_only") or {}).items():
+            if isinstance(obj, dict) and "results" in obj:
+                o2 = dict(obj)
+                o2["results"] = (obj.get("results") or [])[:cap]
+                sig_out[q] = o2
+            else:
+                sig_out[q] = obj
+        out["trend_signals_discovery_only"] = sig_out
+    elif mode == "feed" and top_n > 0:
+        out["entries"] = (out.get("entries") or [])[:top_n]
+    elif mode == "stats" and summary:
+        for heavy in ("matched_clip_performance", "recent_youtube_shorts", "recent_ig_reels"):
+            out.pop(heavy, None)
+
+    if compact:
+        return json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(out, indent=2)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ClipForge Daily Trend Scout & Performance Adaptation Engine")
     parser.add_argument("--preset", default="", help="Preset name ('gaming', 'podcast') or path to custom preset JSON")
@@ -1356,6 +1467,9 @@ def main() -> int:
     parser.add_argument("--performance-stats", action="store_true", help="Fetch live YouTube Data+Analytics & IG Insights stats")
     parser.add_argument("--min-duration", type=int, default=-1, help="Override minimum source length in seconds")
     parser.add_argument("--limit", type=int, default=4, help="Entries per feed/query")
+    parser.add_argument("--summary", action="store_true", help="Trim verbose/raw arrays for token-efficient agent runs")
+    parser.add_argument("--top", type=int, default=0, help="Keep only top N candidates/entries per feed or query")
+    parser.add_argument("--compact", action="store_true", help="Emit minified single-line JSON output (saves LLM context tokens)")
     args = parser.parse_args()
 
     preset = load_preset(args.preset)
@@ -1383,7 +1497,7 @@ def main() -> int:
         return 0 if all(r.get("ok") for r in results) else 1
 
     if args.performance_stats:
-        print(json.dumps(fetch_own_performance_feedback(hist, preset=preset), indent=2))
+        print(_format_scout_json(fetch_own_performance_feedback(hist, preset=preset), summary=args.summary, top_n=args.top, compact=args.compact, mode="stats"))
         return 0
 
     if args.discover:
@@ -1404,7 +1518,7 @@ def main() -> int:
     if args.multi_signal:
         auto_rr = args.rerank or os.getenv("CLIPFORGE_AUTO_RERANK", "").strip().lower() in ("1", "true", "yes")
         res = find_multi_signal_highlights(args.multi_signal, used_segments, preset=preset, media_path=args.media, sub_lang=args.sub_lang, rerank=auto_rr)
-        print(json.dumps(res, indent=2))
+        print(_format_scout_json(res, summary=args.summary, top_n=args.top, compact=args.compact, mode="multi_signal"))
         return 1 if res.get("error") else 0
 
     if args.transcript_peaks:
@@ -1429,12 +1543,12 @@ def main() -> int:
             for e in (data.get("entries", []) or [])
             if (min_dur == 0 or (e.get("duration") or 0) >= min_dur)
         ]
-        print(json.dumps({
+        print(_format_scout_json({
             "feed_url": args.feed_url,
             "channel": data.get("channel") or data.get("uploader") or data.get("title"),
             "channel_id": data.get("channel_id"),
             "entries": entries,
-        }, indent=2))
+        }, summary=args.summary, top_n=args.top, compact=args.compact, mode="feed"))
         return 0
 
     day_idx = datetime.now().timetuple().tm_yday
@@ -1472,7 +1586,7 @@ def main() -> int:
         except Exception as err:
             trend_signals[query] = {"bucket": bucket, "error": str(err)}
 
-    print(json.dumps({
+    print(_format_scout_json({
         "date": datetime.now().strftime("%Y-%m-%d"),
         "niche": preset.get("niche", "custom"),
         "sourcing_rule": "ALWAYS download raw footage ONLY from the creator's, streamer's, or podcast's official original channel/VOD — NEVER from third-party clip/reaction/compilation channels.",
@@ -1482,7 +1596,7 @@ def main() -> int:
         "own_performance_feedback": perf_feedback,
         "official_creator_feeds": official_sources,
         "trend_signals_discovery_only": trend_signals,
-    }, indent=2))
+    }, summary=args.summary, top_n=args.top, compact=args.compact, mode="scout"))
     return 0
 
 

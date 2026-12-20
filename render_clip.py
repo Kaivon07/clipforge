@@ -170,7 +170,7 @@ def validate_crop_filter(expr: str, label: str = "crop") -> str:
 
 
 def has_audio_stream(src: Path) -> bool:
-    """Return True if the input media file has at least one audio stream (defaults True on probe error)."""
+    """Return True only if ffprobe detects an audio stream (fail-safe False triggers silent fallback)."""
     try:
         out = subprocess.check_output(
             [
@@ -179,10 +179,11 @@ def has_audio_stream(src: Path) -> bool:
                 "-of", "csv=p=0", str(src),
             ],
             text=True,
+            stderr=subprocess.DEVNULL,
         )
         return bool(out.strip())
     except Exception:
-        return True
+        return False
 
 
 def build_trim_preamble(

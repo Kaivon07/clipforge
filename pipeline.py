@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -124,6 +125,7 @@ def run_pipeline(
     allow_fallback: bool = False,
     skip_rerank: bool = False,
     rerank_decision: str | dict | None = None,
+    probe_multimodal: bool | None = None,
 ) -> dict:
     import discovery
     import reranker
@@ -220,27 +222,101 @@ def run_pipeline(
             rejected_notes = []
 
     niche_label = preset.get("niche") if preset else "gaming"
-    if skip_rerank:
-        rerank_res = {"reranked": False, "reason": "skipped by --no-rerank", "selected": top_hls[0]}
-    elif rerank_decision:
-        dec_payload = rerank_decision
-        if isinstance(dec_payload, str) and not dec_payload.lstrip().startswith("{"):
-            try:
-                dec_path = Path(dec_payload)
-                if dec_path.is_file():
-                    dec_payload = dec_path.read_text(encoding="utf-8")
-            except OSError:
-                pass
-        rerank_res = reranker.apply_external_rerank_decision(dec_payload, top_hls, source="host_agent")
-        if not rerank_res.get("reranked") and not allow_fallback:
-            return {
-                "ok": False,
-                "error": f"Invalid --rerank-decision: {rerank_res.get('reason')}",
-                "video_url": video_url,
-                "candidates": top_hls,
+    do_probe = execute_render if probe_multimodal is None else bool(probe_multimodal)
+    probe_ctx = None
+    probe_frames: dict[int, list[str]] = {}
+    probe_attempted = False
+    if do_probe and not skip_rerank and not rerank_decision and top_hls:
+        probe_attempted = True
+        try:
+            probe_ctx = tempfile.TemporaryDirectory(prefix="cf_probe_")
+            probe_root = Path(probe_ctx.name)
+            ytdlp_bin = shutil.which("yt-dlp")
+            base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
+            safe_url = scout_trends.validate_media_url(video_url)
+            for idx, cand in enumerate(top_hls[:3]):
+                cs = max(0, int(float(cand.get("start_sec") or 0)))
+                ce = max(cs + 8, int(round(float(cand.get("end_sec") or (cs + chosen_dur)))))
+                out_tpl = probe_root / f"cand_{idx}.%(ext)s"
+                try:
+                    subprocess.run(
+                        [
+                            *base_cmd,
+                            "--no-playlist",
+                            "--download-sections", f"*{cs}-{ce}",
+                            "-f", "b[height<=360][ext=mp4]/worst[ext=mp4]/b",
+                            "--merge-output-format", "mp4",
+                            "-o", str(out_tpl),
+                            "--",
+                            safe_url,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=True,
+                        timeout=60,
+                    )
+                    cand_mp4s = sorted(probe_root.glob(f"cand_{idx}*.mp4"))
+                    if not cand_mp4s:
+                        continue
+                    c_mp4 = cand_mp4s[0]
+                    rel_cand = [{**cand, "start_sec": 0.0, "end_sec": max(5.0, float(ce - cs))}]
+                    sampled = reranker.sample_candidate_keyframes(
+                        c_mp4,
+                        rel_cand,
+                        max_candidates=1,
+                        frames_per_candidate=2,
+                        out_dir=probe_root / f"frames_{idx}",
+                    )
+                    if sampled.get(0):
+                        probe_frames[idx] = sampled[0]
+                    if hasattr(scout_trends, "find_audio_peaks"):
+                        ap_info = (
+                            scout_trends.find_audio_peaks(str(c_mp4), preset=preset, window_sec=chosen_dur)
+                            if has_preset
+                            else scout_trends.find_audio_peaks(str(c_mp4), window_sec=chosen_dur)
+                        )
+                        top_p = (ap_info.get("top_audio_peaks") or [])
+                        if top_p:
+                            cand["audio_lift_db"] = top_p[0].get("avg_lift_vs_median_db")
+                            cand["audio_spike_db"] = top_p[0].get("peak_spike_vs_median_db")
+                except (subprocess.SubprocessError, OSError, ValueError):
+                    continue
+        except (OSError, ValueError):
+            pass
+
+    try:
+        if skip_rerank:
+            rerank_res = {"reranked": False, "reason": "skipped by --no-rerank", "selected": top_hls[0]}
+        elif rerank_decision:
+            dec_payload = rerank_decision
+            if isinstance(dec_payload, str) and not dec_payload.lstrip().startswith("{"):
+                try:
+                    dec_path = Path(dec_payload)
+                    if dec_path.is_file():
+                        dec_payload = dec_path.read_text(encoding="utf-8")
+                except OSError:
+                    pass
+            rerank_res = reranker.apply_external_rerank_decision(dec_payload, top_hls, source="host_agent")
+            if not rerank_res.get("reranked") and not allow_fallback:
+                return {
+                    "ok": False,
+                    "error": f"Invalid --rerank-decision: {rerank_res.get('reason')}",
+                    "video_url": video_url,
+                    "candidates": top_hls,
+                }
+        else:
+            rr_kw: dict = {
+                "video_title": title_hint,
+                "creator": creator,
+                "niche": niche_label,
+                "rejected_notes": rejected_notes,
             }
-    else:
-        rerank_res = reranker.rerank_highlights(top_hls, video_title=title_hint, creator=creator, niche=niche_label, rejected_notes=rejected_notes)
+            if probe_frames:
+                rr_kw["candidate_frames"] = probe_frames
+            rerank_res = reranker.rerank_highlights(top_hls, **rr_kw)
+    finally:
+        if probe_ctx is not None:
+            probe_ctx.cleanup()
     if rerank_res.get("needs_agent_rerank") and not allow_fallback:
         return {
             "ok": False,
@@ -277,6 +353,11 @@ def run_pipeline(
     thumb_jpg = BASE_DIR / "clips" / f"{slug}_{stamp}_thumb.jpg"
     verify_dir = BASE_DIR / "clips" / "_verify" / f"{slug}_{stamp}_frames"
 
+    rerank_summary = {k: v for k, v in rerank_res.items() if k not in ("candidates", "selected")}
+    if probe_attempted:
+        rerank_summary["multimodal_probe_attempted"] = True
+        rerank_summary["multimodal_probe_candidates"] = len(probe_frames)
+
     plan = {
         "ok": True,
         "mode": "execute" if execute_render else "plan_only",
@@ -288,7 +369,7 @@ def run_pipeline(
         "sub_lang": lang_arg,
         "signals_available": ms.get("signals_available", []),
         "selected_highlight": best,
-        "rerank": {k: v for k, v in rerank_res.items() if k not in ("candidates", "selected")},
+        "rerank": rerank_summary,
         "recommended_hook1": hook1,
         "recommended_yt_title": yt_suggested,
         "render_script": render_script,
@@ -433,7 +514,14 @@ def run_pipeline(
             "start_sec": clip_start,
             "end_sec": clip_start + int(round(clip_dur)),
             "duration_sec": plan["render_result"].get("final_duration_sec", clip_dur),
+            "render_mode": plan["render_result"].get("mode", ""),
             "hook1": hook1,
+            "hook_style": highlights.classify_hook_style(hook1) if hasattr(highlights, "classify_hook_style") else "",
+            "signals_matched": list(best.get("signals_matched") or []),
+            "appeal_score": rerank_res.get("appeal_score"),
+            "retention_score": rerank_res.get("retention_score"),
+            "sharing_score": rerank_res.get("sharing_score"),
+            "semantic_score": best.get("semantic_score"),
             "thumbnail_path": str(thumb_jpg) if thumb_jpg.exists() else "",
         }
         items.append(entry)
@@ -459,6 +547,7 @@ def main() -> int:
     ap.add_argument("--allow-fallback", action="store_true", help="Allow fallback if no highlight signal meets threshold")
     ap.add_argument("--no-rerank", action="store_true", help="Skip semantic highlight reranking")
     ap.add_argument("--rerank-decision", default="", help="JSON string or path to host AI agent rerank decision")
+    ap.add_argument("--probe-multimodal", action="store_true", help="Force sampling preview candidate frames/audio even in plan-only mode")
     args = ap.parse_args()
 
     execute = bool(args.render or args.queue)
@@ -476,6 +565,7 @@ def main() -> int:
         allow_fallback=args.allow_fallback,
         skip_rerank=args.no_rerank,
         rerank_decision=args.rerank_decision or None,
+        probe_multimodal=True if args.probe_multimodal else None,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

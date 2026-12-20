@@ -45,7 +45,7 @@ Never throw raw `.env` key names at the user without explaining the exact page a
 
 1. **YouTube Upload + Retention Analytics (`secrets/client_secret.json` + OAuth):**
    - Guide them through Google Cloud Console (`youtube.googleapis.com` + `youtubeanalytics.googleapis.com`), **Google Auth Platform -> Audience** (`External` -> click **Publish app** / **In production**), **Branding** (point to their live Netlify site), **Data Access** (`youtube.upload`, `youtube.readonly`, `yt-analytics.readonly`), and **OAuth Desktop App JSON** saved to `secrets/client_secret.json`.
-   - Remind them to check **YouTube Studio -> Settings -> Upload defaults -> Visibility = Public** (so Shorts don't lock as private when `YOUTUBE_PRIVACY=public`), keep `YOUTUBE_PRIVACY=public` or `private` in `.env` according to their choice above, and then run `clipforge auth --reauth` for them.
+   - Remind them `YOUTUBE_PRIVACY` in `.env` directly sets upload visibility (`public` or `private` per their choice above; YouTube reversed the old unverified-project private lock on Nov 2, 2026), and check **YouTube Studio -> Settings -> Upload defaults** only if they also upload manually in Studio; then run `clipforge auth --reauth` for them.
 2. **Instagram Reels + Insights (`IG_USER_ID` + `Never`-expiring System User Token):**
    - Explain IG account must be Professional (Creator/Business) linked to a Facebook Page, inside a Meta Business Portfolio with a System User (`Employee` or `Admin`) granted Full Access to your Page & App. Ask the user to choose:
      - **Option A (Strict Isolation / Recommended):** Assign the System User strictly to the single Facebook Page and single Meta App needed for this channel.

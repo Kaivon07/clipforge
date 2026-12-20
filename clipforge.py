@@ -309,7 +309,7 @@ def cmd_guide() -> int:
       - https://www.googleapis.com/auth/yt-analytics.readonly
    e. Create an OAuth Client ID (Desktop app), download the JSON, and save it to:
       secrets/client_secret.json
-   f. In YouTube Studio -> Settings -> Upload defaults -> Visibility, set "Public".
+   f. Optional: verify Studio -> Settings -> Upload defaults -> Visibility matches your preference (`YOUTUBE_PRIVACY` in `.env` controls API uploads directly).
    g. Run: clipforge auth --reauth
 
 2) INSTAGRAM REELS + INSIGHTS (Free Meta Business System User)

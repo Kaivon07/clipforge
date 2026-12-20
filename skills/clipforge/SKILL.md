@@ -75,6 +75,7 @@ For AI-led non-coder onboarding steps see [`AGENTS.md`](../../AGENTS.md), and fo
 
 ## 4. $0/month Publishing Safeguards
 
-* `python clipforge.py publish` validates queued items (skipping broken entries so later items aren't blocked), uploads to YouTube Shorts (`YOUTUBE_PRIVACY=public`), and stages temporary MP4s onto Netlify using `?draft=true` (**0 deploy credits**) before publishing Instagram Reels and deleting the temporary deploy in `finally:`.
+* `python clipforge.py publish` validates queued items, applies exponential retry backoff and marks items `'failed'` after `CLIPFORGE_QUEUE_MAX_ATTEMPTS` (default 3) so errored items never head-of-line block later clips, uploads to YouTube Shorts (`YOUTUBE_PRIVACY` in `.env`), and stages temporary MP4s onto Netlify using `?draft=true` (**0 deploy credits**) before publishing Instagram Reels and deleting the temporary deploy in `finally:`.
+* For token-efficient agent runs, prefer `python clipforge.py scout --summary --compact` and `python clipforge.py scout --multi-signal <url> --rerank --summary --compact`.
 * Per-platform state in `queue.json` ensures `--platforms youtube` never prematurely closes out an Instagram upload, and prevents duplicate uploads on retries.
 * Creative metadata (`start_sec`, `end_sec`, `duration_sec`, `creator`, `topic`/`game`, `render_mode`, `hook1`, `youtube_title`) is automatically persisted into `post_history.json` to power future `stats` runs.

@@ -943,6 +943,230 @@ class ClipForgeTests(unittest.TestCase):
         cli_out = json.loads(buf.getvalue())
         self.assertIn("Private video", cli_out["error"])
 
+    def test_batch_a_queue_backoff_atomic_secrets_ssrf_and_audio_probe(self) -> None:
+        import auth_youtube
+        import stat
+
+        # 1. Queue backoff & fail-skip prevents head-of-line blocking when IG fails after YT succeeds
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            (td / ".env").write_text("YOUTUBE_PRIVACY=private\nIG_USER_ID=u1\nIG_ACCESS_TOKEN=t1\\1\n", encoding="utf-8")
+            (td / "creators_db.json").write_text(json.dumps({"creators": {"CaseOh": {"creator": "CaseOh", "permission_status": "official_feed"}}}))
+            (td / "post_history.json").write_text("[]", encoding="utf-8")
+            clips = td / "clips"
+            clips.mkdir()
+            mp4_1 = clips / "c1.mp4"
+            mp4_2 = clips / "c2.mp4"
+            mp4_1.write_bytes(b"mp4-1")
+            mp4_2.write_bytes(b"mp4-2")
+            qpath = td / "queue.json"
+            qpath.write_text(json.dumps([
+                {
+                    "id": "c1", "status": "pending", "video_path": str(mp4_1),
+                    "target_platforms": ["youtube", "instagram"], "creator": "CaseOh",
+                    "youtube_title": "T1", "youtube_description": "D1", "instagram_caption": "Cap1",
+                },
+                {
+                    "id": "c2", "status": "pending", "video_path": str(mp4_2),
+                    "target_platforms": ["youtube"], "creator": "CaseOh",
+                    "youtube_title": "T2", "youtube_description": "D2", "instagram_caption": "Cap2",
+                },
+            ]), encoding="utf-8")
+
+            orig_ap = autopost.BASE_DIR
+            autopost.BASE_DIR = td
+            try:
+                # Test _update_env_key handles backslash-digit values safely and preserves 0600
+                autopost._update_env_key("IG_ACCESS_TOKEN", r"new\1\2_tok")
+                self.assertIn(r"IG_ACCESS_TOKEN=new\1\2_tok", (td / ".env").read_text(encoding="utf-8"))
+                self.assertEqual(stat.S_IMODE((td / ".env").stat().st_mode), 0o600)
+                with self.assertRaises(ValueError):
+                    autopost._update_env_key("IG_ACCESS_TOKEN", "bad\nEXTRA=1")
+
+                # Test auth_youtube._atomic_write_secret creates 0600 atomically
+                tok_file = td / "secrets" / "yt_tok.json"
+                auth_youtube._atomic_write_secret(tok_file, '{"token":"x"}')
+                self.assertEqual(stat.S_IMODE(tok_file.stat().st_mode), 0o600)
+
+                # Simulate run 1: c1 uploads YT ok, IG fails -> c1 gets backoff; run 2 picks c2 instead of blocking!
+                with patch.dict(os.environ, {"CLIPFORGE_QUEUE_MAX_ATTEMPTS": "2"}, clear=False), \
+                     patch.object(autopost, "load_preset_defaults", return_value={"youtube_category_id": "22", "default_youtube_tags": ["shorts"], "topic_label": "topic"}), \
+                     patch.object(autopost, "upload_youtube", return_value={"video_id": "yt1", "privacy": "private", "url": "u"}) as mock_yt, \
+                     patch.object(autopost, "stage_public_mp4_netlify", return_value=("dep1", "https://ex.test/c1.mp4")), \
+                     patch.object(autopost, "cleanup_netlify_media", return_value=True), \
+                     patch.object(autopost, "upload_instagram_reel", side_effect=RuntimeError("Meta API 500")), \
+                     patch.object(sys, "argv", ["autopost.py"]):
+                    rc1 = autopost.main()
+                    self.assertEqual(rc1, 1)
+                    q_after_1 = json.loads(qpath.read_text(encoding="utf-8"))
+                    self.assertEqual(q_after_1[0]["attempts"], 1)
+                    self.assertIn("next_retry_at", q_after_1[0])
+                    self.assertIn("youtube", q_after_1[0]["results"])
+                    self.assertEqual(q_after_1[1]["status"], "pending")
+
+                    rc2 = autopost.main()
+                    self.assertEqual(rc2, 0)
+                    q_after_2 = json.loads(qpath.read_text(encoding="utf-8"))
+                    self.assertEqual(q_after_2[1]["status"], "posted")
+                    self.assertEqual(mock_yt.call_count, 2)
+
+                # Duplicate check catches already-posted clip ID/filename even without source_video_id
+                with self.assertRaises(RuntimeError):
+                    autopost.check_duplicate_segment({"id": "c2", "video_path": str(mp4_2)})
+            finally:
+                autopost.BASE_DIR = orig_ap
+
+        # 2. SSRF protection blocks localhost, private, and link-local URLs
+        for bad_url in (
+            "http://127.0.0.1/vid.mp4",
+            "http://localhost:8080/watch?v=1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5/stream",
+            "http://[::1]/vid",
+            "http://metadata/internal",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should block SSRF URL {bad_url}"):
+                scout_trends.validate_media_url(bad_url)
+
+        # 3. has_audio_stream fails safe to False when ffprobe errors
+        with patch.object(render_clip.subprocess, "check_output", side_effect=OSError("ffprobe failed")):
+            self.assertFalse(render_clip.has_audio_stream(Path("missing.mp4")))
+
+    def test_batch_bcd_multimodal_probe_retention_gate_token_cli_and_yt_meta(self) -> None:
+        import discovery
+        import pipeline
+
+        # 1. Invalid out-of-range best_idx fails closed; retention floor gate blocks weak retention; candidate_scores picks best appeal+sharing passing floor
+        cands = [
+            {"start_sec": 10, "end_sec": 30, "score": 80, "snippet": "ok"},
+            {"start_sec": 50, "end_sec": 70, "score": 78, "snippet": "great"},
+        ]
+        bad_idx = reranker._finalize_rerank_decision({"verdict": "approve", "best_idx": 9, "appeal_score": 80, "retention_score": 80, "sharing_score": 80}, {"provider": "t", "model": "m"}, cands)
+        self.assertFalse(bad_idx["reranked"])
+        self.assertTrue(bad_idx["needs_agent_rerank"])
+        self.assertEqual(bad_idx["status"], "invalid_best_idx")
+
+        low_ret = reranker._finalize_rerank_decision({"verdict": "approve", "best_idx": 0, "appeal_score": 90, "retention_score": 40, "sharing_score": 85}, {"provider": "t", "model": "m"}, cands)
+        self.assertTrue(low_ret["reranked"])
+        self.assertEqual(low_ret["verdict"], "reject_all")
+
+        gated = reranker._finalize_rerank_decision(
+            {
+                "verdict": "approve",
+                "best_idx": 0,
+                "candidate_scores": [
+                    {"idx": 0, "appeal_score": 95, "retention_score": 45, "sharing_score": 90},
+                    {"idx": 1, "appeal_score": 88, "retention_score": 75, "sharing_score": 82},
+                ],
+                "reason": "cand 1 retains viewers",
+            },
+            {"provider": "t", "model": "m"},
+            cands,
+        )
+        self.assertEqual(gated["verdict"], "approve")
+        self.assertEqual(gated["selected_idx"], 1)
+
+        # 2. sample_candidate_keyframes captures 0.0-0.5s opening hook frame
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_vid = td / "vod.mp4"
+            fake_vid.write_bytes(b"mp4")
+            seen_ts: list[str] = []
+
+            def fake_ffmpeg(cmd, **_kw):
+                seen_ts.append(cmd[cmd.index("-ss") + 1])
+                Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return type("P", (), {"returncode": 0})()
+
+            with patch.object(reranker.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                 patch.object(reranker.subprocess, "run", side_effect=fake_ffmpeg):
+                kf = reranker.sample_candidate_keyframes(fake_vid, cands[:1], frames_per_candidate=2, out_dir=td / "frames")
+            self.assertIn(0, kf)
+            # First frame sampled at cs + min(0.4, 20 * 0.03) = 10.40s (<0.5s into candidate!)
+            self.assertLessEqual(float(seen_ts[0]) - 10.0, 0.5)
+
+        # 3. pipeline.run_pipeline with probe_multimodal=True wires candidate_frames + audio peaks to reranker
+        seen_rr_kwargs: dict = {}
+
+        def fake_rr(hls, **kw):
+            seen_rr_kwargs.update(kw)
+            return {"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": hls[0], "appeal_score": 85, "retention_score": 80, "sharing_score": 78, "suggested_hook1": "INSANE PLAY", "suggested_title": "Crazy Clutch"}
+
+        def fake_dl_slice(cmd, **_kw):
+            out_arg = cmd[cmd.index("-o") + 1]
+            p_mp4 = Path(out_arg.replace("%(ext)s", "mp4"))
+            p_mp4.write_bytes(b"slice")
+            return type("P", (), {"returncode": 0})()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            orig_p = pipeline.BASE_DIR
+            pipeline.BASE_DIR = td
+            try:
+                fake_disc = {"youtube": {"candidates": [{"channel": "CaseOh", "is_verified_official": True, "url": "https://www.youtube.com/watch?v=abc12345678", "title": "VOD"}]}}
+                fake_ms = {"channel": "CaseOh", "channel_id": "UC1", "title": "VOD", "signals_available": ["heatmap"], "fused_highlights": [{"start_sec": 30, "end_sec": 50, "duration_sec": 20, "score": 85, "snippet": "insane play"}]}
+                with patch.object(scout_trends, "load_preset", return_value={"niche": "gaming", "official_channels": []}), \
+                     patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
+                     patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"target_duration_sec": "20"}}), \
+                     patch.object(discovery, "run_discovery_cycle", return_value=fake_disc), \
+                     patch.object(scout_trends, "find_multi_signal_highlights", return_value=fake_ms), \
+                     patch.object(pipeline.subprocess, "run", side_effect=fake_dl_slice), \
+                     patch.object(reranker, "sample_candidate_keyframes", return_value={0: ["f0.jpg"]}), \
+                     patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": [{"avg_lift_vs_median_db": 7.1, "peak_spike_vs_median_db": 13.0}]}), \
+                     patch.object(reranker, "rerank_highlights", side_effect=fake_rr):
+                    plan = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+                self.assertTrue(plan["ok"])
+                self.assertEqual(seen_rr_kwargs.get("candidate_frames"), {0: ["f0.jpg"]})
+                self.assertTrue(plan["rerank"].get("multimodal_probe_attempted"))
+                self.assertEqual(plan["rerank"].get("multimodal_probe_candidates"), 1)
+            finally:
+                pipeline.BASE_DIR = orig_p
+
+        # 4. --summary --top --compact strips heavy payloads cleanly for Antigravity token efficiency
+        heavy_payload = {
+            "date": "2026-12-20",
+            "own_performance_feedback": {"matched_clip_performance": [{"id": "x"}], "recent_youtube_shorts": [{"id": "y"}], "adaptation_playbook": {"target_duration_sec": "18-24s"}},
+            "official_creator_feeds": [{"creator": "CaseOh", "entries": [{"id": "1", "used_segments": []}, {"id": "2", "used_segments": [[1, 5]]}, {"id": "3", "used_segments": []}]}],
+            "trend_signals_discovery_only": {"q": {"bucket": "b", "results": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}},
+        }
+        compact_str = scout_trends._format_scout_json(heavy_payload, summary=True, top_n=2, compact=True, mode="scout")
+        self.assertNotIn("\n", compact_str)
+        compact_obj = json.loads(compact_str)
+        self.assertNotIn("matched_clip_performance", compact_obj["own_performance_feedback"])
+        self.assertEqual(len(compact_obj["official_creator_feeds"][0]["entries"]), 2)
+        self.assertNotIn("used_segments", compact_obj["official_creator_feeds"][0]["entries"][0])
+        self.assertEqual(len(compact_obj["trend_signals_discovery_only"]["q"]["results"]), 2)
+
+        # 5. upload_youtube includes paidProductPlacementDetails and uploads custom thumbnail when provided
+        cap_yt: dict = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            tok = td / "tok.json"
+            tok.write_text(json.dumps({"scopes": []}))
+            vid = td / "v.mp4"
+            vid.write_bytes(b"mp4")
+            th = td / "t.jpg"
+            th.write_bytes(b"\xff\xd8\xff\xe0jpg")
+            fake_yt = type("YT", (), {
+                "videos": lambda _s: type("V", (), {
+                    "insert": lambda _v, part, body, media_body: (cap_yt.update({"part": part, "body": body}) or type("Req", (), {"next_chunk": lambda _r: (None, {"id": "vid9", "status": {"privacyStatus": "private"}})})())
+                })(),
+                "thumbnails": lambda _s: type("T", (), {
+                    "set": lambda _t, videoId, media_body: (cap_yt.update({"thumb_vid": videoId}) or type("Exec", (), {"execute": lambda _e: {"items": []}})())
+                })(),
+            })()
+            fake_creds = type("C", (), {"expired": False, "refresh_token": "r"})()
+            with patch.object(autopost.Credentials, "from_authorized_user_file", return_value=fake_creds), \
+                 patch.object(autopost, "build", return_value=fake_yt):
+                up_out = autopost.upload_youtube(
+                    {"yt_token": tok, "yt_privacy": "private", "yt_made_for_kids": False},
+                    vid, "T", "D", [], paid_product_placement=False, thumbnail_path=th,
+                )
+        self.assertIn("paidProductPlacementDetails", cap_yt["part"])
+        self.assertFalse(cap_yt["body"]["paidProductPlacementDetails"]["hasPaidProductPlacement"])
+        self.assertEqual(cap_yt["thumb_vid"], "vid9")
+        self.assertTrue(up_out["thumbnail_uploaded"])
+
 
 if __name__ == "__main__":
     unittest.main()
