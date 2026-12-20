@@ -306,11 +306,15 @@ def run_pipeline(
                     "candidates": top_hls,
                 }
         else:
+            recent_hooks = [str(h.get("hook1") or "").strip() for h in hist[-5:] if h.get("hook1")]
+            recent_titles = [str(h.get("youtube_title") or "").strip() for h in hist[-5:] if h.get("youtube_title")]
             rr_kw: dict = {
                 "video_title": title_hint,
                 "creator": creator,
                 "niche": niche_label,
                 "rejected_notes": rejected_notes,
+                "recent_hooks": recent_hooks,
+                "recent_titles": recent_titles,
             }
             if probe_frames:
                 rr_kw["candidate_frames"] = probe_frames
@@ -478,8 +482,13 @@ def run_pipeline(
         for f in v_frames
     ]
     plan["render_result"]["verify_frames"] = v_frames
-    if v_frames or os.getenv("CLIPFORGE_VISION_MODEL", "").strip():
-        plan["vision_qa"] = reranker.check_rendered_keyframes_vision(v_frames)
+    sheet_path = str(plan["render_result"].get("contact_sheet") or "")
+    if sheet_path and not Path(sheet_path).is_file() and (verify_dir / Path(sheet_path).name).is_file():
+        sheet_path = str(verify_dir / Path(sheet_path).name)
+        plan["render_result"]["contact_sheet"] = sheet_path
+    qa_inputs = [sheet_path] if (sheet_path and Path(sheet_path).is_file()) else v_frames
+    if qa_inputs or os.getenv("CLIPFORGE_VISION_MODEL", "").strip():
+        plan["vision_qa"] = reranker.check_rendered_keyframes_vision(qa_inputs)
 
     vqa = plan.get("vision_qa") or {}
     if vqa.get("checked") and vqa.get("qa_pass") is not True:
@@ -493,6 +502,16 @@ def run_pipeline(
         items = json.loads(qpath.read_text()) if qpath.exists() else []
         vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
         vid_id = vid_match.group(1) if vid_match else ""
+        copy_pkg = reranker.generate_post_copy(
+            creator=creator,
+            niche=niche_label,
+            hook1=hook1,
+            youtube_title=yt_suggested,
+            snippet=str(best.get("snippet") or ""),
+            source_url=video_url,
+            topic=str(plan.get("topic") or ""),
+        )
+        plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
         entry = {
             "id": f"{slug}_{stamp}",
             "status": "pending",
@@ -500,12 +519,10 @@ def run_pipeline(
             "video_path": str(out_mp4.resolve()),
             "target_platforms": ["youtube", "instagram"],
             "youtube_title": yt_suggested,
-            "youtube_description": (
-                f"Clip sourced from {creator}'s official channel.\n{video_url}\n#gaming #shorts"
-                if picked_verified
-                else f"Clip sourced from {creator} (unverified channel).\n{video_url}\n#gaming #shorts"
-            ),
-            "instagram_caption": f"{hook1.title()} via {creator}! Save & share with your duo. #gaming #reels",
+            "youtube_description": copy_pkg["youtube_description"],
+            "youtube_tags": copy_pkg["youtube_tags"],
+            "instagram_caption": copy_pkg["instagram_caption"],
+            "instagram_first_comment": copy_pkg["instagram_first_comment"],
             "creator": creator,
             "topic": plan["topic"],
             "sourcing_type": "official_feed" if picked_verified else "discovered",
@@ -533,6 +550,42 @@ def run_pipeline(
     return plan
 
 
+def _format_pipeline_output(res: dict, *, summary: bool = False, compact: bool = False) -> str:
+    """Return a tiny high-signal payload in --summary mode (preserving handoff/error fields)."""
+    out = res
+    if summary:
+        rr = res.get("rerank") or {}
+        rd = res.get("render_result") or {}
+        vqa = res.get("vision_qa") or {}
+        out = {
+            "ok": bool(res.get("ok")),
+            "mode": res.get("mode", ""),
+            "creator": res.get("creator", ""),
+            "source_url": res.get("source_url") or res.get("video_url", ""),
+            "dur": res.get("target_duration_sec"),
+            "hook1": res.get("recommended_hook1", ""),
+            "title": res.get("recommended_yt_title", ""),
+            "scores": {
+                "appeal": rr.get("appeal_score"),
+                "retention": rr.get("retention_score"),
+                "sharing": rr.get("sharing_score"),
+            },
+            "copy_provider": res.get("copy_provider", ""),
+            "queued_id": res.get("queued_id", ""),
+            "contact_sheet": rd.get("contact_sheet", ""),
+            "qa_pass": vqa.get("qa_pass") if vqa.get("checked") else None,
+        }
+        if res.get("needs_agent_rerank"):
+            out["needs_agent_rerank"] = True
+            out["agent_prompt"] = res.get("agent_prompt", "")
+            out["candidates"] = res.get("candidates", [])
+        if res.get("error"):
+            out["error"] = res["error"]
+    if compact:
+        return json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(out, indent=2)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ClipForge End-to-End Scout -> Highlight -> Render -> Queue Pipeline")
     ap.add_argument("--url", default="", help="Optional specific official creator VOD/video URL")
@@ -549,6 +602,8 @@ def main() -> int:
     ap.add_argument("--no-rerank", action="store_true", help="Skip semantic highlight reranking")
     ap.add_argument("--rerank-decision", default="", help="JSON string or path to host AI agent rerank decision")
     ap.add_argument("--probe-multimodal", action="store_true", help="Force sampling preview candidate frames/audio even in plan-only mode")
+    ap.add_argument("--summary", action="store_true", help="Print concise high-signal summary (preserves errors & agent handoff)")
+    ap.add_argument("--compact", action="store_true", help="Emit minified single-line JSON output")
     args = ap.parse_args()
 
     execute = bool(args.render or args.queue)
@@ -568,7 +623,7 @@ def main() -> int:
         rerank_decision=args.rerank_decision or None,
         probe_multimodal=True if args.probe_multimodal else None,
     )
-    print(json.dumps(res, indent=2))
+    print(_format_pipeline_output(res, summary=args.summary, compact=args.compact))
     return 0 if res.get("ok") else 1
 
 

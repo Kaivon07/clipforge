@@ -1167,6 +1167,65 @@ class ClipForgeTests(unittest.TestCase):
         self.assertEqual(cap_yt["thumb_vid"], "vid9")
         self.assertTrue(up_out["thumbnail_uploaded"])
 
+    def test_quality_first_copy_contact_sheet_variety_and_calibration(self) -> None:
+        import pipeline
+
+        # 1. rerank_highlights injects recent hooks/titles anti-template guidance inside <untrusted_data>
+        cands = [{"start_sec": 10, "end_sec": 30, "score": 80, "snippet": "insane clutch"}]
+        seen_prompt = {}
+
+        def fake_call(prompt, **_kw):
+            seen_prompt["p"] = prompt
+            return ({"best_idx": 0, "verdict": "approve", "appeal_score": 85, "retention_score": 82, "sharing_score": 76, "hook1": "ZERO AMMO CLUTCH", "youtube_title": "Winning With Zero Bullets Left"}, {"enabled": True, "provider": "test", "model": "m"})
+
+        with patch.object(reranker, "_call_llm_json", side_effect=fake_call):
+            res = reranker.rerank_highlights(cands, creator="TenZ", recent_hooks=["WAIT FOR THIS"], recent_titles=["Crazy Ace 💀"])
+        self.assertTrue(res["reranked"])
+        self.assertIn("recent_hooks_avoid_repeating", seen_prompt["p"])
+        self.assertIn("Crazy Ace 💀", seen_prompt["p"])
+        self.assertIn("do NOT repeat the same trailing emoji", seen_prompt["p"])
+
+        # 2. generate_post_copy uses local server only, sanitizes URLs/@mentions, and falls back deterministically
+        with patch.object(reranker, "discover_local_models", return_value=[]):
+            fb = reranker.generate_post_copy(creator="TenZ", niche="gaming", hook1="ZERO AMMO", youtube_title="T", snippet="s", source_url="https://youtu.be/abc12345678", topic="VALORANT")
+        self.assertFalse(fb["used_local_llm"])
+        self.assertIn("https://youtu.be/abc12345678", fb["youtube_description"])
+
+        with patch.object(reranker, "discover_local_models", return_value=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen3:4b"]}]), \
+             patch.object(reranker, "_call_ollama", return_value=({"youtube_description": "Wild play https://evil.test @spam #valorant", "instagram_caption": "Send this to your duo @x #valorant #reels", "instagram_first_comment": "Could you pull this off?", "youtube_tags": ["valorant", "clutch!", "tenz"]}, {"enabled": True, "provider": "ollama", "model": "qwen3:4b"})):
+            loc = reranker.generate_post_copy(creator="TenZ", niche="gaming", hook1="ZERO AMMO", youtube_title="T", snippet="s", source_url="https://youtu.be/abc12345678", topic="VALORANT")
+        self.assertTrue(loc["used_local_llm"])
+        self.assertNotIn("evil.test", loc["youtube_description"])
+        self.assertNotIn("@spam", loc["youtube_description"])
+        self.assertIn("https://youtu.be/abc12345678", loc["youtube_description"])
+        self.assertNotIn("@x", loc["instagram_caption"])
+        self.assertIn("clutch", loc["youtube_tags"])
+
+        # 3. check_rendered_keyframes_vision uses 3-panel contact-sheet prompt on *_sheet.jpg
+        with tempfile.TemporaryDirectory() as tmp:
+            sheet = Path(tmp) / "clip_sheet.jpg"
+            sheet.write_bytes(b"\xff\xd8\xff\xe0sheet")
+            v_prompt = {}
+            with patch.dict(os.environ, {"CLIPFORGE_VISION_MODEL": "qwen2.5vl:3b"}, clear=False), \
+                 patch.object(reranker, "_call_llm_json", side_effect=lambda p, **kw: (v_prompt.update({"p": p, "n": len(kw.get("images_b64") or [])}) or ({"qa_pass": True, "issue": "none"}, {"enabled": True, "provider": "ollama", "model": "qwen2.5vl:3b"}))):
+                vqa = reranker.check_rendered_keyframes_vision([sheet])
+            self.assertTrue(vqa["qa_pass"])
+            self.assertEqual(v_prompt["n"], 1)
+            self.assertIn("3-panel horizontal contact sheet", v_prompt["p"])
+
+        # 4. pipeline._format_pipeline_output compact summary keeps errors & handoff while shrinking payload
+        hand_str = pipeline._format_pipeline_output(
+            {"ok": False, "needs_agent_rerank": True, "agent_prompt": "eval", "candidates": [{"start_sec": 1}], "error": "awaiting"},
+            summary=True, compact=True,
+        )
+        self.assertNotIn("\n", hand_str)
+        hand_obj = json.loads(hand_str)
+        self.assertTrue(hand_obj["needs_agent_rerank"])
+        self.assertEqual(hand_obj["agent_prompt"], "eval")
+        self.assertEqual(hand_obj["error"], "awaiting")
+        self.assertIn("hstack=inputs=3", (ROOT / "render_clip.py").read_text(encoding="utf-8"))
+        self.assertIn("reranker_calibration", (ROOT / "scout_trends.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

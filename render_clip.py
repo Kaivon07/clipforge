@@ -573,6 +573,27 @@ def main() -> None:
         run(["ffmpeg", "-y", "-threads", "1", "-ss", f"{t:.2f}", "-i", str(out_path), "-frames:v", "1", "-q:v", "3", str(jpg)])
         frames.append(str(jpg))
 
+    contact_sheet = ""
+    if len(frames) == 3:
+        sheet = vdir / f"{out_path.stem}_sheet.jpg"
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-threads", "1",
+                    "-i", frames[0], "-i", frames[1], "-i", frames[2],
+                    "-filter_complex", "[0:v]scale=240:-2[a];[1:v]scale=240:-2[b];[2:v]scale=240:-2[c];[a][b][c]hstack=inputs=3",
+                    "-frames:v", "1", "-q:v", "4", str(sheet),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=20,
+            )
+            if sheet.is_file() and sheet.stat().st_size > 0:
+                contact_sheet = str(sheet)
+        except Exception:
+            contact_sheet = ""
+
     thumb_path = ""
     if args.thumb_out:
         tp = Path(args.thumb_out)
@@ -591,6 +612,7 @@ def main() -> None:
         "word_captions_count": len(words),
         "probe": probe,
         "verify_frames": frames,
+        "contact_sheet": contact_sheet,
     }, indent=2))
 
 

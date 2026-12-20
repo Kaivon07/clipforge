@@ -1201,6 +1201,9 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             "ig_engagement_rate_pct": ig_eng_rate,
             "total_saves_plus_shares": total_ss,
             "composite_score": comp_score,
+            "pred_appeal_score": h.get("appeal_score"),
+            "pred_retention_score": h.get("retention_score"),
+            "pred_sharing_score": h.get("sharing_score"),
         }
         matched_clips.append(clip_rec)
 
@@ -1349,8 +1352,16 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         "adaptation_rules_for_next_clip": adaptations,
     }
 
+    cal_rows = [m for m in matched_clips if m.get("pred_retention_score") is not None and m.get("yt_avg_view_pct") is not None]
+    reranker_calibration = {
+        "measured_clips": len(cal_rows),
+        "avg_predicted_retention": round(sum(float(m["pred_retention_score"]) for m in cal_rows) / len(cal_rows), 1) if cal_rows else None,
+        "avg_actual_retention_pct": round(sum(float(m["yt_avg_view_pct"]) for m in cal_rows) / len(cal_rows), 1) if cal_rows else None,
+        "mean_abs_error_pts": round(sum(abs(float(m["pred_retention_score"]) - float(m["yt_avg_view_pct"])) for m in cal_rows) / len(cal_rows), 1) if cal_rows else None,
+    }
     result = {
         "niche": preset.get("niche", "custom"),
+        "reranker_calibration": reranker_calibration,
         "yt_analytics_enabled": yt_analytics_enabled,
         "yt_analytics_error": yt_analytics_error,
         "ig_insights_enabled": ig_insights_enabled,
