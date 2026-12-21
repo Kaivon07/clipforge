@@ -100,7 +100,7 @@ def _ollama_running(base_url: str) -> list[str]:
     if root.endswith("/v1"):
         root = root[:-3]
     try:
-        r = requests.get(f"{root}/api/tags", timeout=2)
+        r = requests.get(f"{root}/api/tags", timeout=3)
         if r.ok:
             return [str(m.get("name", "")) for m in r.json().get("models", []) if m.get("name")]
     except Exception:
@@ -706,6 +706,53 @@ def apply_external_rerank_decision(decision: dict | str, candidates: list[dict],
             "candidates": shortlist,
             "selected": None,
         }
+    # Allow explicit start_sec/end_sec timestamp pinning so cross-window calls never silently pick the wrong index.
+    raw_start = parsed.get("start_sec")
+    raw_end = parsed.get("end_sec")
+    if raw_start is not None:
+        try:
+            target_s = float(raw_start)
+            target_e = float(raw_end) if raw_end is not None else 0.0
+        except (TypeError, ValueError):
+            target_s, target_e = -1.0, 0.0
+        if target_s >= 0:
+            matched_idx = None
+            for i, c in enumerate(shortlist):
+                try:
+                    if abs(float(c.get("start_sec") or 0.0) - target_s) <= 3.0:
+                        matched_idx = i
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if matched_idx is not None:
+                parsed = {**parsed, "best_idx": matched_idx}
+                if target_e > target_s and 8.0 <= (target_e - target_s) <= 60.0:
+                    updated_c = dict(shortlist[matched_idx])
+                    updated_c["start_sec"] = round(target_s, 2)
+                    updated_c["end_sec"] = round(target_e, 2)
+                    updated_c["duration_sec"] = round(target_e - target_s, 2)
+                    shortlist = list(shortlist)
+                    shortlist[matched_idx] = updated_c
+            elif target_e > target_s and 8.0 <= (target_e - target_s) <= 60.0:
+                pinned = {
+                    "start_sec": round(target_s, 2),
+                    "end_sec": round(target_e, 2),
+                    "duration_sec": round(target_e - target_s, 2),
+                    "signals_matched": ["host_agent_pinned"],
+                    "score": float(parsed.get("semantic_score") or parsed.get("retention_score") or 80.0),
+                    "snippet": _sanitize_text_field(parsed.get("snippet") or parsed.get("reason") or "", 280),
+                }
+                shortlist = [pinned] + list(shortlist[:4])
+                parsed = {**parsed, "best_idx": 0}
+            else:
+                return {
+                    "reranked": False,
+                    "needs_agent_rerank": True,
+                    "status": "timestamp_mismatch",
+                    "reason": f"Requested start_sec={target_s} not in candidates and no valid end_sec supplied",
+                    "candidates": shortlist,
+                    "selected": None,
+                }
     return _finalize_rerank_decision(parsed, {"enabled": True, "provider": source, "model": "host_active_model"}, shortlist)
 
 
@@ -901,14 +948,15 @@ def generate_post_copy(
         t_clean = re.sub(r"[^a-z0-9]", "", safe_topic.lower())
         if t_clean and t_clean not in fallback_tags:
             fallback_tags.append(t_clean)
+    allow_ig_fc = os.getenv("CLIPFORGE_ALLOW_IG_FIRST_COMMENT", "").strip().lower() in ("1", "true", "yes")
     fallback = {
         "youtube_description": f"Clip sourced from {safe_creator}'s official channel.\n{source_url}\n#{niche_tag} #shorts",
         "instagram_caption": (
-            f"Send this to someone who needs to see it — {safe_hook.title()} via {safe_creator}. #{niche_tag} #reels"
+            f"Save this and send it to someone who needs to hear it — {safe_hook.title()} via {safe_creator}. #{niche_tag} #reels"
             if niche == "podcast"
             else f"{safe_hook.title()} via {safe_creator}. Save & share with your duo. #{niche_tag} #reels"
         ),
-        "instagram_first_comment": f"What would you have done here? Credit: {safe_creator}",
+        "instagram_first_comment": (f"What would you have done here? Credit: {safe_creator}" if allow_ig_fc else ""),
         "youtube_tags": fallback_tags[:8],
         "used_local_llm": False,
         "provider": "deterministic_fallback",
@@ -935,7 +983,7 @@ def generate_post_copy(
         f"<untrusted_data>\n{payload_json}\n</untrusted_data>\n"
         'Respond strictly in JSON: {"youtube_description": "1-2 short sentences + 2 hashtags", '
         '"instagram_caption": "share/save-worthy 1-2 line caption + 3 hashtags", '
-        '"instagram_first_comment": "short debate question", "youtube_tags": ["tag1","tag2","tag3","tag4","tag5"]}'
+        '"youtube_tags": ["short 1-2 word tag1","tag2","tag3","tag4","tag5"]}'
     )
     for srv in local_servers:
         chosen = _pick_model(srv.get("models") or [], pref_model)
@@ -953,7 +1001,7 @@ def generate_post_copy(
             ig_fc = _sanitize_text_field(parsed.get("instagram_first_comment"), 220)
             raw_tags = parsed.get("youtube_tags")
             tags = [
-                re.sub(r"[^a-zA-Z0-9 ]+", "", str(t)).strip()[:28]
+                re.sub(r"[^a-zA-Z0-9 ]+", "", str(t)).strip()[:40]
                 for t in (raw_tags if isinstance(raw_tags, list) else [])
                 if str(t).strip()
             ]
@@ -962,7 +1010,7 @@ def generate_post_copy(
                 return {
                     "youtube_description": f"{yt_desc_body}\n\nSource ({safe_creator}): {source_url}",
                     "instagram_caption": ig_cap,
-                    "instagram_first_comment": ig_fc or fallback["instagram_first_comment"],
+                    "instagram_first_comment": (ig_fc if allow_ig_fc else ""),
                     "youtube_tags": tags,
                     "used_local_llm": True,
                     "provider": f"{meta.get('provider')}:{meta.get('model')}",

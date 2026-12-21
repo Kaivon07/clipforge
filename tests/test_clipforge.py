@@ -1435,6 +1435,80 @@ class ClipForgeTests(unittest.TestCase):
             finally:
                 scout_trends.BASE_DIR = orig_st
 
+    def test_timestamp_pinning_ig_first_comment_priority_sponsor_and_sentence_snap(self) -> None:
+        import pipeline
+
+        # 1. apply_external_rerank_decision matches by start_sec within ±3s and pins explicit start_sec/end_sec
+        cands = [
+            {"start_sec": 100.0, "end_sec": 127.0, "duration_sec": 27.0, "score": 85},
+            {"start_sec": 411.5, "end_sec": 438.5, "duration_sec": 27.0, "score": 80},
+        ]
+        matched = reranker.apply_external_rerank_decision(
+            {"verdict": "approve", "best_idx": 0, "start_sec": 410.0, "end_sec": 442.0, "semantic_score": 90},
+            cands,
+        )
+        self.assertTrue(matched["reranked"])
+        self.assertEqual(matched["selected_idx"], 1)
+        self.assertEqual(matched["selected"]["start_sec"], 410.0)
+        self.assertEqual(matched["selected"]["end_sec"], 442.0)
+
+        pinned = reranker.apply_external_rerank_decision(
+            {"verdict": "approve", "best_idx": 0, "start_sec": 900.0, "end_sec": 930.0, "reason": "pinned moment"},
+            cands,
+        )
+        self.assertTrue(pinned["reranked"])
+        self.assertEqual(pinned["selected"]["start_sec"], 900.0)
+        self.assertIn("host_agent_pinned", pinned["selected"]["signals_matched"])
+
+        mismatch = reranker.apply_external_rerank_decision(
+            {"verdict": "approve", "best_idx": 0, "start_sec": 900.0},
+            cands,
+        )
+        self.assertFalse(mismatch["reranked"])
+        self.assertEqual(mismatch["status"], "timestamp_mismatch")
+
+        # 2. generate_post_copy leaves instagram_first_comment empty unless explicitly opted in & allows up to 40-char tags
+        with patch.object(reranker, "discover_local_models", return_value=[]):
+            fb = reranker.generate_post_copy(creator="Mel Robbins", niche="podcast", hook1="CURIOSITY", youtube_title="T", snippet="s", source_url="https://youtu.be/abc12345678")
+        self.assertEqual(fb["instagram_first_comment"], "")
+        with patch.dict(os.environ, {"CLIPFORGE_ALLOW_IG_FIRST_COMMENT": "1"}, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[]):
+            fb_on = reranker.generate_post_copy(creator="Mel Robbins", niche="podcast", hook1="CURIOSITY", youtube_title="T", snippet="s", source_url="https://youtu.be/abc12345678")
+        self.assertTrue(fb_on["instagram_first_comment"])
+
+        with patch.object(reranker, "discover_local_models", return_value=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen3:4b"]}]), \
+             patch.object(reranker, "_call_ollama", return_value=({"youtube_description": "Great insight", "instagram_caption": "Save this", "instagram_first_comment": "bot reply", "youtube_tags": ["how curious people create luck"]}, {"enabled": True, "provider": "ollama", "model": "qwen3:4b"})):
+            loc = reranker.generate_post_copy(creator="Mel Robbins", niche="podcast", hook1="CURIOSITY", youtube_title="T", snippet="s", source_url="https://youtu.be/abc12345678")
+        self.assertEqual(loc["instagram_first_comment"], "")
+        self.assertIn("how curious people create luck", loc["youtube_tags"])
+
+        # 3. _pick_source_candidate honors CLIPFORGE_CORE_CREATORS and sorts by recommended_creators_priority
+        disc = {
+            "youtube": {
+                "candidates": [
+                    {"channel": "Andrew Huberman", "is_verified_official": True, "url": "https://www.youtube.com/watch?v=11111111111", "title": "H"},
+                    {"channel": "Alex Hormozi", "is_verified_official": True, "url": "https://www.youtube.com/watch?v=22222222222", "title": "AH"},
+                    {"channel": "Mel Robbins", "is_verified_official": True, "url": "https://www.youtube.com/watch?v=33333333333", "title": "MR"},
+                ]
+            }
+        }
+        perf = {"adaptation_playbook": {"recommended_creators_priority": ["Mel Robbins", "Alex Hormozi"]}}
+        with patch.dict(os.environ, {"CLIPFORGE_CORE_CREATORS": "Chris Williamson,Mel Robbins,Alex Hormozi"}, clear=False):
+            picked = pipeline._pick_source_candidate(disc, perf, scout_trends, {"official_channels": []})
+        self.assertEqual(picked["creator"], "Mel Robbins")
+        self.assertTrue(pipeline._looks_like_sponsor("This clip is brought to you by BetterHelp use code MEL"))
+        self.assertFalse(pipeline._looks_like_sponsor("Curiosity creates luck when you talk to strangers."))
+
+        # 4. _snap_window_to_pauses prefers sentence punctuation over >=0.45s mid-sentence gap
+        words = [
+            (8.0, "and"), (8.6, "then"), (10.0, "start."), (10.3, "Hello"),
+            (11.0, "world"), (28.0, "pause"), (28.6, "here"), (30.0, "done."), (30.2, "Next"),
+        ]
+        s_t, e_t, snapped = scout_trends._snap_window_to_pauses(words, 9.5, 29.0)
+        self.assertTrue(snapped)
+        self.assertEqual(s_t, 10.3)
+        self.assertEqual(e_t, 30.1)
+
 
 if __name__ == "__main__":
     unittest.main()

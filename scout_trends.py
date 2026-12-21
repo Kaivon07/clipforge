@@ -267,23 +267,32 @@ def _confidence_label(n: int) -> str:
 
 
 def _snap_window_to_pauses(words: list[tuple[float, str]], win_start: float, win_end: float) -> tuple[float, float, bool]:
-    """Snap window start/end cleanly to natural micro-pauses (>=0.28s gap) or sentence punctuation."""
+    """Snap window boundaries cleanly, preferring sentence punctuation (., ?, !) over >=0.45s pauses."""
     target_dur = win_end - win_start
-    start_candidates = []
-    end_candidates = []
+    start_sent, start_pause = [], []
+    end_sent, end_pause = [], []
     for i in range(1, len(words)):
         prev_t, prev_txt = words[i - 1]
         cur_t, _ = words[i]
         gap = cur_t - prev_t
-        is_pause = gap >= 0.28 or prev_txt.endswith((".", "?", "!"))
-        if is_pause and (win_start - 2.0) <= cur_t <= (win_start + 2.5):
-            start_candidates.append((abs(cur_t - win_start), cur_t))
-        if is_pause and (win_end - 2.5) <= cur_t <= (win_end + 2.5):
-            end_candidates.append((abs(cur_t - win_end), cur_t - 0.05))
+        is_sent = prev_txt.endswith((".", "?", "!"))
+        is_pause = gap >= 0.45
+        if (win_start - 2.5) <= cur_t <= (win_start + 3.0):
+            if is_sent:
+                start_sent.append((abs(cur_t - win_start), cur_t))
+            elif is_pause:
+                start_pause.append((abs(cur_t - win_start), cur_t))
+        if (win_end - 3.0) <= cur_t <= (win_end + 3.5):
+            if is_sent:
+                end_sent.append((abs(cur_t - win_end), cur_t - 0.05))
+            elif is_pause:
+                end_pause.append((abs(cur_t - win_end), cur_t - 0.05))
 
+    start_candidates = start_sent or start_pause
+    end_candidates = end_sent or end_pause
     snapped_s = min(start_candidates, key=lambda x: x[0])[1] if start_candidates else win_start
     snapped_e = min(end_candidates, key=lambda x: x[0])[1] if end_candidates else win_end
-    if not (max(8.0, target_dur * 0.7) <= (snapped_e - snapped_s) <= target_dur * 1.3):
+    if not (max(8.0, target_dur * 0.65) <= (snapped_e - snapped_s) <= target_dur * 1.35):
         return win_start, win_end, False
     return round(snapped_s, 1), round(snapped_e, 1), bool(start_candidates or end_candidates)
 

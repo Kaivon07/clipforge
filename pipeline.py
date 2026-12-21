@@ -70,21 +70,33 @@ def _pick_source_candidate(
     allow_unverified: bool = False,
     preferred_creator: str = "",
 ) -> dict | None:
-    """Pick top eligible verified official VOD respecting creator lane, rotation, and blocked creators."""
+    """Pick top eligible verified official VOD respecting priority order, core-creator filter, and rotation."""
     playbook = perf_feedback.get("adaptation_playbook") or {}
     eligible = {c.lower() for c in playbook.get("eligible_creators_not_in_last_3", [])}
+    priority_list = [c.lower() for c in playbook.get("recommended_creators_priority", [])]
+    priority_rank = {name: i for i, name in enumerate(priority_list)}
+    core_set = {c.strip().lower() for c in os.getenv("CLIPFORGE_CORE_CREATORS", "").split(",") if c.strip()}
     pref = preferred_creator.strip().lower()
 
     # Check YouTube discovery candidates first: require verified official channel unless allow_unverified=True
     yt_cands = (disc_res.get("youtube") or {}).get("candidates") or []
+    valid_yt = []
     for c in yt_cands:
         if not c.get("is_verified_official") and not (allow_unverified and c.get("is_likely_original_creator")):
             continue
         cr = (c.get("channel") or "").strip()
-        if pref and pref not in cr.lower():
+        cr_low = cr.lower()
+        if pref and pref not in cr_low:
             continue
-        if not pref and eligible and cr and cr.lower() not in eligible:
+        if not pref and core_set and cr_low not in core_set:
             continue
+        if not pref and eligible and cr and cr_low not in eligible:
+            continue
+        valid_yt.append((priority_rank.get(cr_low, 999), c))
+    if valid_yt:
+        valid_yt.sort(key=lambda pair: pair[0])
+        c = valid_yt[0][1]
+        cr = (c.get("channel") or "").strip()
         return {
             "platform": "youtube",
             "creator": cr or "DiscoveredCreator",
@@ -96,18 +108,22 @@ def _pick_source_candidate(
             "is_verified_official": bool(c.get("is_verified_official")),
         }
 
-    # Fallback: query official channels directly via scout_mod
-    channels = (preset or {}).get("official_channels") if preset else getattr(scout_mod, "OFFICIAL_YOUTUBE_CHANNELS", [])
+    # Fallback: query official channels directly via scout_mod, sorted by recommended_creators_priority
+    channels = list((preset or {}).get("official_channels") if preset else getattr(scout_mod, "OFFICIAL_YOUTUBE_CHANNELS", []))
+    channels.sort(key=lambda ch: priority_rank.get((ch.get("creator") or "").lower(), 999))
     used_raw, _ = (
         scout_mod.load_used_segments_and_history()
         if hasattr(scout_mod, "load_used_segments_and_history")
         else scout_mod.load_posted_ids_and_history()
     )
-    for ch in channels or []:
+    for ch in channels:
         cname = ch.get("creator", "")
-        if pref and pref not in cname.lower():
+        cname_low = cname.lower()
+        if pref and pref not in cname_low:
             continue
-        if not pref and eligible and cname.lower() not in eligible:
+        if not pref and core_set and cname_low not in core_set:
+            continue
+        if not pref and eligible and cname_low not in eligible:
             continue
         feed = (ch.get("feeds") or [""])[0]
         if not feed:
@@ -130,6 +146,16 @@ def _pick_source_candidate(
                 "is_verified_official": True,
             }
     return None
+
+
+_SPONSOR_RE = re.compile(
+    r"\b(sponsor(?:ed)?|brought to you by|use code|promo code|discount code|percent off|ag1|athletic greens|betterhelp|squarespace|shopify|nordvpn|expressvpn|mint mobile|hellofresh|function health)\b",
+    re.I,
+)
+
+
+def _looks_like_sponsor(text: str) -> bool:
+    return bool(_SPONSOR_RE.search(text or ""))
 
 
 def _whisper_segments_to_json3(segments: list[dict]) -> dict:
@@ -236,6 +262,7 @@ def run_pipeline(
     creator: str = "",
     topic: str = "",
     target_dur: float = 0.0,
+    start_sec_override: float = -1.0,
     execute_render: bool = False,
     auto_queue: bool = False,
     trim_dead_air: bool = True,
@@ -476,8 +503,18 @@ def run_pipeline(
         }
 
     best = rerank_res.get("selected") or top_hls[0]
+    if start_sec_override >= 0:
+        best = {
+            **best,
+            "start_sec": round(float(start_sec_override), 2),
+            "end_sec": round(float(start_sec_override) + float(chosen_dur), 2),
+            "duration_sec": float(chosen_dur),
+            "signals_matched": list(best.get("signals_matched") or []) + (
+                [] if "host_agent_pinned" in (best.get("signals_matched") or []) else ["host_agent_pinned"]
+            ),
+        }
     clip_start = max(0, int(best["start_sec"]))
-    clip_dur = max(10.0, min(40.0, float(best.get("duration_sec") or chosen_dur)))
+    clip_dur = max(10.0, min(60.0 if start_sec_override >= 0 or "host_agent_pinned" in (best.get("signals_matched") or []) else 40.0, float(best.get("duration_sec") or chosen_dur)))
     hook1 = rerank_res.get("suggested_hook1") or _suggest_hook1(best.get("snippet", ""), title_hint)
     yt_suggested = rerank_res.get("suggested_title") or f"{hook1.title()} ({creator}) #shorts"
 
@@ -705,6 +742,7 @@ def run_pipeline(
                 and float(aud0.get("peak_spike_vs_median_db") or 0.0) >= 4.0
                 and abs(cand_rel - rel_start) <= 8.0
                 and "audio" not in best.get("signals_matched", [])
+                and "host_agent_pinned" not in best.get("signals_matched", [])
             ):
                 best.setdefault("signals_matched", []).append("audio")
                 rel_start = cand_rel
@@ -852,6 +890,9 @@ def run_pipeline(
             "retention_score": rerank_res.get("retention_score"),
             "sharing_score": rerank_res.get("sharing_score"),
             "semantic_score": best.get("semantic_score"),
+            "paid_product_placement": _looks_like_sponsor(
+                f"{title_hint} {best.get('snippet', '')} {copy_pkg.get('youtube_description', '')}"
+            ),
             "thumbnail_path": str(thumb_jpg) if thumb_jpg.exists() else "",
         }
         items.append(entry)
@@ -904,6 +945,7 @@ def main() -> int:
     ap.add_argument("--creator", default="", help="Creator name / crop profile key")
     ap.add_argument("--topic", default="", help="Game or topic label")
     ap.add_argument("--dur", type=float, default=0.0, help="Target clip length override (sec)")
+    ap.add_argument("--start", type=float, default=-1.0, help="Explicit start_sec override (pin exact segment timestamp)")
     ap.add_argument("--render", action="store_true", help="Download trimmed window + render 1080x1920 MP4 & thumbnail")
     ap.add_argument("--queue", action="store_true", help="Also append rendered clip to queue.json (implies --render)")
     ap.add_argument("--no-trim-dead-air", action="store_true", help="Disable FFmpeg dead-air jump cuts")
@@ -924,6 +966,7 @@ def main() -> int:
         creator=args.creator,
         topic=args.topic,
         target_dur=args.dur,
+        start_sec_override=args.start,
         execute_render=execute,
         auto_queue=args.queue,
         trim_dead_air=not args.no_trim_dead_air,
