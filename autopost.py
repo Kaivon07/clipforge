@@ -768,6 +768,41 @@ def append_history(entry: dict) -> None:
     _atomic_write_json(hist_path, hist)
 
 
+def cleanup_posted_media(item: dict, video_path: Path) -> list[str]:
+    """Delete local clip/thumbnail/verify artifacts inside clips/ after post_history.json records the upload."""
+    if not _parse_bool_flag(os.getenv("CLIPFORGE_CLEANUP_POSTED_MEDIA", "true"), default=True):
+        return []
+    import shutil
+    removed: list[str] = []
+    clips_root = (BASE_DIR / "clips").resolve()
+    vdir = clips_root / "_verify"
+
+    def _rm_if_in_clips(p: Path) -> None:
+        try:
+            rp = p.resolve()
+            if not rp.is_relative_to(clips_root) or rp == clips_root or rp == vdir:
+                return
+            if rp.is_file():
+                rp.unlink()
+                removed.append(rp.name)
+            elif rp.is_dir():
+                shutil.rmtree(rp)
+                removed.append(rp.name + "/")
+        except Exception:
+            pass
+
+    _rm_if_in_clips(video_path)
+    thumb_raw = str(item.get("thumbnail_path") or "").strip()
+    if thumb_raw:
+        tp = Path(thumb_raw)
+        _rm_if_in_clips((BASE_DIR / tp) if not tp.is_absolute() else tp)
+    stem = video_path.stem.strip()
+    if stem and vdir.is_dir():
+        for cand in vdir.glob(f"{stem}*"):
+            _rm_if_in_clips(cand)
+    return removed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ClipForge Auto-Poster (YouTube Shorts & Instagram Reels).")
     ap.add_argument("--check", action="store_true", help="Check configured local credentials")
@@ -923,6 +958,9 @@ def main() -> int:
                 item["posted_at"] = results["timestamp"]
                 _atomic_write_json(queue_path, items)
                 append_history(results)
+                removed = cleanup_posted_media(item, video_path)
+                if removed:
+                    print(f"[Cleanup] Removed posted local artifacts: {', '.join(removed)}")
                 return 0
 
             if errors:

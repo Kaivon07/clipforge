@@ -1509,6 +1509,37 @@ class ClipForgeTests(unittest.TestCase):
         self.assertEqual(s_t, 10.3)
         self.assertEqual(e_t, 30.1)
 
+    def test_cleanup_posted_media_confined_to_clips_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            clips = td / "clips"
+            vdir = clips / "_verify" / "my_clip_frames"
+            vdir.mkdir(parents=True)
+            mp4 = clips / "my_clip.mp4"
+            thumb = clips / "my_clip_thumb.jpg"
+            outside = td / "keep_me.mp4"
+            mp4.write_bytes(b"mp4")
+            thumb.write_bytes(b"jpg")
+            (vdir / "my_clip_sheet.jpg").write_bytes(b"sheet")
+            outside.write_bytes(b"safe")
+
+            orig_ap = autopost.BASE_DIR
+            autopost.BASE_DIR = td
+            try:
+                with patch.dict(os.environ, {"CLIPFORGE_CLEANUP_POSTED_MEDIA": "false"}, clear=False):
+                    self.assertEqual(autopost.cleanup_posted_media({"thumbnail_path": str(thumb)}, mp4), [])
+                self.assertTrue(mp4.exists())
+
+                with patch.dict(os.environ, {"CLIPFORGE_CLEANUP_POSTED_MEDIA": "true"}, clear=False):
+                    removed = autopost.cleanup_posted_media({"thumbnail_path": str(outside)}, mp4)
+                self.assertIn("my_clip.mp4", removed)
+                self.assertIn("my_clip_frames/", removed)
+                self.assertFalse(mp4.exists())
+                self.assertFalse(vdir.exists())
+                self.assertTrue(outside.exists())  # refused deletion outside clips/
+            finally:
+                autopost.BASE_DIR = orig_ap
+
 
 if __name__ == "__main__":
     unittest.main()
