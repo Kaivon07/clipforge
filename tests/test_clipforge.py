@@ -1403,6 +1403,38 @@ class ClipForgeTests(unittest.TestCase):
         self.assertAlmostEqual(words[0][0], 1.0, places=2)
         self.assertAlmostEqual(words[1][0], 1.5, places=2)
 
+    def test_expand_sub_lang_attempts_and_single_track_en_orig_fallback(self) -> None:
+        self.assertEqual(scout_trends._expand_sub_lang_attempts("en"), ["en-orig", "en"])
+        self.assertEqual(scout_trends._expand_sub_lang_attempts("hi,en"), ["hi", "en-orig", "en"])
+        self.assertEqual(scout_trends._expand_sub_lang_attempts("en-orig,en"), ["en-orig", "en"])
+
+        # Local find_multi_signal_highlights tries 'en-orig' alone first (never 'en-orig,en') and falls back to 'en' only if missing
+        seen_sub_flags: list[str] = []
+
+        def fake_ytdlp_run(cmd, **_kw):
+            flag = cmd[cmd.index("--sub-langs") + 1]
+            seen_sub_flags.append(flag)
+            self.assertNotIn("en-orig,en", flag)
+            out_prefix = cmd[cmd.index("-o") + 1]
+            if flag.startswith("en-orig"):
+                return type("P", (), {"returncode": 1, "stdout": json.dumps({"title": "Ep", "channel": "CW", "duration": 1800, "heatmap": [{"start_time": 60, "end_time": 90, "value": 0.9}]}), "stderr": "no en-orig"})()
+            Path(f"{out_prefix}.en.json3").write_text(json.dumps({"events": [{"tStartMs": 61000, "segs": [{"utf8": "great"}]}]}), encoding="utf-8")
+            return type("P", (), {"returncode": 0, "stdout": json.dumps({"title": "Ep", "channel": "CW", "duration": 1800, "heatmap": [{"start_time": 60, "end_time": 90, "value": 0.9}]}), "stderr": ""})()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_st = scout_trends.BASE_DIR
+            scout_trends.BASE_DIR = Path(tmp)
+            try:
+                with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+                     patch.object(scout_trends.subprocess, "run", side_effect=fake_ytdlp_run):
+                    res = scout_trends.find_multi_signal_highlights("https://www.youtube.com/watch?v=bm6toRsbFfc", {}, {"niche": "podcast"})
+                self.assertEqual(seen_sub_flags, ["en-orig,live_chat", "en"])
+                self.assertNotIn("error", res)
+                self.assertNotIn("subtitle_warning", res)
+                self.assertTrue(res.get("cached_sub_path") and Path(res["cached_sub_path"]).is_file())
+            finally:
+                scout_trends.BASE_DIR = orig_st
+
 
 if __name__ == "__main__":
     unittest.main()

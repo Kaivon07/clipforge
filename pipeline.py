@@ -536,27 +536,31 @@ def run_pipeline(
     has_cached_sub = bool(cached_sub is not None and cached_sub.is_file() and cached_sub.stat().st_size > 2)
     worker_assets_dir = "/tmp/clipforge_assets"
     worker_subs_json = ""
+    lang_attempts = (
+        scout_trends._expand_sub_lang_attempts(lang_arg)
+        if hasattr(scout_trends, "_expand_sub_lang_attempts")
+        else (["en-orig", "en"] if lang_arg.strip().lower() == "en" else [lang_arg])
+    )
     if use_worker:
         c_raw_base = f"{worker_assets_dir}/src_{slug}_{stamp}"
         try:
             subprocess.run(["docker", "exec", worker_container, "mkdir", "-p", worker_assets_dir], check=True, timeout=30)
-            dl_sub_args = [] if (has_cached_sub or ms.get("subtitle_fallback_needed")) else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
+            worker_yt_sh = (
+                'case ":$PATH:" in *:/root/.deno/bin:*) ;; *) export PATH="/root/.deno/bin:$PATH" ;; esac; '
+                'if [ -d /tmp/ytpkg/yt_dlp ]; then PYTHONPATH=/tmp/ytpkg exec python3 -m yt_dlp "$@"; '
+                'elif command -v yt-dlp >/dev/null 2>&1; then exec yt-dlp "$@"; '
+                'elif [ -x .venv/bin/yt-dlp ]; then exec .venv/bin/yt-dlp "$@"; '
+                'else exec python3 -m yt_dlp "$@"; fi'
+            )
             subprocess.run(
                 [
                     "docker", "exec", worker_container,
-                    "sh", "-c",
-                    'case ":$PATH:" in *:/root/.deno/bin:*) ;; *) export PATH="/root/.deno/bin:$PATH" ;; esac; '
-                    'if [ -d /tmp/ytpkg/yt_dlp ]; then PYTHONPATH=/tmp/ytpkg exec python3 -m yt_dlp "$@"; '
-                    'elif command -v yt-dlp >/dev/null 2>&1; then exec yt-dlp "$@"; '
-                    'elif [ -x .venv/bin/yt-dlp ]; then exec .venv/bin/yt-dlp "$@"; '
-                    'else exec python3 -m yt_dlp "$@"; fi',
-                    "_",
+                    "sh", "-c", worker_yt_sh, "_",
                     "--no-playlist",
                     "--download-sections", f"*{sec_s}-{sec_e}",
                     "--force-keyframes-at-cuts",
                     "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
                     "--merge-output-format", "mp4",
-                    *dl_sub_args,
                     "-o", f"{c_raw_base}.%(ext)s",
                     "--",
                     video_url,
@@ -564,6 +568,31 @@ def run_pipeline(
                 check=True,
                 timeout=240,
             )
+            if not has_cached_sub and not ms.get("subtitle_fallback_needed"):
+                # Fetch subtitles one track at a time (prefer en-orig before en) so a 429 on 'en' never aborts download.
+                for trk in lang_attempts:
+                    subprocess.run(
+                        [
+                            "docker", "exec", worker_container,
+                            "sh", "-c", worker_yt_sh, "_",
+                            "--no-playlist", "--skip-download",
+                            "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", trk,
+                            "-o", c_raw_base, "--", video_url,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=60,
+                    )
+                    chk = subprocess.run(
+                        ["docker", "exec", worker_container, "python3", "-c", "import glob,json,sys; print(json.dumps(sorted(glob.glob(sys.argv[1]+'.*.json3'))))", c_raw_base],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    try:
+                        found_subs = json.loads(chk.stdout or "[]")
+                    except Exception:
+                        found_subs = []
+                    if found_subs:
+                        break
             ls_py = (
                 "import glob, json, sys; "
                 "base = sys.argv[1]; "
@@ -596,7 +625,6 @@ def run_pipeline(
     else:
         ytdlp_bin = shutil.which("yt-dlp")
         base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
-        dl_sub_args = [] if (has_cached_sub or ms.get("subtitle_fallback_needed")) else ["--write-auto-subs", "--sub-format", "json3", "--sub-langs", lang_arg]
         try:
             subprocess.run(
                 [
@@ -606,7 +634,6 @@ def run_pipeline(
                     "--force-keyframes-at-cuts",
                     "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
                     "--merge-output-format", "mp4",
-                    *dl_sub_args,
                     "-o", f"{raw_base}.%(ext)s",
                     "--",
                     video_url,
@@ -616,6 +643,22 @@ def run_pipeline(
             )
         except (subprocess.SubprocessError, OSError) as exc:
             return {"ok": False, "error": f"yt-dlp download failed: {exc}", "video_url": video_url, "creator": creator}
+
+        if not has_cached_sub and not ms.get("subtitle_fallback_needed"):
+            for trk in lang_attempts:
+                subprocess.run(
+                    [
+                        *base_cmd,
+                        "--no-playlist", "--skip-download",
+                        "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", trk,
+                        "-o", str(raw_base), "--", video_url,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                )
+                if list(assets_dir.glob(f"src_{slug}_{stamp}.*.json3")):
+                    break
 
         raw_mp4 = Path(f"{raw_base}.mp4")
         if not raw_mp4.exists():
