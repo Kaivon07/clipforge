@@ -290,6 +290,21 @@ def fuse_highlight_signals(
     return clusters[:8]
 
 
+def classify_hook_style(hook1: str, fallback_title: str = "") -> str:
+    """Classify a clip's opening hook into the analytics hook-style bucket."""
+    h1 = (hook1 or "").strip()
+    if not h1:
+        return "no_hook_text"
+    probe_t = h1 or (fallback_title or "").strip()
+    if "?" in probe_t:
+        return "question_hook"
+    if re.search(r"\d", probe_t):
+        return "number_or_stat_hook"
+    if "!" in probe_t or any(len(tok) >= 3 and tok.isupper() and tok.isalpha() for tok in h1.split()):
+        return "exclamation_or_caps_hook"
+    return "statement_hook"
+
+
 def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic") -> dict:
     """Compare hook styles, games/topics, and YouTube vs Instagram split lift."""
     hook_groups: dict[str, list[dict]] = {
@@ -308,17 +323,7 @@ def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic
     for m in matched_clips:
         h1 = (m.get("hook1") or "").strip()
         yt_t = (m.get("yt_title") or "").strip()
-        probe_t = h1 or yt_t
-        if not h1:
-            hook_groups["no_hook_text"].append(m)
-        elif "?" in probe_t:
-            hook_groups["question_hook"].append(m)
-        elif re.search(r"\d", probe_t):
-            hook_groups["number_or_stat_hook"].append(m)
-        elif "!" in probe_t or any(len(tok) >= 3 and tok.isupper() and tok.isalpha() for tok in h1.split()):
-            hook_groups["exclamation_or_caps_hook"].append(m)
-        else:
-            hook_groups["statement_hook"].append(m)
+        hook_groups[classify_hook_style(h1, yt_t)].append(m)
 
         t_name = (m.get(topic_field) or "General").strip() or "General"
         topic_split[t_name].append(m)

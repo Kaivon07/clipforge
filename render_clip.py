@@ -604,6 +604,7 @@ def main() -> None:
 
     print(json.dumps({
         "out": str(out_path),
+        "mode": args.mode,
         "thumbnail": thumb_path,
         "target_fps": target_fps,
         "final_duration_sec": final_dur,

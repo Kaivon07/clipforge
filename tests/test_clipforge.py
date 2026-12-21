@@ -1607,6 +1607,78 @@ class ClipForgeTests(unittest.TestCase):
             finally:
                 pipeline.BASE_DIR = orig_p
 
+    def test_ollama_errors_keep_alive_hook_style_render_mode_and_ig_copy_prompt(self) -> None:
+        import highlights
+        import reranker
+
+        # 1. _call_ollama defaults to keep_alive="2m" & timeout=90, and honors env overrides
+        seen_calls: list[dict] = []
+
+        def fake_post(url, json=None, timeout=None, **kwargs):
+            seen_calls.append({"url": url, "json": json, "timeout": timeout})
+            return type("R", (), {
+                "status_code": 200,
+                "raise_for_status": lambda self: None,
+                "json": lambda self: {"message": {"content": '{"verdict": "approve"}'}},
+            })()
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLIPFORGE_OLLAMA_KEEP_ALIVE", None)
+            os.environ.pop("CLIPFORGE_OLLAMA_TIMEOUT", None)
+            with patch.object(reranker.requests, "post", side_effect=fake_post):
+                reranker._call_ollama("http://127.0.0.1:11434", "qwen3.5:4b", "test")
+        self.assertEqual(seen_calls[-1]["json"]["keep_alive"], "2m")
+        self.assertEqual(seen_calls[-1]["timeout"], 90)
+
+        with patch.dict(os.environ, {"CLIPFORGE_OLLAMA_KEEP_ALIVE": "0", "CLIPFORGE_OLLAMA_TIMEOUT": "120"}, clear=False):
+            with patch.object(reranker.requests, "post", side_effect=fake_post):
+                reranker._call_ollama("http://127.0.0.1:11434", "qwen3.5:4b", "test")
+        self.assertEqual(seen_calls[-1]["json"]["keep_alive"], 0)
+        self.assertEqual(seen_calls[-1]["timeout"], 120)
+
+        # 2. _call_llm_json surfaces real Ollama timeout/error instead of saying "No local model server active"
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "auto", "CLIPFORGE_LLM_API_KEY": "", "OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "ANTHROPIC_API_KEY": ""}, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen3.5:4b"]}]), \
+             patch.object(reranker, "_call_ollama", side_effect=TimeoutError("read timed out after 90s")), \
+             patch.object(reranker, "_call_agent_cli", return_value=({}, {"enabled": False})):
+            parsed, meta = reranker._call_llm_json("prompt")
+        self.assertEqual(parsed, {})
+        self.assertTrue(meta.get("needs_agent_rerank"))
+        self.assertIn("read timed out after 90s", meta.get("reason", ""))
+        self.assertTrue(meta.get("provider_errors"))
+
+        # 3. highlights.classify_hook_style covers all 5 buckets
+        self.assertEqual(highlights.classify_hook_style(""), "no_hook_text")
+        self.assertEqual(highlights.classify_hook_style("WHY DID HE DO THAT?"), "question_hook")
+        self.assertEqual(highlights.classify_hook_style("3 RULES FOR LIFE"), "number_or_stat_hook")
+        self.assertEqual(highlights.classify_hook_style("INSANE CLUTCH"), "exclamation_or_caps_hook")
+        self.assertEqual(highlights.classify_hook_style("Calm quiet play"), "statement_hook")
+
+        # 4. render_clip.py outputs "mode": args.mode
+        rc_src = (ROOT / "render_clip.py").read_text(encoding="utf-8")
+        self.assertIn('"mode": args.mode', rc_src)
+
+        # 5. generate_post_copy prompt enforces DM-share CTA + 3-5 niche hashtags & surfaces errors
+        seen_prompt = {"p": ""}
+
+        def fake_copy_ollama(base_url, model, prompt, images_b64=None):
+            seen_prompt["p"] = prompt
+            raise TimeoutError("cold load timeout")
+
+        with patch.object(reranker, "discover_local_models", return_value=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen3.5:4b"]}]), \
+             patch.object(reranker, "_call_ollama", side_effect=fake_copy_ollama):
+            fb = reranker.generate_post_copy(
+                creator="Kai Cenat", niche="gaming", hook1="INSANE MOMENT", youtube_title="T", snippet="s",
+                source_url="https://youtu.be/abc12345678", topic="GTA 6",
+            )
+        self.assertIn("DM-share CTA", seen_prompt["p"])
+        self.assertIn("3-5 specific", seen_prompt["p"])
+        self.assertIn("Send this to your duo", fb["instagram_caption"])
+        self.assertIn("#kaicenat", fb["instagram_caption"])
+        self.assertIn("#gta6", fb["instagram_caption"])
+        self.assertTrue(fb.get("local_llm_errors"))
+        self.assertIn("cold load timeout", fb["local_llm_errors"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
