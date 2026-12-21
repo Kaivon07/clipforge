@@ -1540,6 +1540,73 @@ class ClipForgeTests(unittest.TestCase):
             finally:
                 autopost.BASE_DIR = orig_ap
 
+    def test_whisper_fallback_uses_zero_subs_offset(self) -> None:
+        import subprocess
+        import pipeline
+        import reranker
+        import scout_trends
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            orig_p = pipeline.BASE_DIR
+            pipeline.BASE_DIR = td
+            seen_render_cmds: list[list[str]] = []
+
+            def fake_run(cmd, *args, **kwargs):
+                c = [str(x) for x in cmd]
+                if "render_clip.py" in " ".join(c) or ("clipforge.py" in " ".join(c) and "render" in c):
+                    seen_render_cmds.append(c)
+                    return subprocess.CompletedProcess(c, 0, stdout=json.dumps({"out": str(td / "out.mp4"), "mode": "test"}), stderr="")
+                if "yt_dlp" in " ".join(c) or "yt-dlp" in c[0]:
+                    if "--download-sections" in c:
+                        out_arg = c[c.index("-o") + 1]
+                        mp4_path = Path(out_arg.replace("%(ext)s", "mp4"))
+                        mp4_path.parent.mkdir(parents=True, exist_ok=True)
+                        mp4_path.write_bytes(b"mp4")
+                    return subprocess.CompletedProcess(c, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(c, 0, stdout="{}", stderr="")
+
+            def fake_whisper(media_path, out_json3, **kwargs):
+                out_json3.parent.mkdir(parents=True, exist_ok=True)
+                out_json3.write_text(json.dumps({"events": [{"tStartMs": 0, "dDurationMs": 500, "segs": [{"utf8": "hi"}]}]}), encoding="utf-8")
+                return True, "host_whisper:base.en"
+
+            ms_payload = {
+                "title": "Test Video",
+                "channel": "Jynxzi",
+                "channel_id": "UC1",
+                "duration": 600,
+                "subtitle_fallback_needed": True,
+                "fused_highlights": [{"start_sec": 120, "end_sec": 145, "score": 90.0, "signals_matched": ["heatmap"], "snippet": "hello world"}],
+            }
+            try:
+                with patch.object(pipeline, "_should_use_worker", return_value=(False, "")), \
+                     patch.object(pipeline, "_transcribe_whisper_to_json3", side_effect=fake_whisper), \
+                     patch.object(pipeline.subprocess, "run", side_effect=fake_run), \
+                     patch.object(scout_trends, "load_preset", return_value={"niche": "gaming", "official_channels": [{"creator": "Jynxzi", "channel_id": "UC1"}]}), \
+                     patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
+                     patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"target_duration_sec": "25"}}), \
+                     patch.object(scout_trends, "find_multi_signal_highlights", return_value=ms_payload), \
+                     patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
+                     patch.object(reranker, "check_rendered_keyframes_vision", return_value={"checked": False}), \
+                     patch("discovery.run_discovery_cycle", return_value={"youtube": {"candidates": []}}):
+                    res = pipeline.run_pipeline(
+                        video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                        creator="Jynxzi",
+                        execute_render=True,
+                        skip_rerank=True,
+                        allow_unverified=True,
+                        probe_multimodal=False,
+                    )
+                self.assertTrue(res.get("ok"), res)
+                self.assertEqual(res.get("whisper_fallback"), "host_whisper:base.en")
+                self.assertEqual(len(seen_render_cmds), 1)
+                rc = seen_render_cmds[0]
+                self.assertIn("--subs-offset", rc)
+                self.assertEqual(rc[rc.index("--subs-offset") + 1], "0.0")
+            finally:
+                pipeline.BASE_DIR = orig_p
+
 
 if __name__ == "__main__":
     unittest.main()

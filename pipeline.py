@@ -215,8 +215,9 @@ def _transcribe_whisper_to_json3(
                 f"r = m.transcribe(sys.argv[1], {lang_kw}word_timestamps=True, fp16=False)\n"
                 "print(json.dumps({'ok': True, 'segments': r.get('segments') or []}))\n"
             )
+            w_sh = 'if [ -x .venv/bin/python ]; then exec .venv/bin/python -c "$1" "$2" "$3"; else exec python3 -c "$1" "$2" "$3"; fi'
             proc = subprocess.run(
-                ["docker", "exec", worker_container, "python3", "-c", w_py, str(media_path), model],
+                ["docker", "exec", worker_container, "sh", "-c", w_sh, "_", w_py, str(media_path), model],
                 capture_output=True, text=True, timeout=300,
             )
             if proc.returncode != 0 or not (proc.stdout or "").strip():
@@ -573,6 +574,7 @@ def run_pipeline(
     has_cached_sub = bool(cached_sub is not None and cached_sub.is_file() and cached_sub.stat().st_size > 2)
     worker_assets_dir = "/tmp/clipforge_assets"
     worker_subs_json = ""
+    subs_offset_val = float(sec_s)
     lang_attempts = (
         scout_trends._expand_sub_lang_attempts(lang_arg)
         if hasattr(scout_trends, "_expand_sub_lang_attempts")
@@ -722,12 +724,14 @@ def run_pipeline(
         if w_ok:
             worker_subs_json = c_whisper_out
             subs_json = Path(c_whisper_out)
+            subs_offset_val = 0.0  # Whisper transcribes the trimmed MP4 starting at 0.0s, not sec_s
     elif not use_worker and not subs_json.exists():
         w_path = Path(f"{raw_base}.whisper.json3")
         w_ok, w_info = _transcribe_whisper_to_json3(raw_mp4, w_path, use_worker=False, lang_arg=lang_arg)
         plan["whisper_fallback"] = w_info
         if w_ok:
             subs_json = w_path
+            subs_offset_val = 0.0  # Whisper transcribes the trimmed MP4 starting at 0.0s, not sec_s
 
     rel_start = float(clip_start - sec_s)
     try:
@@ -783,7 +787,7 @@ def run_pipeline(
         if trim_dead_air:
             render_cmd.append("--trim-dead-air")
         if worker_subs_json:
-            render_cmd.extend(["--subs-json", worker_subs_json, "--subs-offset", str(sec_s)])
+            render_cmd.extend(["--subs-json", worker_subs_json, "--subs-offset", str(subs_offset_val)])
         proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
         plan["render_result"] = json.loads(proc.stdout or "{}")
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -820,7 +824,7 @@ def run_pipeline(
         if trim_dead_air:
             render_cmd.append("--trim-dead-air")
         if subs_json.exists():
-            render_cmd.extend(["--subs-json", str(subs_json), "--subs-offset", str(sec_s)])
+            render_cmd.extend(["--subs-json", str(subs_json), "--subs-offset", str(subs_offset_val)])
 
         proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
         plan["render_result"] = json.loads(proc.stdout or "{}")
