@@ -73,16 +73,17 @@ def detect_keep_segments(
     src: Path,
     start: float,
     dur: float,
-    noise_db: float = -34.0,
-    min_silence: float = 0.65,
+    noise_db: float = -42.0,
+    min_silence: float = 1.4,
 ) -> list[tuple[float, float]]:
-    """Use FFmpeg silencedetect to trim >=0.65s dead-air pockets while keeping word buffers intact."""
+    """Gently trim only long dead-air pockets (>=1.4s at -42dB) while keeping natural speech rhythm intact."""
     end = start + dur
     try:
         proc = subprocess.run(
             [
-                "ffmpeg", "-hide_banner", "-i", str(src),
+                "ffmpeg", "-hide_banner",
                 "-ss", f"{start:.3f}", "-t", f"{dur:.3f}",
+                "-i", str(src),
                 "-af", f"silencedetect=noise={noise_db:.1f}dB:d={min_silence:.2f}",
                 "-f", "null", "-",
             ],
@@ -101,9 +102,9 @@ def detect_keep_segments(
             cur_s = float(m_s.group(1))
         m_e = re.search(r"silence_end:\s*([\d.]+)", line)
         if m_e and cur_s is not None:
-            sil_s = start + max(0.0, cur_s + 0.12)
-            sil_e = start + min(dur, float(m_e.group(1)) - 0.12)
-            if sil_e - sil_s >= 0.45:
+            sil_s = start + max(0.0, cur_s + 0.25)
+            sil_e = start + min(dur, float(m_e.group(1)) - 0.25)
+            if sil_e - sil_s >= 0.85:
                 silences.append((sil_s, sil_e))
             cur_s = None
 
@@ -113,14 +114,14 @@ def detect_keep_segments(
     keeps: list[tuple[float, float]] = []
     cursor = start
     for s_beg, s_end in silences:
-        if s_beg > cursor + 0.35:
+        if s_beg > cursor + 1.0:
             keeps.append((round(cursor, 3), round(s_beg, 3)))
         cursor = max(cursor, s_end)
-    if end > cursor + 0.35:
+    if end > cursor + 1.0:
         keeps.append((round(cursor, 3), round(end, 3)))
 
     active_total = sum(e - s for s, e in keeps)
-    if not keeps or active_total < 8.0 or (dur - active_total) < 0.8:
+    if not keeps or active_total < 8.0 or (dur - active_total) < 1.2:
         return [(start, end)]
     return keeps
 
@@ -519,18 +520,37 @@ def main() -> None:
             if source_has_audio
             else f"{a_lbl}aresample=async=1:first_pts=0[a]"
         )
+        reframe_info: dict = {}
         if args.mode == "blur_card":
             fg_h = 1140
-            y_pos = (1920 - fg_h) // 2 - 40
-            fc = (
-                f"{trim_pre}"
-                f"{v_lbl}{args.crop},split=2[bg][fg];"
-                f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
-                f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
-                f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{fg_h},setsar=1[fg2];"
-                f"[bg2][fg2]overlay=0:{y_pos},ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
-                f"{audio_tail}"
-            )
+            ass_expr = f"ass={esc_ass}:fontsdir={esc_fonts}"
+            use_smart = False
+            try:
+                import smart_reframe as _sr
+                if len(keep_segments) == 1:
+                    reframe_info = _sr.analyze_shots(src_path, args.start, args.dur, fg_w=1080, fg_h=fg_h)
+                else:
+                    reframe_info = _sr._fallback_wide(0.0, final_dur, "multi_keep_wide_fit")
+                v_chain = _sr.build_blur_card_filtergraph(
+                    reframe_info.get("shots") or [], v_lbl,
+                    args.start, final_dur,
+                    fg_w=1080, fg_h=fg_h, y_offset=-40,
+                    ass_filter=ass_expr,
+                )
+                fc = f"{trim_pre}{v_chain}{audio_tail}"
+                use_smart = True
+            except Exception:
+                use_smart = False
+            if not use_smart:
+                fc = (
+                    f"{trim_pre}"
+                    f"{v_lbl}split=2[bg][fg];"
+                    f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
+                    f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
+                    f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fg2];"
+                    f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2-40,{ass_expr},setsar=1,format=yuv420p[v];"
+                    f"{audio_tail}"
+                )
         else:
             if not args.cam_crop:
                 raise ValueError("--cam-crop is required for split_cam mode")
@@ -568,26 +588,28 @@ def main() -> None:
     ], text=True))
 
     frames = []
-    for i, t in enumerate([0.8, final_dur * 0.50, max(0.8, final_dur - 0.8)], 1):
+    sample_ts = [round(max(0.2, min(final_dur - 0.25, final_dur * (0.05 + 0.90 * i / 8.0))), 2) for i in range(9)]
+    for i, t in enumerate(sample_ts, 1):
         jpg = vdir / f"{out_path.stem}_f{i}.jpg"
         run(["ffmpeg", "-y", "-threads", "1", "-ss", f"{t:.2f}", "-i", str(out_path), "-frames:v", "1", "-q:v", "3", str(jpg)])
         frames.append(str(jpg))
 
     contact_sheet = ""
-    if len(frames) == 3:
+    if len(frames) == 9:
         sheet = vdir / f"{out_path.stem}_sheet.jpg"
         try:
+            in_args: list[str] = []
+            for fp in frames:
+                in_args.extend(["-i", fp])
+            sc_parts = ";".join(f"[{i}:v]scale=280:-2[t{i}]" for i in range(9))
+            tile_in = "".join(f"[t{i}]" for i in range(9))
+            fc_sheet = f"{sc_parts};{tile_in}xstack=inputs=9:layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0|0_h0+h3|w0_h0+h3|w0+w1_h0+h3"
             subprocess.run(
-                [
-                    "ffmpeg", "-y", "-threads", "1",
-                    "-i", frames[0], "-i", frames[1], "-i", frames[2],
-                    "-filter_complex", "[0:v]scale=240:-2[a];[1:v]scale=240:-2[b];[2:v]scale=240:-2[c];[a][b][c]hstack=inputs=3",
-                    "-frames:v", "1", "-q:v", "4", str(sheet),
-                ],
+                ["ffmpeg", "-y", "-threads", "1", *in_args, "-filter_complex", fc_sheet, "-frames:v", "1", "-q:v", "4", str(sheet)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
-                timeout=20,
+                timeout=30,
             )
             if sheet.is_file() and sheet.stat().st_size > 0:
                 contact_sheet = str(sheet)
@@ -605,6 +627,8 @@ def main() -> None:
     print(json.dumps({
         "out": str(out_path),
         "mode": args.mode,
+        "reframe": reframe_info.get("mode", args.mode),
+        "reframe_shots": len(reframe_info.get("shots") or []) if reframe_info else 1,
         "thumbnail": thumb_path,
         "target_fps": target_fps,
         "final_duration_sec": final_dur,

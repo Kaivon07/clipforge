@@ -1094,14 +1094,14 @@ def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:
 
     is_sheet = len(readable) == 1 and readable[0].name.endswith("_sheet.jpg")
     intro = (
-        "Inspect this 3-panel horizontal contact sheet showing Start (left), Middle (center), and End (right) of a vertical 9:16 video. "
+        "Inspect this 3x3 contact sheet (9 evenly spaced frames across the full duration, top-left to bottom-right) of a vertical 9:16 video. "
         if is_sheet
-        else "Inspect these 3 vertical 9:16 video frames (Start, Middle, End). "
+        else "Inspect these vertical 9:16 video frames across the clip duration. "
     )
     prompt = (
         intro
         + "Check if: (1) there are duplicate overlapping facecams, (2) solid black bars or cropped captions, "
-        "(3) blank pause screen/stream starting soon screen. "
+        "(3) blank pause screen/stream starting soon screen, or (4) sliced faces / empty wall with missing speakers for multiple frames. "
         'Reply strictly in JSON: {"qa_pass": true|false, "issue": "none or short issue description"}'
     )
     try:

@@ -1201,7 +1201,7 @@ class ClipForgeTests(unittest.TestCase):
         self.assertNotIn("@x", loc["instagram_caption"])
         self.assertIn("clutch", loc["youtube_tags"])
 
-        # 3. check_rendered_keyframes_vision uses 3-panel contact-sheet prompt on *_sheet.jpg
+        # 3. check_rendered_keyframes_vision uses 3x3 contact-sheet prompt on *_sheet.jpg
         with tempfile.TemporaryDirectory() as tmp:
             sheet = Path(tmp) / "clip_sheet.jpg"
             sheet.write_bytes(b"\xff\xd8\xff\xe0sheet")
@@ -1211,7 +1211,7 @@ class ClipForgeTests(unittest.TestCase):
                 vqa = reranker.check_rendered_keyframes_vision([sheet])
             self.assertTrue(vqa["qa_pass"])
             self.assertEqual(v_prompt["n"], 1)
-            self.assertIn("3-panel horizontal contact sheet", v_prompt["p"])
+            self.assertIn("3x3 contact sheet", v_prompt["p"])
 
         # 4. pipeline._format_pipeline_output compact summary keeps errors & handoff while shrinking payload
         hand_str = pipeline._format_pipeline_output(
@@ -1223,7 +1223,7 @@ class ClipForgeTests(unittest.TestCase):
         self.assertTrue(hand_obj["needs_agent_rerank"])
         self.assertEqual(hand_obj["agent_prompt"], "eval")
         self.assertEqual(hand_obj["error"], "awaiting")
-        self.assertIn("hstack=inputs=3", (ROOT / "render_clip.py").read_text(encoding="utf-8"))
+        self.assertIn("xstack=inputs=9", (ROOT / "render_clip.py").read_text(encoding="utf-8"))
         self.assertIn("reranker_calibration", (ROOT / "scout_trends.py").read_text(encoding="utf-8"))
 
     def test_pipeline_docker_worker_error_and_creator_lane(self) -> None:
@@ -1706,6 +1706,62 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("#podcastclips", pod["instagram_caption"])
         self.assertIn("#melrobbins", pod["instagram_caption"])
         self.assertIn("#habits", pod["instagram_caption"])
+
+    def test_smart_reframe_wide_fit_face_crop_and_defaults(self) -> None:
+        import pipeline
+        import render_clip
+        import scout_trends
+        import smart_reframe
+
+        # 1. Single centered speaker -> face_crop centered horizontally
+        c1 = smart_reframe._classify_shot([[(820, 180, 260, 280)], [(830, 185, 255, 275)]], 1920, 1080)
+        self.assertEqual(c1["layout"], "face_crop")
+        self.assertTrue(c1["crop"].startswith("crop=1022:1080:"))
+
+        # 2. Wide 2-shot (host on left edge, guest on right edge) -> full-width 16:9 wide_fit
+        c2 = smart_reframe._classify_shot([[(120, 200, 180, 200), (1600, 210, 180, 200)]], 1920, 1080)
+        self.assertEqual(c2["layout"], "wide_fit")
+        self.assertEqual(c2["crop"], "")
+
+        # 3. Single speaker drifting across shot -> wide_fit (never slices half a face off)
+        c3 = smart_reframe._classify_shot([[(100, 200, 220, 240)], [(1500, 200, 220, 240)]], 1920, 1080)
+        self.assertEqual(c3["layout"], "wide_fit")
+
+        # 4. Zero faces -> wide_fit (never shows empty wall)
+        c4 = smart_reframe._classify_shot([[], []], 1920, 1080)
+        self.assertEqual(c4["layout"], "wide_fit")
+
+        # 5. Multi-shot blur_card filtergraph uses video-only concat over continuous audio
+        fg = smart_reframe.build_blur_card_filtergraph(
+            [
+                {"start": 0.0, "end": 4.0, "dur": 4.0, "layout": "face_crop", "crop": "crop=1022:1080:400:0"},
+                {"start": 4.0, "end": 10.0, "dur": 6.0, "layout": "wide_fit", "crop": ""},
+            ],
+            "[vbase]", 0.0, 10.0, ass_filter="ass=/tmp/a.ass",
+        )
+        self.assertIn("concat=n=2:v=1:a=0", fg)
+        self.assertIn("force_original_aspect_ratio=decrease", fg)
+        self.assertIn("crop=1022:1080:400:0", fg)
+
+        # 6. Default pipeline trim_dead_air is False (smooth continuous speech, no abrupt jump-cuts)
+        import inspect
+        self.assertIs(inspect.signature(pipeline.run_pipeline).parameters["trim_dead_air"].default, False)
+
+        # 7. _snap_window_to_pauses can extend past 1.35x to finish a complete sentence cleanly
+        words = [
+            (8.0, "wait"), (10.0, "first."), (10.4, "Here"), (25.0, "still"),
+            (31.0, "going"), (34.0, "done."), (34.3, "Next"),
+        ]
+        s_t, e_t, snapped = scout_trends._snap_window_to_pauses(words, 10.2, 29.0)
+        self.assertTrue(snapped)
+        self.assertEqual(s_t, 10.4)
+        self.assertEqual(e_t, 34.2)
+
+        # 8. render_clip uses 3x3 contact sheet (9 frames) and gentle silencedetect (-ss before -i)
+        rc_src = (ROOT / "render_clip.py").read_text(encoding="utf-8")
+        self.assertIn("xstack=inputs=9", rc_src)
+        self.assertIn('noise_db: float = -42.0', rc_src)
+        self.assertLess(rc_src.index('"-ss", f"{start:.3f}", "-t", f"{dur:.3f}",\n                "-i", str(src)'), len(rc_src))
 
 
 if __name__ == "__main__":

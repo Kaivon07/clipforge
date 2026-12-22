@@ -266,7 +266,7 @@ def run_pipeline(
     start_sec_override: float = -1.0,
     execute_render: bool = False,
     auto_queue: bool = False,
-    trim_dead_air: bool = True,
+    trim_dead_air: bool = False,
     platform_preset: str = "universal",
     sub_lang: str = "",
     allow_unverified: bool = False,
@@ -515,7 +515,7 @@ def run_pipeline(
             ),
         }
     clip_start = max(0, int(best["start_sec"]))
-    clip_dur = max(10.0, min(60.0 if start_sec_override >= 0 or "host_agent_pinned" in (best.get("signals_matched") or []) else 40.0, float(best.get("duration_sec") or chosen_dur)))
+    clip_dur = max(10.0, min(60.0 if start_sec_override >= 0 or "host_agent_pinned" in (best.get("signals_matched") or []) else 50.0, float(best.get("duration_sec") or chosen_dur)))
     hook1 = rerank_res.get("suggested_hook1") or _suggest_hook1(best.get("snippet", ""), title_hint)
     yt_suggested = rerank_res.get("suggested_title") or f"{hook1.title()} ({creator}) #shorts"
 
@@ -762,6 +762,8 @@ def run_pipeline(
         c_thumb_jpg = f"{worker_assets_dir}/{thumb_jpg.name}"
         c_verify_dir = f"/tmp/clipforge_verify/{verify_dir.name}"
         subprocess.run(["docker", "cp", str(PKG_DIR / render_script), f"{worker_container}:{c_render_script}"], check=True, timeout=30)
+        if (PKG_DIR / "smart_reframe.py").is_file():
+            subprocess.run(["docker", "cp", str(PKG_DIR / "smart_reframe.py"), f"{worker_container}:/tmp/smart_reframe.py"], check=True, timeout=30)
         prof_src = (BASE_DIR / "crop_profiles.json") if (BASE_DIR / "crop_profiles.json").is_file() else (PKG_DIR / "crop_profiles.json")
         has_profiles = prof_src.is_file()
         if has_profiles:
@@ -952,7 +954,8 @@ def main() -> int:
     ap.add_argument("--start", type=float, default=-1.0, help="Explicit start_sec override (pin exact segment timestamp)")
     ap.add_argument("--render", action="store_true", help="Download trimmed window + render 1080x1920 MP4 & thumbnail")
     ap.add_argument("--queue", action="store_true", help="Also append rendered clip to queue.json (implies --render)")
-    ap.add_argument("--no-trim-dead-air", action="store_true", help="Disable FFmpeg dead-air jump cuts")
+    ap.add_argument("--trim-dead-air", action="store_true", help="Opt-in gentle trimming of >=1.4s dead-air silence pockets")
+    ap.add_argument("--no-trim-dead-air", action="store_true", help="No-op (dead-air jump cuts are now disabled by default)")
     ap.add_argument("--platform-preset", choices=["universal", "youtube", "instagram"], default="universal")
     ap.add_argument("--sub-lang", default="", help="Subtitle language(s), e.g. en or hi,en")
     ap.add_argument("--allow-unverified", action="store_true", help="Allow newly discovered channels not yet in verified allowlist")
@@ -973,7 +976,7 @@ def main() -> int:
         start_sec_override=args.start,
         execute_render=execute,
         auto_queue=args.queue,
-        trim_dead_air=not args.no_trim_dead_air,
+        trim_dead_air=bool(args.trim_dead_air and not args.no_trim_dead_air),
         platform_preset=args.platform_preset,
         sub_lang=args.sub_lang,
         allow_unverified=args.allow_unverified,

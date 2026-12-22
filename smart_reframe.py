@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""
+Face-aware, camera-cut-aware dynamic vertical reframing for ClipForge blur_card mode.
+
+Uses OpenCV (cv2 + built-in Haar frontal/profile cascades) when available — automatically
+re-invoking .venv/bin/python (e.g. inside supoclip-worker) if system python3 lacks cv2.
+
+Per camera shot:
+  - Single clear face (or tight cluster) that fits safely inside the vertical crop ->
+    rock-steady face-centered crop (1080x1140) over blurred 9:16 background.
+  - Wide 2-shot / spread faces / face drifts near crop edge / no confident face ->
+    full-width 16:9 fit (1080x608 on 1920x1080) over blurred 9:16 background so BOTH
+    speakers (or full scene) stay 100% visible with zero empty wall or sliced faces.
+
+Fallback (no OpenCV or read error): single full-width 16:9 fit over blurred 9:16 bg.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _fallback_wide(start: float, dur: float, reason: str = "fallback") -> dict:
+    return {
+        "mode": "wide_fit",
+        "analyzer": reason,
+        "shots": [
+            {
+                "start": round(float(start), 3),
+                "end": round(float(start + dur), 3),
+                "dur": round(float(dur), 3),
+                "layout": "wide_fit",
+                "crop": "",
+                "faces_seen": 0,
+            }
+        ],
+    }
+
+
+def _dedup_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Merge overlapping frontal/profile face detections on the same person."""
+    kept: list[tuple[int, int, int, int]] = []
+    for x, y, w, h in sorted(boxes, key=lambda b: b[2] * b[3], reverse=True):
+        cx, cy = x + w / 2.0, y + h / 2.0
+        dup = False
+        for kx, ky, kw, kh in kept:
+            kcx, kcy = kx + kw / 2.0, ky + kh / 2.0
+            if abs(cx - kcx) < max(w, kw) * 0.55 and abs(cy - kcy) < max(h, kh) * 0.55:
+                dup = True
+                break
+        if not dup:
+            kept.append((x, y, w, h))
+    return kept
+
+
+def _merge_short_shots(shots: list[dict], min_shot_dur: float = 0.9, max_shots: int = 10) -> list[dict]:
+    if len(shots) <= 1:
+        return shots
+    merged = [dict(s) for s in shots]
+    changed = True
+    while changed and len(merged) > 1:
+        changed = False
+        for i, s in enumerate(merged):
+            if (s["end"] - s["start"]) < min_shot_dur:
+                if i == 0:
+                    merged[1]["start"] = s["start"]
+                    merged[1]["samples"] = s["samples"] + merged[1]["samples"]
+                    merged.pop(0)
+                else:
+                    merged[i - 1]["end"] = s["end"]
+                    merged[i - 1]["samples"] = merged[i - 1]["samples"] + s["samples"]
+                    merged.pop(i)
+                changed = True
+                break
+    while len(merged) > max_shots:
+        idx = min(range(len(merged)), key=lambda i: merged[i]["end"] - merged[i]["start"])
+        if idx == 0:
+            merged[1]["start"] = merged[0]["start"]
+            merged[1]["samples"] = merged[0]["samples"] + merged[1]["samples"]
+            merged.pop(0)
+        else:
+            merged[idx - 1]["end"] = merged[idx]["end"]
+            merged[idx - 1]["samples"] = merged[idx - 1]["samples"] + merged[idx]["samples"]
+            merged.pop(idx)
+    return merged
+
+
+def _classify_shot(
+    samples: list[list[tuple[float, float, float, float]]],
+    iw: int,
+    ih: int,
+    fg_w: int = 1080,
+    fg_h: int = 1140,
+) -> dict:
+    """Choose 'face_crop' vs 'wide_fit' safely using normalized (x, y, w, h) boxes in source pixels."""
+    if not samples or iw <= 0 or ih <= 0:
+        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+
+    crop_w = min(iw, int((ih * fg_w / fg_h) // 2) * 2)
+    if crop_w >= int(iw * 0.96):
+        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+
+    frames_with_faces = [f for f in samples if f]
+    if len(frames_with_faces) < max(1, int(len(samples) * 0.45)):
+        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+
+    # Any sampled frame with 2+ faces spread across >= 38% of frame width -> wide 2-shot!
+    for f in frames_with_faces:
+        if len(f) >= 2:
+            left_x = min(x for x, _, _, _ in f)
+            right_x = max(x + w for x, _, w, _ in f)
+            if (right_x - left_x) >= iw * 0.38:
+                return {"layout": "wide_fit", "crop": "", "faces_seen": len(f)}
+
+    # Collect largest face per frame (and verify no secondary face escapes the crop)
+    all_lefts: list[float] = []
+    all_rights: list[float] = []
+    centers: list[float] = []
+    max_fw = 0.0
+    max_faces = 0
+    for f in frames_with_faces:
+        max_faces = max(max_faces, len(f))
+        primary = max(f, key=lambda b: b[2] * b[3])
+        px, _, pw, _ = primary
+        centers.append(px + pw / 2.0)
+        max_fw = max(max_fw, pw)
+        for bx, _, bw, _ in f:
+            all_lefts.append(bx)
+            all_rights.append(bx + bw)
+
+    centers.sort()
+    med_cx = centers[len(centers) // 2]
+
+    # Too close-up or face moves widely -> full-width 16:9 keeps everything unclipped
+    if max_fw * 2.1 > crop_w:
+        return {"layout": "wide_fit", "crop": "", "faces_seen": max_faces}
+
+    crop_x = int(round(med_cx - crop_w / 2.0))
+    crop_x = max(0, min(iw - crop_w, crop_x))
+    crop_x = (crop_x // 2) * 2
+
+    # Ensure no detected face gets clipped near the left/right edges of the vertical crop
+    pad = crop_w * 0.04
+    if min(all_lefts) < (crop_x + pad) or max(all_rights) > (crop_x + crop_w - pad):
+        return {"layout": "wide_fit", "crop": "", "faces_seen": max_faces}
+
+    return {
+        "layout": "face_crop",
+        "crop": f"crop={crop_w}:{ih}:{crop_x}:0",
+        "faces_seen": max_faces,
+    }
+
+
+def _analyze_with_cv2(src_path: str, start: float, dur: float, fg_w: int = 1080, fg_h: int = 1140) -> dict:
+    import cv2  # type: ignore[import-not-found]
+    import numpy as np  # type: ignore[import-not-found]
+
+    cap = cv2.VideoCapture(src_path)
+    if not cap.isOpened():
+        return _fallback_wide(start, dur, "cv2_open_failed")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        iw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        ih = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if iw <= 0 or ih <= 0:
+            return _fallback_wide(start, dur, "cv2_bad_dims")
+
+        casc_dir = Path(cv2.data.haarcascades)
+        front_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_frontalface_default.xml"))
+        prof_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_profileface.xml"))
+        if front_casc.empty():
+            return _fallback_wide(start, dur, "cv2_missing_cascade")
+
+        step_s = 0.5  # 2 fps sampling: fast (<1.5s for 30s clip) and catches every wide shot
+        t = float(start)
+        end = float(start + dur)
+        records: list[dict] = []
+        prev_hist = None
+
+        while t < end:
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, t * 1000.0))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                t += step_s
+                continue
+
+            scale = min(1.0, 640.0 / float(iw))
+            small = cv2.resize(frame, (max(1, int(iw * scale)), max(1, int(ih * scale)))) if scale < 1.0 else frame
+            sh, sw = small.shape[:2]
+
+            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+            hist = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
+            cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+            is_cut = False
+            if prev_hist is not None:
+                dist = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA))
+                if dist > 0.38:
+                    is_cut = True
+            prev_hist = hist
+
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            min_sz = max(22, int(sh * 0.055))
+            raw_boxes: list[tuple[int, int, int, int]] = []
+            for x, y, w, h in front_casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
+                raw_boxes.append((int(x), int(y), int(w), int(h)))
+            if not raw_boxes and not prof_casc.empty():
+                for x, y, w, h in prof_casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
+                    raw_boxes.append((int(x), int(y), int(w), int(h)))
+                flipped = cv2.flip(gray, 1)
+                for x, y, w, h in prof_casc.detectMultiScale(flipped, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
+                    raw_boxes.append((int(sw - x - w), int(y), int(w), int(h)))
+
+            boxes = _dedup_boxes(raw_boxes)
+            scaled_boxes = [(x / scale, y / scale, w / scale, h / scale) for x, y, w, h in boxes]
+            records.append({"t": round(t, 3), "cut": is_cut, "boxes": scaled_boxes})
+            t += step_s
+
+        if not records:
+            return _fallback_wide(start, dur, "cv2_no_frames")
+
+        shots_raw: list[dict] = [{"start": float(start), "end": float(start), "samples": []}]
+        for rec in records:
+            if rec["cut"] and shots_raw[-1]["samples"]:
+                shots_raw[-1]["end"] = rec["t"]
+                shots_raw.append({"start": rec["t"], "end": rec["t"], "samples": []})
+            shots_raw[-1]["samples"].append(rec["boxes"])
+            shots_raw[-1]["end"] = min(end, rec["t"] + step_s)
+        shots_raw[-1]["end"] = end
+
+        merged = _merge_short_shots(shots_raw, min_shot_dur=0.9, max_shots=10)
+        out_shots: list[dict] = []
+        for s in merged:
+            info = _classify_shot(s["samples"], iw, ih, fg_w=fg_w, fg_h=fg_h)
+            entry = {
+                "start": round(float(s["start"]), 3),
+                "end": round(float(s["end"]), 3),
+                "dur": round(max(0.2, float(s["end"] - s["start"])), 3),
+                **info,
+            }
+            # Coalesce consecutive identical layouts so FFmpeg filtergraph stays minimal
+            if out_shots and out_shots[-1]["layout"] == entry["layout"] and out_shots[-1]["crop"] == entry["crop"]:
+                out_shots[-1]["end"] = entry["end"]
+                out_shots[-1]["dur"] = round(out_shots[-1]["end"] - out_shots[-1]["start"], 3)
+                out_shots[-1]["faces_seen"] = max(out_shots[-1]["faces_seen"], entry["faces_seen"])
+            else:
+                out_shots.append(entry)
+
+        # Avoid unnecessary exact floating point drift vs source duration
+        if out_shots:
+            out_shots[0]["start"] = round(float(start), 3)
+            out_shots[-1]["end"] = round(float(end), 3)
+            for s in out_shots:
+                s["dur"] = round(max(0.2, s["end"] - s["start"]), 3)
+
+        mode_summary = (
+            "mixed_auto"
+            if len({s["layout"] for s in out_shots}) > 1
+            else (out_shots[0]["layout"] if out_shots else "wide_fit")
+        )
+        return {"mode": mode_summary, "analyzer": "opencv_haar", "fps_src": round(fps, 2), "dims": [iw, ih], "shots": out_shots}
+    except Exception as exc:
+        return _fallback_wide(start, dur, f"cv2_error:{type(exc).__name__}")
+    finally:
+        cap.release()
+
+
+def analyze_shots(
+    src_path: str | Path,
+    start: float,
+    dur: float,
+    *,
+    fg_w: int = 1080,
+    fg_h: int = 1140,
+) -> dict:
+    """Analyze shots & framing; automatically delegates to .venv/bin/python if current Python lacks cv2."""
+    if os.getenv("CLIPFORGE_SMART_REFRAME", "auto").strip().lower() in ("0", "false", "no", "off"):
+        return _fallback_wide(start, dur, "disabled")
+    try:
+        import cv2  # noqa: F401
+        return _analyze_with_cv2(str(src_path), float(start), float(dur), fg_w=fg_w, fg_h=fg_h)
+    except Exception:
+        pass
+
+    cands = []
+    env_py = os.getenv("CLIPFORGE_CV_PYTHON", "").strip()
+    if env_py:
+        cands.append(env_py)
+    cands.extend([".venv/bin/python", "/app/.venv/bin/python"])
+    for py in cands:
+        pp = Path(py)
+        if not pp.is_file() or str(pp.resolve()) == str(Path(sys.executable).resolve()):
+            continue
+        try:
+            proc = subprocess.run(
+                [
+                    str(pp), str(Path(__file__).resolve()),
+                    "--src", str(src_path),
+                    "--start", str(start),
+                    "--dur", str(dur),
+                    "--fg-w", str(fg_w),
+                    "--fg-h", str(fg_h),
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                data = json.loads(proc.stdout.strip().splitlines()[-1])
+                if isinstance(data, dict) and data.get("shots"):
+                    return data
+        except Exception:
+            continue
+    return _fallback_wide(start, dur, "no_cv2_wide_fallback")
+
+
+def _single_blur_card_chain(
+    in_lbl: str,
+    out_lbl: str,
+    layout: str,
+    crop_expr: str,
+    *,
+    fg_w: int = 1080,
+    fg_h: int = 1140,
+    y_offset: int = -40,
+    idx: int = 0,
+) -> str:
+    """Build one shot's 1080x1920 blurred-background video filter chain."""
+    bg_l = f"[bg_{idx}]"
+    fg_l = f"[fg_{idx}]"
+    bg2_l = f"[bg2_{idx}]"
+    fg2_l = f"[fg2_{idx}]"
+    if layout == "face_crop" and crop_expr:
+        y_pos = (1920 - fg_h) // 2 + y_offset
+        return (
+            f"{in_lbl}split=2{bg_l}{fg_l};"
+            f"{bg_l}scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
+            f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1{bg2_l};"
+            f"{fg_l}{crop_expr},scale={fg_w}:{fg_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={fg_w}:{fg_h},setsar=1{fg2_l};"
+            f"{bg2_l}{fg2_l}overlay=(W-w)/2:{y_pos},setsar=1{out_lbl};"
+        )
+    # Full-width 16:9 fit inside 1080x1920 (keeps BOTH host & guest / full scene 100% visible)
+    y_expr = f"(H-h)/2{y_offset:+d}"
+    return (
+        f"{in_lbl}split=2{bg_l}{fg_l};"
+        f"{bg_l}scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
+        f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1{bg2_l};"
+        f"{fg_l}scale=1080:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1{fg2_l};"
+        f"{bg2_l}{fg2_l}overlay=(W-w)/2:{y_expr},setsar=1{out_lbl};"
+    )
+
+
+def build_blur_card_filtergraph(
+    shots: list[dict],
+    v_lbl: str,
+    base_start: float,
+    total_dur: float,
+    *,
+    fg_w: int = 1080,
+    fg_h: int = 1140,
+    y_offset: int = -40,
+    ass_filter: str = "",
+) -> str:
+    """Build video filtergraph for 1 or N camera shots with continuous untouched audio."""
+    if not shots:
+        shots = _fallback_wide(base_start, total_dur)["shots"]
+
+    tail_ass = f",{ass_filter}" if ass_filter else ""
+    if len(shots) == 1:
+        s0 = shots[0]
+        chain = _single_blur_card_chain(
+            v_lbl, "[vpre]", s0.get("layout", "wide_fit"), s0.get("crop", ""),
+            fg_w=fg_w, fg_h=fg_h, y_offset=y_offset, idx=0,
+        )
+        return f"{chain}[vpre]null{tail_ass},setsar=1,format=yuv420p[v];"
+
+    # Multi-shot camera-cut framing: video-only concat over continuous untouched [a]
+    n = len(shots)
+    split_outs = "".join(f"[sv{i}]" for i in range(n))
+    parts = [f"{v_lbl}split={n}{split_outs};"]
+    concat_ins = []
+    rel_cursor = 0.0
+    for i, s in enumerate(shots):
+        d_i = max(0.2, float(s.get("dur") or (s["end"] - s["start"])))
+        parts.append(f"[sv{i}]trim=start={rel_cursor:.3f}:duration={d_i:.3f},setpts=PTS-STARTPTS[st{i}];")
+        parts.append(
+            _single_blur_card_chain(
+                f"[st{i}]", f"[so{i}]", s.get("layout", "wide_fit"), s.get("crop", ""),
+                fg_w=fg_w, fg_h=fg_h, y_offset=y_offset, idx=i,
+            )
+        )
+        concat_ins.append(f"[so{i}]")
+        rel_cursor += d_i
+    parts.append(f"{''.join(concat_ins)}concat=n={n}:v=1:a=0{tail_ass},setsar=1,format=yuv420p[v];")
+    return "".join(parts)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Analyze camera cuts & face-aware blur_card framing.")
+    ap.add_argument("--src", required=True)
+    ap.add_argument("--start", type=float, required=True)
+    ap.add_argument("--dur", type=float, required=True)
+    ap.add_argument("--fg-w", type=int, default=1080)
+    ap.add_argument("--fg-h", type=int, default=1140)
+    args = ap.parse_args()
+    res = _analyze_with_cv2(args.src, args.start, args.dur, fg_w=args.fg_w, fg_h=args.fg_h)
+    print(json.dumps(res, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
