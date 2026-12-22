@@ -1771,6 +1771,17 @@ class ClipForgeTests(unittest.TestCase):
         self.assertGreater(fc["center"][1], 0.55)  # bottom-left, not top-left!
         self.assertFalse(smart_reframe._find_persistent_facecam([[]] * 10, 1920, 1080)["found"])
 
+        # 10. _snap_window_to_pauses skips setup question / continuation ("because...") to finish the thought
+        cont_words = [
+            (9.8, "prev."), (10.2, "Here"), (18.0, "middle"),
+            (28.0, "why?"), (28.3, "Because"), (31.0, "you"), (32.5, "quit."), (32.8, "Because"),
+            (35.0, "payoff."), (35.9, "Next"),
+        ]
+        s_c, e_c, ok_c = scout_trends._snap_window_to_pauses(cont_words, 10.1, 28.1)
+        self.assertTrue(ok_c)
+        self.assertEqual(s_c, 10.2)
+        self.assertGreaterEqual(e_c, 35.0)  # skipped "why?" and "quit. Because" to finish on "payoff."
+
 
 if __name__ == "__main__":
     unittest.main()

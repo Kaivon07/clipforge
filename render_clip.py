@@ -528,10 +528,10 @@ def main() -> None:
         esc_ass = _escape_ffmpeg_filter_path(ass)
         esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
         trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps, has_audio=source_has_audio)
-        fade_out_st = max(0.1, final_dur - 0.08)
+        fade_out_st = max(0.1, final_dur - 0.22)
         audio_tail = (
             f"{a_lbl}aresample=async=1:first_pts=0,"
-            f"afade=t=in:st=0:d=0.04,afade=t=out:st={fade_out_st:.3f}:d=0.08,"
+            f"afade=t=in:st=0:d=0.05,afade=t=out:st={fade_out_st:.3f}:d=0.22,"
             f"dynaudnorm=f=150:g=15[a]"
             if source_has_audio
             else f"{a_lbl}aresample=async=1:first_pts=0[a]"

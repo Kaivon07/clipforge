@@ -266,30 +266,64 @@ def _confidence_label(n: int) -> str:
     return "low"
 
 
+_CONT_START_WORDS = {
+    "and", "but", "because", "so", "or", "then", "which", "that", "except",
+    "however", "otherwise", "instead", "until", "unless", "meaning", "specifically",
+}
+
+
+def _end_looks_incomplete(prev_txt: str, next_txt: str, gap: float) -> bool:
+    """Return True when a boundary looks like a setup/cliffhanger rather than a completed thought."""
+    p = (prev_txt or "").strip()
+    n_word = re.sub(r"[^a-zA-Z']", "", (next_txt or "")).lower()
+    if p.endswith(("?", ":", "...", "…", ",", "-", "—")):
+        return True
+    # Direct clause continuation right after a period with little pause
+    if gap < 0.70 and n_word in _CONT_START_WORDS:
+        return True
+    return False
+
+
+def _tail_end_time(prev_t: float, cur_t: float, gap: float) -> float:
+    """Keep natural voice/breath decay on real pauses without bleeding the next word."""
+    if gap >= 0.35:
+        return min(cur_t - 0.04, prev_t + min(0.55, gap * 0.65))
+    return cur_t - 0.05
+
+
 def _snap_window_to_pauses(words: list[tuple[float, str]], win_start: float, win_end: float) -> tuple[float, float, bool]:
-    """Snap window boundaries cleanly so conversations finish: prefer sentence endings (., ?, !) over >=0.45s pauses."""
+    """Snap window boundaries cleanly so conversations finish: skip incomplete setups/continuations when a cleaner end follows."""
     target_dur = win_end - win_start
-    start_sent, start_pause = [], []
-    end_sent, end_pause = [], []
+    start_clean, start_weak, start_pause = [], [], []
+    end_clean, end_cont, end_pause = [], [], []
     for i in range(1, len(words)):
         prev_t, prev_txt = words[i - 1]
-        cur_t, _ = words[i]
+        cur_t, cur_txt = words[i]
         gap = cur_t - prev_t
         is_sent = prev_txt.endswith((".", "?", "!"))
         is_pause = gap >= 0.45
+        cur_low = re.sub(r"[^a-zA-Z']", "", cur_txt).lower()
         if (win_start - 5.0) <= cur_t <= (win_start + 3.5):
             if is_sent:
-                start_sent.append((abs(cur_t - win_start), cur_t))
+                if cur_low in _CONT_START_WORDS and gap < 0.70:
+                    start_weak.append((abs(cur_t - win_start), cur_t))
+                else:
+                    start_clean.append((abs(cur_t - win_start), cur_t))
             elif is_pause:
                 start_pause.append((abs(cur_t - win_start), cur_t))
-        if (win_end - 4.0) <= cur_t <= (win_end + 8.0):
+        if (win_end - 4.0) <= cur_t <= (win_end + 10.0):
+            t_end = _tail_end_time(prev_t, cur_t, gap)
             if is_sent:
-                end_sent.append((abs(cur_t - win_end), cur_t - 0.05))
+                if _end_looks_incomplete(prev_txt, cur_txt, gap):
+                    end_cont.append((abs(cur_t - win_end), t_end))
+                else:
+                    end_clean.append((abs(cur_t - win_end), t_end))
             elif is_pause:
-                end_pause.append((abs(cur_t - win_end), cur_t - 0.05))
+                end_pause.append((abs(cur_t - win_end), t_end))
 
-    start_candidates = start_sent or start_pause
-    end_candidates = end_sent or end_pause
+    start_candidates = start_clean or start_weak or start_pause
+    # Prefer a complete ending after win_end - 4.0 (skipping setup questions/continuations) before falling back
+    end_candidates = end_clean or end_pause or end_cont
     snapped_s = min(start_candidates, key=lambda x: x[0])[1] if start_candidates else win_start
     snapped_e = min(end_candidates, key=lambda x: x[0])[1] if end_candidates else win_end
     max_allowed = min(60.0, max(target_dur * 1.75, target_dur + 12.0))
