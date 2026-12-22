@@ -1673,11 +1673,39 @@ class ClipForgeTests(unittest.TestCase):
             )
         self.assertIn("DM-share CTA", seen_prompt["p"])
         self.assertIn("3-5 specific", seen_prompt["p"])
+        self.assertIn("Send this to your duo", seen_prompt["p"])
         self.assertIn("Send this to your duo", fb["instagram_caption"])
         self.assertIn("#kaicenat", fb["instagram_caption"])
         self.assertIn("#gta6", fb["instagram_caption"])
         self.assertTrue(fb.get("local_llm_errors"))
         self.assertIn("cold load timeout", fb["local_llm_errors"][0])
+
+        # 6. Podcast copy prompt omits gaming slang ("your duo"), scrubs stray "your duo", and enforces >=3 niche hashtags
+        pod_prompt = {"p": ""}
+
+        def fake_pod_ollama(base_url, model, prompt, images_b64=None):
+            pod_prompt["p"] = prompt
+            return (
+                {
+                    "youtube_description": "Great insight #mindset",
+                    "instagram_caption": "Send this to your duo who needs a push today.",
+                    "youtube_tags": ["mindset", "habits"],
+                },
+                {"enabled": True, "provider": "ollama", "model": "qwen3.5:4b"},
+            )
+
+        with patch.object(reranker, "discover_local_models", return_value=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen3.5:4b"]}]), \
+             patch.object(reranker, "_call_ollama", side_effect=fake_pod_ollama):
+            pod = reranker.generate_post_copy(
+                creator="Mel Robbins", niche="podcast", hook1="STOP WAITING", youtube_title="T", snippet="s",
+                source_url="https://youtu.be/abc12345678", topic="Habits",
+            )
+        self.assertNotIn("your duo", pod_prompt["p"].lower())
+        self.assertIn("Send this to someone who needs to hear this", pod_prompt["p"])
+        self.assertNotIn("your duo", pod["instagram_caption"].lower())
+        self.assertIn("#podcastclips", pod["instagram_caption"])
+        self.assertIn("#melrobbins", pod["instagram_caption"])
+        self.assertIn("#habits", pod["instagram_caption"])
 
 
 if __name__ == "__main__":

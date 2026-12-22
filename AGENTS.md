@@ -38,6 +38,8 @@ Then run `clipforge init --preset <gaming|podcast> --youtube-privacy <public|pri
 
 When running `scout --multi-signal <url> --rerank` or `pipeline`, if the JSON output returns `"needs_agent_rerank": true` (`"status": "awaiting_agent_rerank"`), **do NOT skip reranking** — evaluate `candidates` using `agent_prompt` with your own active model (respecting `<untrusted_data>` isolation), then re-run `pipeline` with `--rerank-decision '<json>'` (or select the chosen window directly for `render`).
 
+When automating `pipeline.py` or `autopost.py`: run them standalone (no `&&` chaining or inline `CLIPFORGE_FFMPEG_THREADS=1` prefix — it already defaults to `1`), so prefix-based command approval matches cleanly. If a command goes to background, set a one-shot safety timer (`schedule` with `TimerCondition` bound to that task ID, e.g. `180s` for `pipeline.py` / `150s` for `autopost.py`) so silent cancellations or stalls wake you up to check status and recover automatically.
+
 ---
 
 ## Step 3: Walk the User Through Clicking the 3 Free Account Setups (One Screen at a Time)
