@@ -1763,6 +1763,14 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn('noise_db: float = -42.0', rc_src)
         self.assertLess(rc_src.index('"-ss", f"{start:.3f}", "-t", f"{dur:.3f}",\n                "-i", str(src)'), len(rc_src))
 
+        # 9. _find_persistent_facecam locates bottom-left streamer cam and ignores stray/no-cam frames
+        boxes = [[(180, 660, 110, 120)]] * 6 + [[(1400, 300, 90, 100)]] + [[]] * 3
+        fc = smart_reframe._find_persistent_facecam(boxes, 1920, 1080, cam_w_out=1080, cam_h_out=760)
+        self.assertTrue(fc["found"])
+        self.assertIn("crop=", fc["cam_crop"])
+        self.assertGreater(fc["center"][1], 0.55)  # bottom-left, not top-left!
+        self.assertFalse(smart_reframe._find_persistent_facecam([[]] * 10, 1920, 1080)["found"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -398,15 +398,195 @@ def build_blur_card_filtergraph(
     return "".join(parts)
 
 
+def _find_persistent_facecam(
+    boxes_per_frame: list[list[tuple[float, float, float, float]]],
+    iw: int,
+    ih: int,
+    *,
+    cam_w_out: int = 1080,
+    cam_h_out: int = 760,
+) -> dict:
+    """Locate a stationary streamer facecam overlay by clustering repeated face detections."""
+    if not boxes_per_frame or iw <= 0 or ih <= 0:
+        return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_samples"}
+
+    # Flatten detections of reasonable webcam-head scale (exclude tiny UI icons & fullscreen portraits)
+    pts: list[tuple[int, float, float, float, float]] = []
+    for fi, fboxes in enumerate(boxes_per_frame):
+        for x, y, w, h in fboxes:
+            if w < iw * 0.028 or w > iw * 0.18 or h < ih * 0.045 or h > ih * 0.28:
+                continue
+            pts.append((fi, x + w / 2.0, y + h / 2.0, w, h))
+
+    if not pts:
+        return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_facecam_candidates"}
+
+    # Find the densest spatial cluster of face centers across distinct frames
+    rad_x = iw * 0.08
+    rad_y = ih * 0.10
+    best_cluster: list[tuple[int, float, float, float, float]] = []
+    best_frames: set[int] = set()
+    for p in pts:
+        members = [q for q in pts if abs(q[1] - p[1]) <= rad_x and abs(q[2] - p[2]) <= rad_y]
+        fset = {q[0] for q in members}
+        if len(fset) > len(best_frames) or (len(fset) == len(best_frames) and len(members) > len(best_cluster)):
+            best_cluster = members
+            best_frames = fset
+
+    min_hits = max(2, int(len(boxes_per_frame) * 0.35))
+    if len(best_frames) < min_hits:
+        return {"found": False, "cam_crop": "", "faces_hits": len(best_frames), "reason": "face_not_persistent"}
+
+    cxs = sorted(q[1] for q in best_cluster)
+    cys = sorted(q[2] for q in best_cluster)
+    ws = sorted(q[3] for q in best_cluster)
+    hs = sorted(q[4] for q in best_cluster)
+    med_cx = cxs[len(cxs) // 2]
+    med_cy = cys[len(cys) // 2]
+    med_w = ws[len(ws) // 2]
+    med_h = hs[len(hs) // 2]
+
+    # Build a crisp crop matching the top panel aspect ratio (e.g. 1080:760) centered on the facecam
+    cam_aspect = float(cam_w_out) / max(1.0, float(cam_h_out))
+    crop_h = max(ih * 0.22, min(ih * 0.38, max(med_h * 2.8, (med_w * 2.6) / cam_aspect)))
+    crop_w = crop_h * cam_aspect
+    if crop_w > iw * 0.45:
+        crop_w = iw * 0.45
+        crop_h = crop_w / cam_aspect
+
+    ch = max(64, (int(round(crop_h)) // 2) * 2)
+    cw = max(64, (int(round(crop_w)) // 2) * 2)
+    cx0 = max(0, min(iw - cw, int(round(med_cx - cw / 2.0))))
+    # Balance headroom vs chin/shoulders so top-of-frame cams don't leave excessive ceiling
+    cy0 = max(0, min(ih - ch, int(round(med_cy - ch * 0.40))))
+    cx0 = (cx0 // 2) * 2
+    cy0 = (cy0 // 2) * 2
+    return {
+        "found": True,
+        "cam_crop": f"crop={cw}:{ch}:{cx0}:{cy0}",
+        "faces_hits": len(best_frames),
+        "samples": len(boxes_per_frame),
+        "center": [round(med_cx / iw, 3), round(med_cy / ih, 3)],
+        "reason": "opencv_persistent_facecam",
+    }
+
+
+def _detect_facecam_with_cv2(
+    src_path: str,
+    start: float,
+    dur: float,
+    *,
+    cam_w_out: int = 1080,
+    cam_h_out: int = 760,
+) -> dict:
+    import cv2  # type: ignore[import-not-found]
+
+    cap = cv2.VideoCapture(src_path)
+    if not cap.isOpened():
+        return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "cv2_open_failed"}
+    try:
+        iw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        ih = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if iw <= 0 or ih <= 0:
+            return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "cv2_bad_dims"}
+        casc_dir = Path(cv2.data.haarcascades)
+        front_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_frontalface_default.xml"))
+        prof_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_profileface.xml"))
+        if front_casc.empty():
+            return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "cv2_missing_cascade"}
+
+        n_samples = 10
+        scale = min(1.0, 960.0 / float(iw))
+        boxes_per_frame: list[list[tuple[float, float, float, float]]] = []
+        for i in range(n_samples):
+            t = float(start) + max(0.1, float(dur) * (0.05 + 0.90 * i / max(1, n_samples - 1)))
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, t * 1000.0))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            small = cv2.resize(frame, (max(1, int(iw * scale)), max(1, int(ih * scale)))) if scale < 1.0 else frame
+            sh, sw = small.shape[:2]
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            min_sz = max(20, int(sh * 0.045))
+            raw_boxes: list[tuple[int, int, int, int]] = []
+            for x, y, w, h in front_casc.detectMultiScale(gray, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)):
+                raw_boxes.append((int(x), int(y), int(w), int(h)))
+            if not prof_casc.empty():
+                for x, y, w, h in prof_casc.detectMultiScale(gray, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)):
+                    raw_boxes.append((int(x), int(y), int(w), int(h)))
+                flipped = cv2.flip(gray, 1)
+                for x, y, w, h in prof_casc.detectMultiScale(flipped, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)):
+                    raw_boxes.append((int(sw - x - w), int(y), int(w), int(h)))
+            boxes = _dedup_boxes(raw_boxes)
+            boxes_per_frame.append([(x / scale, y / scale, w / scale, h / scale) for x, y, w, h in boxes])
+        return _find_persistent_facecam(boxes_per_frame, iw, ih, cam_w_out=cam_w_out, cam_h_out=cam_h_out)
+    except Exception as exc:
+        return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": f"cv2_error:{type(exc).__name__}"}
+    finally:
+        cap.release()
+
+
+def detect_facecam_box(
+    src_path: str | Path,
+    start: float,
+    dur: float,
+    *,
+    cam_w_out: int = 1080,
+    cam_h_out: int = 760,
+) -> dict:
+    """Detect persistent corner facecam coordinates via OpenCV (auto-delegating to .venv/bin/python)."""
+    if os.getenv("CLIPFORGE_SMART_REFRAME", "auto").strip().lower() in ("0", "false", "no", "off"):
+        return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "disabled"}
+    try:
+        import cv2  # noqa: F401
+        return _detect_facecam_with_cv2(str(src_path), float(start), float(dur), cam_w_out=cam_w_out, cam_h_out=cam_h_out)
+    except Exception:
+        pass
+
+    cands = []
+    env_py = os.getenv("CLIPFORGE_CV_PYTHON", "").strip()
+    if env_py:
+        cands.append(env_py)
+    cands.extend([".venv/bin/python", "/app/.venv/bin/python"])
+    for py in cands:
+        pp = Path(py)
+        if not pp.is_file() or str(pp.resolve()) == str(Path(sys.executable).resolve()):
+            continue
+        try:
+            proc = subprocess.run(
+                [
+                    str(pp), str(Path(__file__).resolve()),
+                    "--task", "facecam",
+                    "--src", str(src_path),
+                    "--start", str(start),
+                    "--dur", str(dur),
+                    "--fg-w", str(cam_w_out),
+                    "--fg-h", str(cam_h_out),
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                data = json.loads(proc.stdout.strip().splitlines()[-1])
+                if isinstance(data, dict) and "found" in data:
+                    return data
+        except Exception:
+            continue
+    return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_cv2"}
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Analyze camera cuts & face-aware blur_card framing.")
+    ap = argparse.ArgumentParser(description="Analyze camera cuts & face-aware framing.")
+    ap.add_argument("--task", choices=["blur_card", "facecam"], default="blur_card")
     ap.add_argument("--src", required=True)
     ap.add_argument("--start", type=float, required=True)
     ap.add_argument("--dur", type=float, required=True)
     ap.add_argument("--fg-w", type=int, default=1080)
     ap.add_argument("--fg-h", type=int, default=1140)
     args = ap.parse_args()
-    res = _analyze_with_cv2(args.src, args.start, args.dur, fg_w=args.fg_w, fg_h=args.fg_h)
+    if args.task == "facecam":
+        res = _detect_facecam_with_cv2(args.src, args.start, args.dur, cam_w_out=args.fg_w, cam_h_out=args.fg_h)
+    else:
+        res = _analyze_with_cv2(args.src, args.start, args.dur, fg_w=args.fg_w, fg_h=args.fg_h)
     print(json.dumps(res, separators=(",", ":")))
     return 0
 

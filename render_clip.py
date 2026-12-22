@@ -465,6 +465,7 @@ def main() -> None:
     args = ap.parse_args()
 
     prof = load_crop_profile(args.crop_profile, args.crop_profiles_file)
+    explicit_cam_crop = bool((args.cam_crop or "").strip())
     args.mode = args.mode or prof.get("mode") or "blur_card"
     args.cam_height = args.cam_height if args.cam_height > 0 else int(prof.get("cam_height") or 760)
     args.crop = validate_crop_filter(args.crop or prof.get("crop") or "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03", "--crop")
@@ -494,6 +495,21 @@ def main() -> None:
 
     words, final_dur = remap_words_for_segments(words, args.start, keep_segments)
 
+    reframe_info: dict = {}
+    if args.mode == "split_cam" and not explicit_cam_crop:
+        try:
+            import smart_reframe as _sr
+            top_h_probe = max(320, min(1400, int(args.cam_height)))
+            fc_info = _sr.detect_facecam_box(src_path, args.start, args.dur, cam_w_out=1080, cam_h_out=top_h_probe)
+            if fc_info.get("found") and fc_info.get("cam_crop"):
+                args.cam_crop = validate_crop_filter(fc_info["cam_crop"], "--cam-crop")
+                reframe_info = {"mode": "split_cam_auto_facecam", "shots": [fc_info]}
+            elif fc_info.get("reason") in ("no_facecam_candidates", "face_not_persistent"):
+                args.mode = "blur_card"
+                reframe_info = {"mode": "wide_fit_no_facecam", "shots": []}
+        except Exception:
+            pass
+
     with tempfile.TemporaryDirectory(prefix="clipforge_work_") as work_tmp:
         ass = Path(work_tmp) / "sub.ass"
         write_ass(
@@ -520,7 +536,6 @@ def main() -> None:
             if source_has_audio
             else f"{a_lbl}aresample=async=1:first_pts=0[a]"
         )
-        reframe_info: dict = {}
         if args.mode == "blur_card":
             fg_h = 1140
             ass_expr = f"ass={esc_ass}:fontsdir={esc_fonts}"
