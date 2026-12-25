@@ -1413,9 +1413,14 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             else None
         )
         eff_view_ratio = (
-            0.65 * min(3.0, engaged_ratio) + 0.35 * min(3.0, view_ratio)
+            0.80 * min(3.0, engaged_ratio) + 0.20 * min(3.0, view_ratio)
             if engaged_ratio is not None
             else min(3.0, view_ratio)
+        )
+        engaged_rate_pct = (
+            round((yt_eng / yt_v) * 100.0, 1)
+            if (yt_eng is not None and yt_v > 0)
+            else None
         )
         ret_component = yt_ret if yt_ret is not None else (median_yt_ret if median_yt_ret is not None else 50.0)
         comp_score = round(
@@ -1439,6 +1444,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             "yt_title": yt_title,
             "yt_views": yt_v,
             "yt_engaged_views": yt_eng,
+            "yt_engaged_rate_pct": engaged_rate_pct,
             "yt_engaged_vs_median": engaged_ratio,
             "yt_views_vs_median": view_ratio,
             "yt_avg_view_pct": yt_ret,
@@ -1575,6 +1581,14 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             f"Title length split: <=45 chars avg {st_s['avg_yt_views']} YT views (n={st_s['clips']}) vs >45 chars avg {lt_s['avg_yt_views']} (n={lt_s['clips']})."
         )
         adaptations.append(f"Lean toward {winner} YT titles matching your higher-performing group.")
+
+    zero_yt_recent = sum(1 for r in yt_rows[:10] if int(r.get("views") or 0) == 0)
+    if zero_yt_recent >= 3:
+        trends_detected.append(
+            f"WARNING: {zero_yt_recent}/{min(10, len(yt_rows))} recent YouTube Shorts have 0 views — check YT Studio 'Shown in feed' "
+            "and Oct 2026 originality/reused-content eligibility before uploading more unmodified clips."
+        )
+        adaptations.append("Add distinct commentary/context and full-bleed framing (zero blur bars); verify 'Shown in feed' in Studio.")
 
     high_save_clips = [m for m in matched_clips if m["total_saves_plus_shares"] > 0]
     if high_save_clips:

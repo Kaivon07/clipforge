@@ -1669,7 +1669,7 @@ class ClipForgeTests(unittest.TestCase):
         rc_src = (ROOT / "render_clip.py").read_text(encoding="utf-8")
         self.assertIn('"mode": args.mode', rc_src)
 
-        # 5. generate_post_copy prompt enforces DM-share CTA + 3-5 niche hashtags & surfaces errors
+        # 5. generate_post_copy rotates non-repetitive IG caption styles + originality_tip + 3-5 niche hashtags & surfaces errors
         seen_prompt = {"p": ""}
 
         def fake_copy_ollama(base_url, model, prompt, images_b64=None):
@@ -1682,16 +1682,17 @@ class ClipForgeTests(unittest.TestCase):
                 creator="Kai Cenat", niche="gaming", hook1="INSANE MOMENT", youtube_title="T", snippet="s",
                 source_url="https://youtu.be/abc12345678", topic="GTA 6",
             )
-        self.assertIn("DM-share CTA", seen_prompt["p"])
+        self.assertIn("DO NOT use generic repetitive lines", seen_prompt["p"])
         self.assertIn("3-5 specific", seen_prompt["p"])
-        self.assertIn("Send this to your duo", seen_prompt["p"])
-        self.assertIn("Send this to your duo", fb["instagram_caption"])
+        self.assertIn(fb["ig_caption_style"], ("debate", "pov", "relatable"))
+        self.assertNotIn("send this to your duo", fb["instagram_caption"].lower())
+        self.assertTrue(fb.get("originality_tip"))
         self.assertIn("#kaicenat", fb["instagram_caption"])
         self.assertIn("#gta6", fb["instagram_caption"])
         self.assertTrue(fb.get("local_llm_errors"))
         self.assertIn("cold load timeout", fb["local_llm_errors"][0])
 
-        # 6. Podcast copy prompt omits gaming slang ("your duo"), scrubs stray "your duo", and enforces >=3 niche hashtags
+        # 6. Podcast copy prompt scrubs stray "your duo", adds originality_tip, and enforces >=3 niche hashtags
         pod_prompt = {"p": ""}
 
         def fake_pod_ollama(base_url, model, prompt, images_b64=None):
@@ -1700,6 +1701,7 @@ class ClipForgeTests(unittest.TestCase):
                 {
                     "youtube_description": "Great insight #mindset",
                     "instagram_caption": "Send this to your duo who needs a push today.",
+                    "originality_tip": "Open with a 2-second contrast stat before the quote.",
                     "youtube_tags": ["mindset", "habits"],
                 },
                 {"enabled": True, "provider": "ollama", "model": "qwen3.5:4b"},
@@ -1711,12 +1713,16 @@ class ClipForgeTests(unittest.TestCase):
                 creator="Mel Robbins", niche="podcast", hook1="STOP WAITING", youtube_title="T", snippet="s",
                 source_url="https://youtu.be/abc12345678", topic="Habits",
             )
-        self.assertNotIn("your duo", pod_prompt["p"].lower())
-        self.assertIn("Send this to someone who needs to hear this", pod_prompt["p"])
+        self.assertIn("DO NOT use generic repetitive lines", pod_prompt["p"])
         self.assertNotIn("your duo", pod["instagram_caption"].lower())
+        self.assertEqual(pod["originality_tip"], "Open with a 2-second contrast stat before the quote.")
         self.assertIn("#podcastclips", pod["instagram_caption"])
         self.assertIn("#melrobbins", pod["instagram_caption"])
         self.assertIn("#habits", pod["instagram_caption"])
+        # Verify scout_trends computes yt_engaged_rate_pct & warns on >=3 recent 0-view Shorts
+        st_src = (ROOT / "scout_trends.py").read_text(encoding="utf-8")
+        self.assertIn("yt_engaged_rate_pct", st_src)
+        self.assertIn("zero_yt_recent >= 3", st_src)
 
     def test_smart_reframe_wide_fit_face_crop_and_defaults(self) -> None:
         import pipeline
