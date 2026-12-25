@@ -21,7 +21,10 @@ source .venv/bin/activate
 
 echo "[2/4] Installing ClipForge CLI & Python dependencies..."
 python -m pip install --upgrade pip -q
-pip install -e . -q
+if ! pip install -e ".[reframe]" -q; then
+  echo "Notice: Optional OpenCV extra failed to install; continuing with base install (smart_reframe will use wide_fit fallback)."
+  pip install -e . -q
+fi
 
 echo "[3/4] Checking media engine (Docker or local ffmpeg + yt-dlp + deno)..."
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then

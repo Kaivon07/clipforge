@@ -22,9 +22,10 @@ RUN mkdir -p /app/fonts \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt "opencv-python-headless>=4.8,<5"
 
 COPY render_clip.py /app/render_clip.py
+COPY smart_reframe.py /app/smart_reframe.py
 COPY crop_profiles.json /app/crop_profiles.json
 
 ARG UID=1000

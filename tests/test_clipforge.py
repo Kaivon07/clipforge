@@ -1957,6 +1957,39 @@ class ClipForgeTests(unittest.TestCase):
             finally:
                 pipeline.BASE_DIR = orig_p
 
+    def test_percentile_fusion_decimal_preserve_security_md_and_opencv_packaging(self) -> None:
+        import highlights
+
+        # 1. Within-signal percentile calibration populates normalized_scores and keeps decimal start_sec
+        fused = highlights.fuse_highlight_signals(
+            heatmap_peaks=[
+                {"start_sec": 100.4, "end_sec": 120.4, "score": 100.0},
+                {"start_sec": 200.0, "end_sec": 220.0, "score": 80.0},
+            ],
+            transcript_peaks=[
+                {"start_sec": 102.6, "end_sec": 124.6, "score": 85.0, "snippet": "clean payoff"},
+                {"start_sec": 300.0, "end_sec": 320.0, "score": 40.0, "snippet": "weak"},
+            ],
+        )
+        top = fused[0]
+        self.assertEqual(top["start_sec"], 102.6)  # decimal transcript start preserved!
+        self.assertIn("normalized_scores", top)
+        self.assertEqual(top["signal_agreement_count"], 2)
+        low_hm = next(c for c in fused if c["start_sec"] == 200.0)
+        self.assertLess(low_hm["normalized_scores"]["heatmap"], low_hm["raw_scores"]["heatmap"])
+
+        # 2. Single-peak signal preserves exact raw score (backward compatible)
+        lone = highlights.fuse_highlight_signals(heatmap_peaks=[{"start_sec": 50, "end_sec": 70, "score": 90.0}])
+        self.assertEqual(lone[0]["score"], 90.0)
+
+        # 3. SECURITY.md exists and Dockerfile + install.sh include OpenCV/smart_reframe
+        self.assertTrue((ROOT / "SECURITY.md").is_file())
+        docker_src = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("opencv-python-headless", docker_src)
+        self.assertIn("smart_reframe.py", docker_src)
+        install_src = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn(".[reframe]", install_src)
+
 
 if __name__ == "__main__":
     unittest.main()

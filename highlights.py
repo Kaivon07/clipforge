@@ -230,6 +230,27 @@ def score_live_chat_bursts(
     return top
 
 
+def _calibrate_signal_scores(items: list[dict]) -> list[tuple[dict, float, float]]:
+    """Return (item, raw_score, norm_score) with within-signal percentile blending when 2+ peaks exist."""
+    if not items:
+        return []
+    raws = [float(it.get("score") or 0.0) for it in items]
+    if len(items) == 1:
+        return [(items[0], raws[0], raws[0])]
+    order = sorted(range(len(items)), key=lambda i: raws[i])
+    ranks = [0.0] * len(items)
+    denom = float(len(items) - 1)
+    for pos, idx in enumerate(order):
+        ranks[idx] = (pos / denom) * 100.0
+    out: list[tuple[dict, float, float]] = []
+    for idx, it in enumerate(items):
+        raw = raws[idx]
+        # Blend raw magnitude with within-signal percentile so inflated max-100 curves don't drown strong rivals
+        norm = round(0.65 * raw + 0.35 * ranks[idx], 1)
+        out.append((it, raw, norm))
+    return out
+
+
 def fuse_highlight_signals(
     heatmap_peaks: list[dict] | None = None,
     chat_peaks: list[dict] | None = None,
@@ -237,37 +258,37 @@ def fuse_highlight_signals(
     audio_peaks: list[dict] | None = None,
     window_sec: float = 20.0,
 ) -> list[dict]:
-    """Cluster nearby signal peaks and boost windows confirmed by 2+ independent signals."""
-    pool: list[tuple[str, dict]] = []
-    for item in heatmap_peaks or []:
-        pool.append(("heatmap", item))
-    for item in chat_peaks or []:
-        pool.append(("live_chat", item))
-    for item in transcript_peaks or []:
-        pool.append(("transcript", item))
-    for item in audio_peaks or []:
-        pool.append(("audio", item))
+    """Cluster nearby signal peaks using percentile-calibrated scores and boost 2+ signal agreement."""
+    pool: list[tuple[str, dict, float, float]] = []
+    for sig_name, arr in (
+        ("heatmap", heatmap_peaks),
+        ("live_chat", chat_peaks),
+        ("transcript", transcript_peaks),
+        ("audio", audio_peaks),
+    ):
+        for item, raw_s, norm_s in _calibrate_signal_scores(arr or []):
+            pool.append((sig_name, item, raw_s, norm_s))
 
     if not pool:
         return []
 
-    # Sort best individual signal candidates first, then cluster within +-12s
-    pool.sort(key=lambda pair: float(pair[1].get("score") or 0.0), reverse=True)
+    # Sort best normalized individual candidates first, then cluster within +-12s
+    pool.sort(key=lambda tup: (tup[3], tup[2]), reverse=True)
     clusters: list[dict] = []
 
-    for sig_name, cand in pool:
-        cs = int(cand.get("start_sec") or 0)
-        ce = int(cand.get("end_sec") or (cs + int(round(window_sec))))
-        cscore = float(cand.get("score") or 0.0)
+    for sig_name, cand, raw_score, norm_score in pool:
+        cs = round(max(0.0, float(cand.get("start_sec") or 0.0)), 2)
+        ce = round(max(cs + 1.0, float(cand.get("end_sec") or (cs + float(window_sec)))), 2)
         placed = False
         for cl in clusters:
-            if abs(cs - cl["start_sec"]) <= 12:
+            if abs(cs - cl["start_sec"]) <= 12.0:
                 if sig_name not in cl["signals_matched"]:
                     cl["signals_matched"].append(sig_name)
-                    cl["raw_scores"][sig_name] = round(cscore, 1)
+                    cl["raw_scores"][sig_name] = round(raw_score, 1)
+                    cl["normalized_scores"][sig_name] = round(norm_score, 1)
                 if sig_name == "transcript" and cand.get("snippet"):
                     cl["snippet"] = cand["snippet"]
-                    cl["start_sec"] = cs  # prefer pause-aligned speech boundaries
+                    cl["start_sec"] = cs  # prefer pause-aligned speech boundaries (preserving decimals)
                     cl["end_sec"] = ce
                 elif sig_name == "heatmap" and "transcript" not in cl["signals_matched"]:
                     cl["start_sec"] = cs
@@ -280,12 +301,13 @@ def fuse_highlight_signals(
                 "end_sec": ce,
                 "duration_sec": round(float(ce - cs), 1),
                 "signals_matched": [sig_name],
-                "raw_scores": {sig_name: round(cscore, 1)},
+                "raw_scores": {sig_name: round(raw_score, 1)},
+                "normalized_scores": {sig_name: round(norm_score, 1)},
                 "snippet": cand.get("snippet", ""),
             })
 
     for cl in clusters:
-        vals = sorted(cl["raw_scores"].values(), reverse=True)
+        vals = sorted(cl["normalized_scores"].values(), reverse=True)
         strongest = vals[0]
         # Monotonic fusion: corroborating signals only add confidence bonus and never lower `strongest`.
         if len(vals) > 1:
@@ -296,7 +318,7 @@ def fuse_highlight_signals(
         cl["signal_agreement_count"] = len(cl["signals_matched"])
         cl["score"] = round(min(100.0, strongest + agreement_bonus), 1)
 
-    clusters.sort(key=lambda x: (x["score"], x["signal_agreement_count"]), reverse=True)
+    clusters.sort(key=lambda x: (x["score"], x["signal_agreement_count"], max(x["normalized_scores"].values())), reverse=True)
     return clusters[:8]
 
 
