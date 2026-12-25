@@ -1724,15 +1724,36 @@ class ClipForgeTests(unittest.TestCase):
         import scout_trends
         import smart_reframe
 
-        # 1. Single centered speaker -> face_crop centered horizontally
+        # 1. Single centered speaker at 1080p -> full-bleed 9:16 face_crop_full (ZERO blur, ZERO stretch)
         c1 = smart_reframe._classify_shot([[(820, 180, 260, 280)], [(830, 185, 255, 275)]], 1920, 1080)
-        self.assertEqual(c1["layout"], "face_crop")
-        self.assertTrue(c1["crop"].startswith("crop=1022:1080:"))
+        self.assertEqual(c1["layout"], "face_crop_full")
+        self.assertTrue(c1["crop"].startswith("crop=606:1080:") or c1["crop"].startswith("crop=608:1080:"))
 
-        # 2. Wide 2-shot (host on left edge, guest on right edge) -> full-width 16:9 wide_fit
+        # 1b. Close-up speaker too wide for 608px 9:16 but safe in 1022px card -> face_crop card over blur
+        c1b = smart_reframe._classify_shot([[(730, 150, 420, 440)], [(735, 155, 415, 435)]], 1920, 1080)
+        self.assertEqual(c1b["layout"], "face_crop")
+        self.assertTrue(c1b["crop"].startswith("crop=1022:1080:"))
+
+        # 1c. CLIPFORGE_FULL_BLEED=0 restores classic blur-card mode
+        with patch.dict(os.environ, {"CLIPFORGE_FULL_BLEED": "0"}, clear=False):
+            c1c = smart_reframe._classify_shot([[(820, 180, 260, 280)]], 1920, 1080)
+            self.assertEqual(c1c["layout"], "face_crop")
+            c2c = smart_reframe._classify_shot([[(120, 200, 180, 200), (1600, 210, 180, 200)]], 1920, 1080)
+            self.assertEqual(c2c["layout"], "wide_fit")
+
+        # 1d. Low-res (<720p) avoids aggressive 9:16 upscaling
+        c1d = smart_reframe._classify_shot([[(380, 100, 120, 140)]], 854, 480)
+        self.assertEqual(c1d["layout"], "face_crop")
+
+        # 2. Clean wide 2-shot (left host + right guest at 1080p) -> stacked 50/50 split_2shot (ZERO blur, ZERO stretch)
         c2 = smart_reframe._classify_shot([[(120, 200, 180, 200), (1600, 210, 180, 200)]], 1920, 1080)
-        self.assertEqual(c2["layout"], "wide_fit")
-        self.assertEqual(c2["crop"], "")
+        self.assertEqual(c2["layout"], "split_2shot")
+        self.assertTrue(c2["crop"].startswith("crop=960:852:"))
+        self.assertTrue(c2["crop2"].startswith("crop=960:852:960:"))
+
+        # 2b. Wide 3-person shot -> wide_fit blur (never cuts a third speaker)
+        c2b = smart_reframe._classify_shot([[(120, 200, 150, 170), (900, 200, 150, 170), (1650, 200, 150, 170)]], 1920, 1080)
+        self.assertEqual(c2b["layout"], "wide_fit")
 
         # 3. Single speaker drifting across shot -> wide_fit (never slices half a face off)
         c3 = smart_reframe._classify_shot([[(100, 200, 220, 240)], [(1500, 200, 220, 240)]], 1920, 1080)
@@ -1742,17 +1763,20 @@ class ClipForgeTests(unittest.TestCase):
         c4 = smart_reframe._classify_shot([[], []], 1920, 1080)
         self.assertEqual(c4["layout"], "wide_fit")
 
-        # 5. Multi-shot blur_card filtergraph uses video-only concat over continuous audio
+        # 5. Multi-shot filtergraph supports face_crop_full, split_2shot, face_crop, and wide_fit cleanly
         fg = smart_reframe.build_blur_card_filtergraph(
             [
-                {"start": 0.0, "end": 4.0, "dur": 4.0, "layout": "face_crop", "crop": "crop=1022:1080:400:0"},
-                {"start": 4.0, "end": 10.0, "dur": 6.0, "layout": "wide_fit", "crop": ""},
+                {"start": 0.0, "end": 3.0, "dur": 3.0, "layout": "face_crop_full", "crop": "crop=606:1080:656:0"},
+                {"start": 3.0, "end": 6.0, "dur": 3.0, "layout": "split_2shot", "crop": "crop=960:852:0:0", "crop2": "crop=960:852:960:0"},
+                {"start": 6.0, "end": 10.0, "dur": 4.0, "layout": "wide_fit", "crop": ""},
             ],
             "[vbase]", 0.0, 10.0, ass_filter="ass=/tmp/a.ass",
         )
-        self.assertIn("concat=n=2:v=1:a=0", fg)
+        self.assertIn("concat=n=3:v=1:a=0", fg)
+        self.assertIn("scale=1080:1920:force_original_aspect_ratio=increase", fg)
+        self.assertIn("vstack=inputs=2", fg)
         self.assertIn("force_original_aspect_ratio=decrease", fg)
-        self.assertIn("crop=1022:1080:400:0", fg)
+        self.assertIn("crop=606:1080:656:0", fg)
 
         # 6. Default pipeline trim_dead_air is False (smooth continuous speech, no abrupt jump-cuts)
         import inspect

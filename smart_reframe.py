@@ -5,12 +5,18 @@ Face-aware, camera-cut-aware dynamic vertical reframing for ClipForge blur_card 
 Uses OpenCV (cv2 + built-in Haar frontal/profile cascades) when available — automatically
 re-invoking .venv/bin/python (e.g. inside supoclip-worker) if system python3 lacks cv2.
 
-Per camera shot:
-  - Single clear face (or tight cluster) that fits safely inside the vertical crop ->
-    rock-steady face-centered crop (1080x1140) over blurred 9:16 background.
-  - Wide 2-shot / spread faces / face drifts near crop edge / no confident face ->
-    full-width 16:9 fit (1080x608 on 1920x1080) over blurred 9:16 background so BOTH
-    speakers (or full scene) stay 100% visible with zero empty wall or sliced faces.
+Per camera shot (quality-first, zero stretching — aspect ratio is always preserved):
+  - Single clear face at >=720p that fits safely inside a native 9:16 strip (608x1080 on 1080p) ->
+    full-bleed `face_crop_full` (1080x1920, ZERO blur bars, exact 9:16 aspect ratio).
+  - Clean 2-speaker wide shot at >=720p (one speaker on left half, one on right half) ->
+    full-bleed stacked 50/50 `split_2shot` (1080x960 top + 1080x960 bottom using exact 9:8 crops,
+    ZERO blur bars, ZERO stretching, ~1.12x upscale).
+  - Single face slightly too close/wide for tight 9:16 (or <720p source) ->
+    `face_crop` card (1080x1140) over blurred 9:16 background (minimal blur, unclipped face).
+  - Wide 3+ person shot / drifting speaker / no confident face ->
+    full-width 16:9 `wide_fit` over blurred 9:16 background so everyone stays visible.
+
+Set CLIPFORGE_FULL_BLEED=0 to force blur-card framing on all shots.
 
 Fallback (no OpenCV or read error): single full-width 16:9 fit over blurred 9:16 bg.
 """
@@ -66,24 +72,34 @@ def _sanitize_shots_payload(data: dict, start: float, dur: float) -> dict | None
             continue
         layout = str(sh.get("layout") or "wide_fit")
         crop_expr = str(sh.get("crop") or "").strip()
-        if layout == "face_crop" and crop_expr and _is_safe_crop_expr(crop_expr):
-            clean_layout = "face_crop"
+        crop2_expr = str(sh.get("crop2") or "").strip()
+        if layout == "split_2shot" and crop_expr and crop2_expr and _is_safe_crop_expr(crop_expr) and _is_safe_crop_expr(crop2_expr):
+            clean_layout = "split_2shot"
             clean_crop = crop_expr
+            clean_crop2 = crop2_expr
+        elif layout in ("face_crop", "face_crop_full") and crop_expr and _is_safe_crop_expr(crop_expr):
+            clean_layout = layout
+            clean_crop = crop_expr
+            clean_crop2 = ""
         else:
             clean_layout = "wide_fit"
             clean_crop = ""
+            clean_crop2 = ""
         try:
             faces_seen = int(sh.get("faces_seen") or 0)
         except (TypeError, ValueError):
             faces_seen = 0
-        clean_shots.append({
+        item = {
             "start": round(s_t, 3),
             "end": round(e_t, 3),
             "dur": round(max(0.0, d_t), 3),
             "layout": clean_layout,
             "crop": clean_crop,
             "faces_seen": faces_seen,
-        })
+        }
+        if clean_crop2:
+            item["crop2"] = clean_crop2
+        clean_shots.append(item)
     if not clean_shots:
         return None
     return {
@@ -158,34 +174,85 @@ def _merge_short_shots(shots: list[dict], min_shot_dur: float = 0.9, max_shots: 
     return merged
 
 
-def _classify_shot(
-    samples: list[list[tuple[float, float, float, float]]],
+def _try_split_2shot(
+    frames_with_faces: list[list[tuple[float, float, float, float]]],
     iw: int,
     ih: int,
-    fg_w: int = 1080,
-    fg_h: int = 1140,
-) -> dict:
-    """Choose 'face_crop' vs 'wide_fit' safely using normalized (x, y, w, h) boxes in source pixels."""
-    if not samples or iw <= 0 or ih <= 0:
-        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+) -> dict | None:
+    """Build a zero-stretch 50/50 stacked 1080x1920 crop for clean left/right 2-speaker wide shots."""
+    two_face = [f for f in frames_with_faces if len(f) == 2]
+    if not two_face or len(two_face) < max(1, int(len(frames_with_faces) * 0.55)):
+        return None
+    # Reject shots where 3+ faces appear frequently
+    if sum(1 for f in frames_with_faces if len(f) >= 3) > max(0, int(len(frames_with_faces) * 0.2)):
+        return None
 
-    crop_w = min(iw, int((ih * fg_w / fg_h) // 2) * 2)
-    if crop_w >= int(iw * 0.96):
-        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+    left_boxes: list[tuple[float, float, float, float]] = []
+    right_boxes: list[tuple[float, float, float, float]] = []
+    mid_x = iw * 0.5
+    for f in two_face:
+        a, b = sorted(f, key=lambda bx: bx[0] + bx[2] / 2.0)
+        acx = a[0] + a[2] / 2.0
+        bcx = b[0] + b[2] / 2.0
+        # Require clean left/right separation so neither panel chops the other speaker.
+        if acx >= mid_x or bcx <= mid_x or (bcx - acx) < iw * 0.28:
+            return None
+        left_boxes.append(a)
+        right_boxes.append(b)
 
-    frames_with_faces = [f for f in samples if f]
-    if len(frames_with_faces) < max(1, int(len(samples) * 0.45)):
-        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+    # Target panel is 1080x960 (aspect = 9/8 = 1.125) — exact crop, ZERO stretching!
+    panel_aspect = 1080.0 / 960.0
+    pw = min((iw // 2 // 2) * 2, int(ih * panel_aspect // 2) * 2)
+    ph = int(round(pw / panel_aspect) // 2) * 2
+    if pw < 360 or ph < 320 or ph > ih:
+        return None
 
-    # Any sampled frame with 2+ faces spread across >= 38% of frame width -> wide 2-shot!
-    for f in frames_with_faces:
-        if len(f) >= 2:
-            left_x = min(x for x, _, _, _ in f)
-            right_x = max(x + w for x, _, w, _ in f)
-            if (right_x - left_x) >= iw * 0.38:
-                return {"layout": "wide_fit", "crop": "", "faces_seen": len(f)}
+    def _panel_crop(boxes: list[tuple[float, float, float, float]], x_min: int, x_max: int) -> str | None:
+        cxs = sorted(bx + bw / 2.0 for bx, _, bw, _ in boxes)
+        cys = sorted(by + bh / 2.0 for _, by, _, bh in boxes)
+        med_cx = cxs[len(cxs) // 2]
+        med_cy = cys[len(cys) // 2]
+        max_fw = max(bw for _, _, bw, _ in boxes)
+        if max_fw * 1.65 > pw:
+            return None
+        cx0 = int(round(med_cx - pw / 2.0))
+        cx0 = max(x_min, min(x_max - pw, cx0))
+        cx0 = (cx0 // 2) * 2
+        cy0 = int(round(med_cy - ph * 0.40))
+        cy0 = max(0, min(ih - ph, cy0))
+        cy0 = (cy0 // 2) * 2
+        pad = pw * 0.04
+        if min(bx for bx, _, _, _ in boxes) < cx0 + pad or max(bx + bw for bx, _, bw, _ in boxes) > cx0 + pw - pad:
+            return None
+        return f"crop={pw}:{ph}:{cx0}:{cy0}"
 
-    # Collect largest face per frame (and verify no secondary face escapes the crop)
+    half = (iw // 2 // 2) * 2
+    c_left = _panel_crop(left_boxes, 0, half)
+    c_right = _panel_crop(right_boxes, half, iw)
+    if not (c_left and c_right):
+        return None
+
+    return {
+        "layout": "split_2shot",
+        "crop": c_left,
+        "crop2": c_right,
+        "faces_seen": 2,
+    }
+
+
+def _try_face_crop_box(
+    frames_with_faces: list[list[tuple[float, float, float, float]]],
+    iw: int,
+    ih: int,
+    *,
+    target_w: int,
+    target_h: int,
+    fw_mult: float,
+    layout_name: str,
+) -> dict | None:
+    crop_w = min(iw, int((ih * target_w / target_h) // 2) * 2)
+    if crop_w >= int(iw * 0.96) or crop_w < 240:
+        return None
     all_lefts: list[float] = []
     all_rights: list[float] = []
     centers: list[float] = []
@@ -200,28 +267,80 @@ def _classify_shot(
         for bx, _, bw, _ in f:
             all_lefts.append(bx)
             all_rights.append(bx + bw)
-
     centers.sort()
     med_cx = centers[len(centers) // 2]
-
-    # Too close-up or face moves widely -> full-width 16:9 keeps everything unclipped
-    if max_fw * 2.1 > crop_w:
-        return {"layout": "wide_fit", "crop": "", "faces_seen": max_faces}
-
+    if max_fw * fw_mult > crop_w:
+        return None
     crop_x = int(round(med_cx - crop_w / 2.0))
     crop_x = max(0, min(iw - crop_w, crop_x))
     crop_x = (crop_x // 2) * 2
-
-    # Ensure no detected face gets clipped near the left/right edges of the vertical crop
     pad = crop_w * 0.04
     if min(all_lefts) < (crop_x + pad) or max(all_rights) > (crop_x + crop_w - pad):
-        return {"layout": "wide_fit", "crop": "", "faces_seen": max_faces}
-
+        return None
     return {
-        "layout": "face_crop",
+        "layout": layout_name,
         "crop": f"crop={crop_w}:{ih}:{crop_x}:0",
         "faces_seen": max_faces,
     }
+
+
+def _classify_shot(
+    samples: list[list[tuple[float, float, float, float]]],
+    iw: int,
+    ih: int,
+    fg_w: int = 1080,
+    fg_h: int = 1140,
+) -> dict:
+    """Choose best zero-stretch layout:
+    1) full-bleed 9:16 `face_crop_full` (no blur) when single face fits cleanly at >=720p
+    2) full-bleed 50/50 `split_2shot` (no blur) for clean left/right 2-speaker wide shots at >=720p
+    3) `face_crop` card (1080x1140 over blur) when single speaker is slightly too close/moving for 9:16
+    4) `wide_fit` (full 16:9 over blur) for wide 3+ person shots, drifting speakers, or no faces
+    """
+    if not samples or iw <= 0 or ih <= 0:
+        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+
+    frames_with_faces = [f for f in samples if f]
+    if len(frames_with_faces) < max(1, int(len(samples) * 0.45)):
+        return {"layout": "wide_fit", "crop": "", "faces_seen": 0}
+
+    allow_full_bleed = (
+        ih >= 720
+        and os.getenv("CLIPFORGE_FULL_BLEED", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
+
+    # Check if any frame has 2+ spread faces
+    has_wide_multi = any(
+        len(f) >= 2 and (max(x + w for x, _, w, _ in f) - min(x for x, _, _, _ in f)) >= iw * 0.38
+        for f in frames_with_faces
+    )
+    if has_wide_multi:
+        if allow_full_bleed:
+            split = _try_split_2shot(frames_with_faces, iw, ih)
+            if split is not None:
+                return split
+        max_f = max(len(f) for f in frames_with_faces)
+        return {"layout": "wide_fit", "crop": "", "faces_seen": max_f}
+
+    # Priority 1: native full-bleed 9:16 (608x1080 on 1080p -> 1080x1920, ZERO blur, ZERO stretch)
+    if allow_full_bleed:
+        full_9x16 = _try_face_crop_box(
+            frames_with_faces, iw, ih,
+            target_w=1080, target_h=1920, fw_mult=1.85, layout_name="face_crop_full",
+        )
+        if full_9x16 is not None:
+            return full_9x16
+
+    # Priority 2: wider centered face_crop card over blur (no face slicing, gentle blur)
+    card = _try_face_crop_box(
+        frames_with_faces, iw, ih,
+        target_w=fg_w, target_h=fg_h, fw_mult=2.1, layout_name="face_crop",
+    )
+    if card is not None:
+        return card
+
+    max_faces = max(len(f) for f in frames_with_faces)
+    return {"layout": "wide_fit", "crop": "", "faces_seen": max_faces}
 
 
 def _analyze_with_cv2(src_path: str, start: float, dur: float, fg_w: int = 1080, fg_h: int = 1140) -> dict:
@@ -311,7 +430,12 @@ def _analyze_with_cv2(src_path: str, start: float, dur: float, fg_w: int = 1080,
                 **info,
             }
             # Coalesce consecutive identical layouts so FFmpeg filtergraph stays minimal
-            if out_shots and out_shots[-1]["layout"] == entry["layout"] and out_shots[-1]["crop"] == entry["crop"]:
+            if (
+                out_shots
+                and out_shots[-1]["layout"] == entry["layout"]
+                and out_shots[-1]["crop"] == entry["crop"]
+                and out_shots[-1].get("crop2", "") == entry.get("crop2", "")
+            ):
                 out_shots[-1]["end"] = entry["end"]
                 out_shots[-1]["dur"] = round(out_shots[-1]["end"] - out_shots[-1]["start"], 3)
                 out_shots[-1]["faces_seen"] = max(out_shots[-1]["faces_seen"], entry["faces_seen"])
@@ -388,16 +512,34 @@ def _single_blur_card_chain(
     layout: str,
     crop_expr: str,
     *,
+    crop2_expr: str = "",
     fg_w: int = 1080,
     fg_h: int = 1140,
     y_offset: int = -40,
     idx: int = 0,
 ) -> str:
-    """Build one shot's 1080x1920 blurred-background video filter chain."""
+    """Build one shot's 1080x1920 video filter chain (full-bleed zero-stretch when safe, blur fallback otherwise)."""
     bg_l = f"[bg_{idx}]"
     fg_l = f"[fg_{idx}]"
     bg2_l = f"[bg2_{idx}]"
     fg2_l = f"[fg2_{idx}]"
+    if layout == "face_crop_full" and crop_expr:
+        return (
+            f"{in_lbl}{crop_expr},"
+            f"scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop=1080:1920,setsar=1{out_lbl};"
+        )
+    if layout == "split_2shot" and crop_expr and crop2_expr:
+        top_l = f"[s2t_{idx}]"
+        bot_l = f"[s2b_{idx}]"
+        top2_l = f"[s2t2_{idx}]"
+        bot2_l = f"[s2b2_{idx}]"
+        return (
+            f"{in_lbl}split=2{top_l}{bot_l};"
+            f"{top_l}{crop_expr},scale=1080:960:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:960,setsar=1{top2_l};"
+            f"{bot_l}{crop2_expr},scale=1080:960:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:960,setsar=1{bot2_l};"
+            f"{top2_l}{bot2_l}vstack=inputs=2,setsar=1{out_lbl};"
+        )
     if layout == "face_crop" and crop_expr:
         y_pos = (1920 - fg_h) // 2 + y_offset
         return (
@@ -439,7 +581,7 @@ def build_blur_card_filtergraph(
         s0 = shots[0]
         chain = _single_blur_card_chain(
             v_lbl, "[vpre]", s0.get("layout", "wide_fit"), s0.get("crop", ""),
-            fg_w=fg_w, fg_h=fg_h, y_offset=y_offset, idx=0,
+            crop2_expr=s0.get("crop2", ""), fg_w=fg_w, fg_h=fg_h, y_offset=y_offset, idx=0,
         )
         return f"{chain}[vpre]null{tail_ass},setsar=1,format=yuv420p[v];"
 
@@ -455,7 +597,7 @@ def build_blur_card_filtergraph(
         parts.append(
             _single_blur_card_chain(
                 f"[st{i}]", f"[so{i}]", s.get("layout", "wide_fit"), s.get("crop", ""),
-                fg_w=fg_w, fg_h=fg_h, y_offset=y_offset, idx=i,
+                crop2_expr=s.get("crop2", ""), fg_w=fg_w, fg_h=fg_h, y_offset=y_offset, idx=i,
             )
         )
         concat_ins.append(f"[so{i}]")
