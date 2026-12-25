@@ -1122,6 +1122,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         entry["duration_sec"] = float(data["duration_sec"])
                     if data.get("render_mode"):
                         entry["render_mode"] = str(data["render_mode"]).strip()
+                    _ap.check_duplicate_segment(entry)
                     items.append(entry)
                     _ap._atomic_write_json(qpath, items)
                 self._send_json(HTTPStatus.OK, {"ok": True, "id": clip_id})

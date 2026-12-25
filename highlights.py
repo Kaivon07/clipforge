@@ -18,10 +18,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Callable
 
+_URL_RE = re.compile(r"(?i)(?:https?://\S+|www\.\S+)")
 CHAT_REACTION_RE = re.compile(
     r"(?i:\b(?:kekw|omegalul|lulw|pog|poggers|pogchamp|clip|clipped|insane|clutch|no way|omg|wtf|holy|cooked|crazy|gg|w{2,}|l{2,})\b)"
-    r"|(?-i:\b[WL]\b)"
+    r"|(?-i:\bW\b)"
 )
+_REACTION_TAG_RE = re.compile(r"^\[(laughter|applause|cheering|crowd cheering|gasp|screaming)\]$", re.I)
+CHAT_LAG_SEC = 8
 CHAT_NOISE_RE = re.compile(
     r"\b(giveaway|raffle|enter to win|type !|use code|drop your|discord\.gg|subscribe)\b",
     re.I,
@@ -46,8 +49,12 @@ def parse_json3_words(subs_raw: str) -> list[tuple[float, str]]:
         ev_end = (t0 + ev_dur) if ev_dur > 0 else (next_ev_t0 if next_ev_t0 and next_ev_t0 > t0 else t0 + 3000.0)
         for s_idx, seg in enumerate(segs):
             txt = seg.get("utf8", "").replace("\n", " ").strip()
-            if not txt or (txt.startswith("[") and txt.endswith("]")):
+            if not txt:
                 continue
+            if txt.startswith("[") and txt.endswith("]"):
+                if not _REACTION_TAG_RE.match(txt):
+                    continue
+                txt = txt.lower()
             seg_s = float(t0 + (seg.get("tOffsetMs") or 0))
             nxt_off = None
             for ns in segs[s_idx + 1 :]:
@@ -170,10 +177,11 @@ def score_live_chat_bursts(
                 msg_text = " ".join(parts_msg)
                 break
         if msg_text:
-            if CHAT_NOISE_RE.search(msg_text):
+            clean_msg = _URL_RE.sub(" ", msg_text)
+            if CHAT_NOISE_RE.search(clean_msg):
                 noise_bins[sec] += 1
-            elif CHAT_REACTION_RE.search(msg_text):
-                emote_bins[sec] += len(CHAT_REACTION_RE.findall(msg_text))
+            elif CHAT_REACTION_RE.search(clean_msg):
+                emote_bins[sec] += len(CHAT_REACTION_RE.findall(clean_msg))
 
     if max_sec < 10 or not bins:
         return []
@@ -200,9 +208,11 @@ def score_live_chat_bursts(
         if vel_ratio < 1.6 and react_hits < 3:
             continue
         score = round(min(100.0, vel_ratio * 20.0 + react_hits * 4.5 + min(18.0, msg_count * 0.4)), 1)
+        # Shift window earlier to capture the moment viewers reacted to (chat lags live events by ~8s)
+        clip_s = max(0, s - CHAT_LAG_SEC)
         scored.append({
-            "start_sec": s,
-            "end_sec": s + w_len,
+            "start_sec": clip_s,
+            "end_sec": clip_s + w_len,
             "duration_sec": float(w_len),
             "msg_count": msg_count,
             "reaction_hits": react_hits,

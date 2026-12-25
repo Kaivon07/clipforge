@@ -147,7 +147,17 @@ def remap_words_for_segments(words: list[dict], clip_start: float, keep_segments
     return remapped, total_dur
 
 
-_SAFE_CROP_TERM_RE = re.compile(r"^(?:[0-9.]+|\bin_?[wh]\b|\bi[wh]\b|[wh]|[+\-*/()\s])+$")
+_SAFE_CROP_CHARS_RE = re.compile(r"^[0-9.in_wh+\-*/()]+$")
+_SAFE_CROP_ATOM_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|in_[wh]|i[wh]|[wh])$")
+
+
+def _is_safe_crop_term(term: str) -> bool:
+    """Linear-time (ReDoS-free) validator for a single FFmpeg crop arithmetic term."""
+    compact = re.sub(r"\s+", "", term)
+    if not compact or not _SAFE_CROP_CHARS_RE.match(compact):
+        return False
+    atoms = [tok for tok in re.split(r"[+\-*/()]+", compact) if tok]
+    return bool(atoms) and all(_SAFE_CROP_ATOM_RE.match(tok) for tok in atoms)
 
 
 def validate_crop_filter(expr: str, label: str = "crop") -> str:
@@ -164,8 +174,7 @@ def validate_crop_filter(expr: str, label: str = "crop") -> str:
     if len(parts) not in (2, 4):
         raise ValueError(f"{label} must have 2 or 4 colon-separated terms (crop=w:h[:x:y]): {s!r}")
     for part in parts:
-        p = part.strip()
-        if not p or not _SAFE_CROP_TERM_RE.match(p):
+        if not part.strip() or not _is_safe_crop_term(part):
             raise ValueError(f"Invalid term {part!r} in {label} filter expression: {s!r}")
     return f"crop={':'.join(p.strip() for p in parts)}"
 

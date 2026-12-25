@@ -25,7 +25,7 @@ reframe = ["opencv-python-headless>=4.8,<5"]
 clipforge = "clipforge:main"
 
 [tool.setuptools]
-py-modules = ["clipforge", "auth_youtube", "discovery", "highlights", "reranker", "pipeline", "scout_trends", "render_clip", "autopost", "dashboard"]
+py-modules = ["clipforge", "auth_youtube", "discovery", "highlights", "reranker", "pipeline", "scout_trends", "render_clip", "smart_reframe", "autopost", "dashboard"]
 include-package-data = true
 
 [tool.setuptools.data-files]

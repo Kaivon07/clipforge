@@ -726,11 +726,12 @@ class ClipForgeTests(unittest.TestCase):
         self.assertEqual(len(peaks), 1)
         self.assertGreaterEqual(peaks[0]["start_sec"], 60)
 
-        # 3. Tightened chat regex ignores lowercase single-letter w/l while keeping W/L, www, clutch, pog
+        # 3. Tightened chat regex ignores lowercase w/l and bare L while keeping W, LLL, standalone www, clutch, pog
         self.assertIsNone(highlights.CHAT_REACTION_RE.search("hello world"))
         self.assertIsNone(highlights.CHAT_REACTION_RE.search("w l"))
+        self.assertIsNone(highlights.CHAT_REACTION_RE.search("L"))
         self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("W"))
-        self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("L"))
+        self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("LLL"))
         self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("www"))
         self.assertIsNotNone(highlights.CHAT_REACTION_RE.search("insane clutch"))
 
@@ -1838,6 +1839,123 @@ class ClipForgeTests(unittest.TestCase):
         # 6. pipeline.py and clipforge.py queue writes acquire publish lock
         self.assertIn("acquire_publish_lock", (ROOT / "pipeline.py").read_text(encoding="utf-8"))
         self.assertIn("acquire_publish_lock", (ROOT / "clipforge.py").read_text(encoding="utf-8"))
+
+    def test_dec25_audit_fixes_ig_idempotency_decimal_start_hooks_chat_and_redos(self) -> None:
+        import time
+        import autopost
+        import highlights
+        import pipeline
+        import render_clip
+
+        # 1. upload_instagram_reel does NOT fail if permalink or first_comment times out after media_publish
+        def fake_post(url, data=None, headers=None, timeout=None):
+            if url.endswith("/media"):
+                return type("R", (), {"ok": True, "raise_for_status": lambda s: None, "json": lambda s: {"id": "c1"}})()
+            if url.endswith("/media_publish"):
+                return type("R", (), {"ok": True, "raise_for_status": lambda s: None, "json": lambda s: {"id": "m1"}})()
+            if url.endswith("/comments"):
+                raise TimeoutError("comment timed out")
+            raise AssertionError(url)
+
+        def fake_get(url, params=None, headers=None, timeout=None):
+            if params and "status_code" in str(params.get("fields", "")):
+                return type("R", (), {"ok": True, "raise_for_status": lambda s: None, "json": lambda s: {"status_code": "FINISHED"}})()
+            if params and params.get("fields") == "permalink":
+                raise TimeoutError("permalink timed out")
+            raise AssertionError(url)
+
+        cfg = {"ig_user_id": "123", "ig_token": "tok", "ig_ver": "v22.0"}
+        with patch.object(autopost, "maybe_exchange_meta_long_lived_token", return_value=None), \
+             patch.object(autopost.requests, "post", side_effect=fake_post), \
+             patch.object(autopost.requests, "get", side_effect=fake_get):
+            out = autopost.upload_instagram_reel(cfg, "https://example.com/a.mp4", "cap", first_comment="hi")
+        self.assertEqual(out["media_id"], "m1")
+        self.assertIsNone(out["permalink"])
+        self.assertIsNone(out["comment_id"])
+
+        # 2. _suggest_hook1 skips filler words and preserves Hindi/Devanagari
+        self.assertEqual(pipeline._suggest_hook1("So yeah and then we clutched hard", "T"), "WE CLUTCHED HARD")
+        self.assertIn("भाई", pipeline._suggest_hook1("भाई ये क्या हो गया", "T"))
+
+        # 3. highlights keeps [Laughter]/[Applause] and drops [Music]
+        j3 = json.dumps({"events": [
+            {"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "[Music]"}]},
+            {"tStartMs": 1000, "dDurationMs": 1000, "segs": [{"utf8": "[Laughter]"}]},
+            {"tStartMs": 2000, "dDurationMs": 1000, "segs": [{"utf8": "insane"}]},
+        ]})
+        toks = [w for _, w in highlights.parse_json3_words(j3)]
+        self.assertIn("[laughter]", toks)
+        self.assertNotIn("[Music]", toks)
+        self.assertIn("insane", toks)
+
+        # 4. CHAT_REACTION_RE ignores www. URLs & bare L, shifts chat burst window earlier by 8s
+        self.assertIsNone(highlights.CHAT_REACTION_RE.search(highlights._URL_RE.sub(" ", "check www.example.com L take")))
+        lines = "\n".join(
+            json.dumps({"replayChatItemAction": {"videoOffsetTimeMsec": str(sec * 1000), "actions": [
+                {"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"message": {"runs": [{"text": "KEKW omg"}]}}}}}
+            ]}})
+            for sec in range(30, 50)
+        )
+        bursts = highlights.score_live_chat_bursts(lines, window_sec=15.0)
+        self.assertTrue(bursts)
+        self.assertLess(bursts[0]["start_sec"], 30)  # shifted earlier to cover pre-chat action
+
+        # 5. validate_crop_filter is linear-time (no ReDoS on long digit strings)
+        t0 = time.monotonic()
+        with self.assertRaises(ValueError):
+            render_clip.validate_crop_filter("crop=" + "9" * 40 + "x:100:0:0")
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+        # 6. pyproject.toml ships smart_reframe
+        self.assertIn('"smart_reframe"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+        # 7. pipeline keeps decimal start_sec (e.g. 12.6) and does NOT shift by audio peak by default
+        import reranker
+        import scout_trends
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            orig_p = pipeline.BASE_DIR
+            pipeline.BASE_DIR = td
+            seen_render: list[list[str]] = []
+
+            def fake_run(cmd, *a, **kw):
+                import subprocess as _sp
+                c = [str(x) for x in cmd]
+                if "render_clip.py" in " ".join(c) or ("clipforge.py" in " ".join(c) and "render" in c):
+                    seen_render.append(c)
+                    return _sp.CompletedProcess(c, 0, stdout=json.dumps({"out": str(td / "out.mp4"), "mode": "blur_card"}), stderr="")
+                if "--download-sections" in c:
+                    mp4_p = Path(c[c.index("-o") + 1].replace("%(ext)s", "mp4"))
+                    mp4_p.parent.mkdir(parents=True, exist_ok=True)
+                    mp4_p.write_bytes(b"mp4")
+                return _sp.CompletedProcess(c, 0, stdout="", stderr="")
+
+            ms_p = {
+                "title": "Test", "channel": "Jynxzi", "channel_id": "UC1", "duration": 600,
+                "subtitle_fallback_needed": True,
+                "fused_highlights": [{"start_sec": 12.6, "end_sec": 34.6, "duration_sec": 22.0, "score": 90.0, "signals_matched": ["transcript"], "snippet": "hello world"}],
+            }
+            try:
+                with patch.dict(os.environ, {"CLIPFORGE_AUDIO_SHIFT_START": ""}, clear=False), \
+                     patch.object(pipeline, "_should_use_worker", return_value=(False, "")), \
+                     patch.object(pipeline, "_transcribe_whisper_to_json3", return_value=(False, "disabled")), \
+                     patch.object(pipeline.subprocess, "run", side_effect=fake_run), \
+                     patch.object(scout_trends, "load_preset", return_value={"niche": "gaming", "official_channels": [{"creator": "Jynxzi", "channel_id": "UC1"}]}), \
+                     patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
+                     patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"target_duration_sec": "22"}}), \
+                     patch.object(scout_trends, "find_multi_signal_highlights", return_value=ms_p), \
+                     patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": [{"start_sec": 16.0, "score": 95.0, "peak_spike_vs_median_db": 10.0}]}), \
+                     patch.object(reranker, "check_rendered_keyframes_vision", return_value={"checked": False}), \
+                     patch("discovery.run_discovery_cycle", return_value={"youtube": {"candidates": []}}):
+                    res = pipeline.run_pipeline(
+                        video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                        creator="Jynxzi", execute_render=True, skip_rerank=True, allow_unverified=True, probe_multimodal=False,
+                    )
+                self.assertTrue(res.get("ok"), res)
+                rc = seen_render[0]
+                self.assertEqual(float(rc[rc.index("--start") + 1]), 10.6)  # 12.6 - sec_s(2), NOT rounded to 13 or shifted to 16!
+            finally:
+                pipeline.BASE_DIR = orig_p
 
 
 if __name__ == "__main__":

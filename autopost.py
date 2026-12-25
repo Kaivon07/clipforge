@@ -562,26 +562,34 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
     pub_resp.raise_for_status()
     media_id = pub_resp.json()["id"]
 
-    permalink_resp = requests.get(
-        f"{base}/{media_id}",
-        params={"fields": "permalink"},
-        headers=ig_headers,
-        timeout=20,
-    )
-    permalink = permalink_resp.json().get("permalink") if permalink_resp.ok else None
-
-    comment_id = None
-    if first_comment:
-        cm_resp = requests.post(
-            f"{base}/{media_id}/comments",
-            data={"message": first_comment},
+    # Reel is already live once media_publish returns media_id: never fail the publish on optional follow-up calls.
+    permalink = None
+    try:
+        permalink_resp = requests.get(
+            f"{base}/{media_id}",
+            params={"fields": "permalink"},
             headers=ig_headers,
             timeout=20,
         )
-        if cm_resp.ok:
-            comment_id = cm_resp.json().get("id")
-        else:
-            print(_redact(cfg, f"[Instagram] Warning: first comment failed: {cm_resp.text}"))
+        permalink = permalink_resp.json().get("permalink") if permalink_resp.ok else None
+    except Exception as exc:
+        print(_redact(cfg, f"[Instagram] Warning: permalink lookup failed after publish ({media_id}): {exc}"))
+
+    comment_id = None
+    if first_comment:
+        try:
+            cm_resp = requests.post(
+                f"{base}/{media_id}/comments",
+                data={"message": first_comment},
+                headers=ig_headers,
+                timeout=20,
+            )
+            if cm_resp.ok:
+                comment_id = cm_resp.json().get("id")
+            else:
+                print(_redact(cfg, f"[Instagram] Warning: first comment failed: {cm_resp.text}"))
+        except Exception as exc:
+            print(_redact(cfg, f"[Instagram] Warning: first comment request failed after publish ({media_id}): {exc}"))
 
     return {"media_id": media_id, "permalink": permalink, "comment_id": comment_id}
 
@@ -972,6 +980,10 @@ def main() -> int:
                 if attempts >= max_attempts:
                     item["status"] = "failed"
                     item.pop("next_retry_at", None)
+                    if any(p in results for p in ("youtube", "instagram")):
+                        partial_rec = dict(results)
+                        partial_rec["partial_failure"] = True
+                        append_history(partial_rec)
                     print(f"[Queue] Item [{item['id']}] failed {attempts}/{max_attempts} times; marked 'failed' so later items are not blocked.")
                 else:
                     backoff_min = 15 * (2 ** min(attempts - 1, 4))

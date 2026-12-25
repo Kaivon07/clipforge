@@ -250,11 +250,23 @@ def _transcribe_whisper_to_json3(
         return False, str(exc)[:200]
 
 
+_HOOK_FILLER_WORDS = {
+    "so", "yeah", "yes", "and", "then", "like", "um", "uh", "well", "okay", "ok",
+    "basically", "actually", "literally", "right", "now", "hey", "yo", "oh",
+}
+
+
 def _suggest_hook1(snippet: str, title: str) -> str:
     src = (snippet or title or "WATCH THIS MOMENT").strip()
-    words = re.findall(r"[A-Za-z0-9'?!-]+", src)
-    hook = " ".join(words[:6]).upper()
-    return hook[:42] or "WAIT FOR THE END"
+    tokens = [tok.strip(".,;:()[]{}\"'`—–-") for tok in src.split()]
+    tokens = [t for t in tokens if t and not (t.startswith("[") and t.endswith("]"))]
+    while len(tokens) > 3 and tokens[0].lower().strip("?!'") in _HOOK_FILLER_WORDS:
+        tokens.pop(0)
+    if not tokens:
+        return "WATCH THIS MOMENT"
+    picked = " ".join(tokens[:6])
+    hook = picked.upper() if picked.isascii() else picked
+    return hook[:42].strip() or "WATCH THIS MOMENT"
 
 
 def run_pipeline(
@@ -514,7 +526,7 @@ def run_pipeline(
                 [] if "host_agent_pinned" in (best.get("signals_matched") or []) else ["host_agent_pinned"]
             ),
         }
-    clip_start = max(0, int(best["start_sec"]))
+    clip_start = round(max(0.0, float(best["start_sec"])), 2)
     clip_dur = max(10.0, min(60.0 if start_sec_override >= 0 or "host_agent_pinned" in (best.get("signals_matched") or []) else 50.0, float(best.get("duration_sec") or chosen_dur)))
     hook1 = rerank_res.get("suggested_hook1") or _suggest_hook1(best.get("snippet", ""), title_hint)
     yt_suggested = rerank_res.get("suggested_title") or f"{hook1.title()} ({creator}) #shorts"
@@ -559,8 +571,8 @@ def run_pipeline(
     assets_dir = BASE_DIR / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
     raw_base = assets_dir / f"src_{slug}_{stamp}"
-    sec_s = max(0, clip_start - 10)
-    sec_e = clip_start + int(round(clip_dur)) + 10
+    sec_s = max(0, int(clip_start) - 10)
+    sec_e = int(clip_start) + int(round(clip_dur)) + 10
 
     video_url = scout_trends.validate_media_url(video_url)
     cached_sub_raw = str(ms.get("cached_sub_path") or "").strip()
@@ -742,7 +754,8 @@ def run_pipeline(
             plan["audio_peak_refinement"] = aud0
             cand_rel = float(aud0["start_sec"])
             if (
-                float(aud0.get("score") or 0.0) >= 35.0
+                os.getenv("CLIPFORGE_AUDIO_SHIFT_START", "").strip().lower() in ("1", "true", "yes")
+                and float(aud0.get("score") or 0.0) >= 35.0
                 and float(aud0.get("peak_spike_vs_median_db") or 0.0) >= 4.0
                 and abs(cand_rel - rel_start) <= 8.0
                 and "audio" not in best.get("signals_matched", [])
@@ -750,7 +763,7 @@ def run_pipeline(
             ):
                 best.setdefault("signals_matched", []).append("audio")
                 rel_start = cand_rel
-                clip_start = sec_s + int(round(rel_start))
+                clip_start = round(sec_s + rel_start, 2)
     except Exception:
         pass
     rel_start = float(clip_start - sec_s)
