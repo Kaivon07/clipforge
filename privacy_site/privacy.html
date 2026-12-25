@@ -52,14 +52,14 @@
     </p>
     <ul>
       <li><strong>Instagram Reels Staging (Netlify):</strong> When publishing to Instagram, the operator's rendered MP4 is temporarily uploaded to a Netlify draft deploy-preview HTTPS URL so Meta's Graph API can fetch it. The App attempts to delete the temporary deploy immediately after publishing (with retry tracking on failure).</li>
-      <li><strong>Optional AI Highlight &amp; Vision Checks:</strong> If a cloud LLM or vision provider (e.g., OpenAI, Anthropic, Google Gemini) is configured instead of a local server (e.g., Ollama, LM Studio), video metadata, short transcript snippets, and up to 3 rendered JPEG frames may be sent to that configured provider solely for clip ranking or quality checks.</li>
-      <li>No third-party viewer personal data is collected, sold, or stored on operator-run external databases.</li>
+      <li><strong>Optional AI Highlight &amp; Vision Checks:</strong> If a cloud LLM or vision provider (e.g., OpenAI, Anthropic, Google Gemini) is configured instead of a local server (e.g., Ollama, LM Studio) — or if <code>CLIPFORGE_LLM_PROVIDER=auto</code> falls back to a cloud API key present in your environment — video metadata, short transcript snippets, and up to 12 rendered JPEG keyframes may be sent to that provider solely for clip ranking or quality checks.</li>
+      <li>No third-party viewer personal data is collected, sold, or stored on operator-run external databases. YouTube Analytics v2 metrics typically lag 48&ndash;72 hours.</li>
     </ul>
 
     <h2>4. Retention, Deletion &amp; Revocation</h2>
     <ul>
-      <li><strong>Deletion:</strong> Remove <code>secrets/youtube_token.json</code> and <code>post_history.json</code> from your workstation, or contact <code>{{CONTACT_EMAIL}}</code>.</li>
-      <li><strong>Revocation:</strong> Revoke Google access anytime via <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener">Google Security Settings</a>.</li>
+      <li><strong>Deletion:</strong> Remove <code>secrets/youtube_token.json</code>, <code>post_history.json</code>, <code>queue.json</code>, <code>creators_db.json</code>, <code>clip_feedback.json</code>, <code>build/stats_cache.json</code>, <code>build/ig_pending_publishes.json</code>, <code>.sub_cache/</code>, and local media under <code>clips/</code> and <code>assets/</code> from your workstation, or contact <code>{{CONTACT_EMAIL}}</code>.</li>
+      <li><strong>Revocation:</strong> Revoke Google access anytime via <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener">Google Security Settings</a>, then delete the local files above.</li>
     </ul>
   </main>
 </body>

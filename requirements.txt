@@ -1,6 +1,8 @@
 google-api-python-client>=2.140.0
 google-auth-oauthlib>=1.2.1
 google-auth-httplib2>=0.2.0
-requests>=2.32.0
+httplib2>=0.32.1
+oauthlib>=4.0.0
+requests>=2.33.0
 python-dotenv>=1.0.1
-yt-dlp[default]>=2025.11.12
+yt-dlp[default]>=2026.1.1

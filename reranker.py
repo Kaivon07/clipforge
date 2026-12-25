@@ -40,6 +40,25 @@ def _is_local_url(url: str) -> bool:
     return host in _LOCAL_HOSTS
 
 
+def _validate_llm_endpoint(base_url: str) -> str:
+    """Require HTTPS for remote LLM endpoints unless CLIPFORGE_ALLOW_INSECURE_LLM_HTTP=1."""
+    s = (base_url or "").strip()
+    if not s:
+        raise ValueError("LLM endpoint URL is empty")
+    p = urlparse(s)
+    scheme = (p.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported LLM endpoint scheme: {scheme!r}")
+    if scheme == "http" and not _is_local_url(s):
+        allow_http = os.getenv("CLIPFORGE_ALLOW_INSECURE_LLM_HTTP", "").strip().lower() in ("1", "true", "yes")
+        if not allow_http:
+            raise ValueError(
+                f"Refusing plain HTTP for non-local LLM endpoint {p.hostname!r}; "
+                "use https:// (or set CLIPFORGE_ALLOW_INSECURE_LLM_HTTP=1 for a trusted private network)."
+            )
+    return s
+
+
 def _norm_root(url: str) -> str:
     s = (url or "").strip().rstrip("/")
     try:
@@ -109,7 +128,10 @@ def _ollama_running(base_url: str) -> list[str]:
 
 
 def _openai_compat_models(base_url: str, api_key: str = "") -> list[str]:
-    ep = base_url.rstrip("/")
+    try:
+        ep = _validate_llm_endpoint(base_url).rstrip("/")
+    except ValueError:
+        return []
     if ep.endswith("/chat/completions"):
         ep = ep[: -len("/chat/completions")]
     if not ep.endswith("/models"):
@@ -249,7 +271,7 @@ def _call_openai_compatible(
     hdrs = {"Content-Type": "application/json"}
     if api_key:
         hdrs["Authorization"] = f"Bearer {api_key}"
-    root = base_url.rstrip("/")
+    root = _validate_llm_endpoint(base_url).rstrip("/")
     ep = root if root.endswith("/chat/completions") else (f"{root}/chat/completions" if root.endswith("/v1") else f"{root}/v1/chat/completions")
     body: dict = {
         "model": model,
@@ -270,7 +292,16 @@ def _call_openai_compatible(
         txt = "".join(str(p.get("text") or "") for p in raw_content if isinstance(p, dict))
     else:
         txt = str(raw_content or "")
-    return _extract_json_block(txt), {"enabled": True, "provider": provider_label, "model": model, "base_url": root}
+    meta: dict = {
+        "enabled": True,
+        "provider": provider_label,
+        "model": model,
+        "base_url": root,
+    }
+    if not _is_local_url(root):
+        meta["cloud_data_sent"] = True
+        meta["frames_sent"] = len(images_b64 or [])
+    return _extract_json_block(txt), meta
 
 
 def _call_anthropic(api_key: str, model: str, prompt: str, images_b64: list[str] | None = None) -> tuple[dict, dict]:
@@ -345,9 +376,21 @@ def _call_agent_cli(prompt: str, preferred_cli: str = "") -> tuple[dict, dict]:
                 continue
             cmd = [exe, "-p", "Respond strictly with JSON as instructed on stdin. Do not call any tools."]
         else:
+            # Codex read-only mode can still read files in cwd (e.g. .env/secrets); skip in auto mode
+            # and isolate explicit opt-in invocations inside an empty temporary directory.
+            if pref != "codex":
+                continue
             cmd = [exe, "exec", "-s", "read-only", "-"]
         try:
-            proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=60)
+            with tempfile.TemporaryDirectory(prefix="clipforge_cli_") as isolated_cwd:
+                proc = subprocess.run(
+                    cmd,
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    cwd=isolated_cwd,
+                )
             if proc.returncode == 0 and proc.stdout.strip():
                 parsed = _extract_json_block(proc.stdout)
                 if parsed:

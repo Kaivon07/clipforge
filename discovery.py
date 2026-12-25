@@ -177,15 +177,34 @@ def upsert_discovered_creator(
     return rec
 
 
-def approve_creator(base_dir: Path, creator_name: str, status: str = "creator_approved") -> bool:
-    """Explicitly promote/block a creator's permission_status in creators_db.json."""
+def approve_creator(
+    base_dir: Path,
+    creator_name: str,
+    status: str = "creator_approved",
+    evidence: dict | None = None,
+) -> bool:
+    """Explicitly promote/block a creator's permission_status in creators_db.json.
+
+    Optional `evidence` records reuse-rights metadata separately from discovery state
+    (granted_by, scope, platforms, expires_at, reference_url, notes).
+    """
     if status not in ("official_feed", "creator_approved", "campaign_eligible", "blocked", "unverified_discovery"):
         raise ValueError(f"Unsupported permission status: {status}")
     db = load_creator_db(base_dir)
     key = creator_name.strip().lower()
     if key not in db["creators"]:
         return False
-    db["creators"][key]["permission_status"] = status
+    rec = db["creators"][key]
+    rec["permission_status"] = status
+    if evidence:
+        clean_ev = {
+            k: str(evidence[k]).strip()
+            for k in ("granted_by", "scope", "platforms", "expires_at", "reference_url", "notes")
+            if evidence.get(k) not in (None, "")
+        }
+        if clean_ev:
+            clean_ev["recorded_at"] = _now_iso()
+            rec["permission_evidence"] = clean_ev
     save_creator_db(base_dir, db)
     return True
 
@@ -325,8 +344,10 @@ def discover_twitch_rising_and_clips(base_dir: Path, db: dict, limit_games: int 
                     if not login or login in seen_logins or viewers < 400 or viewers > 35000:
                         continue
                     seen_logins.add(login)
-                    # Sweet spot score peaks around 1.5k-12k live viewers (rising/mid-tier engagement)
-                    score = round(min(100.0, 45.0 + (viewers ** 0.35)), 1)
+                    # Sweet-spot bell curve in log-viewer space peaking around ~4.5k viewers (1.5k-12k band).
+                    import math
+                    log_dist = abs(math.log10(max(1, viewers)) - math.log10(4500.0))
+                    score = round(max(35.0, min(95.0, 95.0 - log_dist * 35.0)), 1)
                     stream_url = f"https://www.twitch.tv/{login}/videos"
                     upsert_discovered_creator(
                         db,
@@ -362,6 +383,15 @@ def discover_twitch_rising_and_clips(base_dir: Path, db: dict, limit_games: int 
                         continue
                     views = int(cl.get("view_count") or 0)
                     bname = cl.get("broadcaster_name") or ""
+                    created_at_s = str(cl.get("created_at") or "").strip()
+                    age_hours = 24.0
+                    if created_at_s:
+                        try:
+                            ct = datetime.fromisoformat(created_at_s.replace("Z", "+00:00"))
+                            age_hours = max(0.5, (datetime.now(timezone.utc) - ct).total_seconds() / 3600.0)
+                        except ValueError:
+                            age_hours = 24.0
+                    views_per_hour = round(views / age_hours, 2)
                     out["trending_clips"].append({
                         "clip_id": cl.get("id"),
                         "creator": bname,
@@ -372,11 +402,13 @@ def discover_twitch_rising_and_clips(base_dir: Path, db: dict, limit_games: int 
                         "vod_offset": cl.get("vod_offset"),
                         "duration": dur,
                         "view_count": views,
+                        "views_per_hour": views_per_hour,
+                        "created_at": created_at_s,
                         "language": cl.get("language", ""),
                     })
 
         out["rising_streams"].sort(key=lambda x: x["discovery_score"], reverse=True)
-        out["trending_clips"].sort(key=lambda x: x["view_count"], reverse=True)
+        out["trending_clips"].sort(key=lambda x: (x.get("views_per_hour", 0.0), x["view_count"]), reverse=True)
         out["rising_streams"] = out["rising_streams"][:12]
         out["trending_clips"] = out["trending_clips"][:12]
     except Exception as exc:

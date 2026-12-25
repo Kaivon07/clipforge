@@ -1165,10 +1165,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 status = str(data.get("status") or "creator_approved").strip()
                 if not cname:
                     raise ValueError("creator is required")
-                ok = discovery.approve_creator(base_dir, cname, status=status)
+                evidence = data.get("evidence") if isinstance(data.get("evidence"), dict) else None
+                ok = discovery.approve_creator(base_dir, cname, status=status, evidence=evidence)
                 if not ok:
                     raise ValueError(f"Creator '{cname}' not found in creators_db.json")
-                self._send_json(HTTPStatus.OK, {"ok": True, "creator": cname, "status": status})
+                note = (
+                    "Discovery status updated. Record written reuse permission (evidence/scope/expiry) before publishing."
+                    if status == "creator_approved" and not evidence
+                    else ""
+                )
+                resp = {"ok": True, "creator": cname, "status": status}
+                if note:
+                    resp["note"] = note
+                self._send_json(HTTPStatus.OK, resp)
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return

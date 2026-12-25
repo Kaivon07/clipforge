@@ -57,7 +57,7 @@ def _check_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, host
     mapped = getattr(ip_obj, "ipv4_mapped", None)
     check_ips = [ip_obj] + ([mapped] if mapped is not None else [])
     for ip in check_ips:
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        if not ip.is_global:
             raise ValueError(f"Private/local IP media host blocked: {host!r}")
 
 
@@ -90,17 +90,23 @@ def validate_media_url(url: str) -> str:
         return s
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        infos = []
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve media host: {host!r} ({exc})") from exc
+    if not infos:
+        raise ValueError(f"Media host resolved to no addresses: {host!r}")
+    checked = 0
     for info in infos:
         addr = info[4][0] if info and len(info) > 4 and info[4] else ""
         if not addr:
             continue
+        checked += 1
         try:
             _check_public_ip(ipaddress.ip_address(addr.split("%", 1)[0]), host)
         except ValueError as exc:
             if "Private/local IP" in str(exc):
                 raise
+    if checked == 0:
+        raise ValueError(f"Media host resolved to no valid addresses: {host!r}")
     return s
 
 
@@ -168,7 +174,11 @@ def load_used_segments_and_history() -> tuple[dict[str, list[list[float]]], list
 
 
 def run_ytdlp_flat(target: str, limit: int = 5) -> dict:
-    target = validate_media_url(target)
+    s = str(target or "").strip()
+    if re.fullmatch(r"ytsearch([1-9]\d?):[^\x00-\x1f]+", s):
+        target = s
+    else:
+        target = validate_media_url(s)
     mode, container = resolve_worker_mode()
     if mode == "docker":
         cmd = [
@@ -280,6 +290,17 @@ def _recency_weight(ts_str: str | None, half_life_days: float = 14.0) -> float:
         return round(max(0.25, min(1.0, 0.5 ** (age_days / half_life_days))), 3)
     except Exception:
         return 0.5
+
+
+def _parse_iso_duration_sec(raw: str) -> int | None:
+    """Parse ISO-8601 YouTube duration strings like 'PT45S', 'PT2M15S', 'PT1H3M' into seconds."""
+    if not raw:
+        return None
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(raw).strip().upper())
+    if not m:
+        return None
+    h, mn, sec = (int(g) if g else 0 for g in m.groups())
+    return h * 3600 + mn * 60 + sec
 
 
 def _confidence_label(n: int) -> str:
@@ -1104,13 +1125,14 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             yt = build("youtube", "v3", credentials=creds)
             ch = yt.channels().list(part="statistics,contentDetails", mine=True).execute()["items"][0]
             uploads_pl = ch["contentDetails"]["relatedPlaylists"]["uploads"]
+            max_yt_vids = max(50, min(1000, int(os.getenv("CLIPFORGE_MAX_YT_STATS_VIDEOS", "500") or "500")))
             vids: list[str] = []
             page_token: str | None = None
-            while len(vids) < 100:
+            while len(vids) < max_yt_vids:
                 pl_resp = yt.playlistItems().list(
                     part="contentDetails",
                     playlistId=uploads_pl,
-                    maxResults=50,
+                    maxResults=min(50, max_yt_vids - len(vids)),
                     pageToken=page_token,
                 ).execute()
                 for item_pl in pl_resp.get("items", []):
@@ -1120,9 +1142,9 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                 page_token = pl_resp.get("nextPageToken")
                 if not page_token:
                     break
-            for chunk_start in range(0, len(vids[:100]), 50):
+            for chunk_start in range(0, len(vids[:max_yt_vids]), 50):
                 chunk = vids[chunk_start:chunk_start + 50]
-                for v in yt.videos().list(part="snippet,statistics", id=",".join(chunk)).execute().get("items", []):
+                for v in yt.videos().list(part="snippet,statistics,contentDetails", id=",".join(chunk)).execute().get("items", []):
                     vid = v["id"]
                     st = v.get("statistics", {})
                     views = int(st.get("viewCount", 0) or 0)
@@ -1132,13 +1154,19 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                     title = v["snippet"]["title"]
                     ana = analytics_by_vid.get(vid, {})
                     eff_views = max(views, int(ana.get("views", 0) or 0))
+                    iso_dur = (v.get("contentDetails") or {}).get("duration", "")
+                    yt_dur_sec = _parse_iso_duration_sec(iso_dur)
+                    # Shorts support up to 180s since Oct 2024; treat unknown duration (e.g. legacy mocks) as comparable.
+                    is_short = (yt_dur_sec <= 180) if yt_dur_sec is not None else True
                     yt_rows.append({
                         "video_id": vid,
                         "title": title,
                         "published_at": v["snippet"]["publishedAt"],
                         "creator": meta.get("creator") or _infer_creator(title, channels),
                         "topic": meta.get("topic") or _infer_topic(title, topic_keywords),
-                        "duration_sec": meta.get("duration_sec"),
+                        "duration_sec": meta.get("duration_sec") or yt_dur_sec,
+                        "video_duration_sec": yt_dur_sec,
+                        "is_short": is_short,
                         "render_mode": meta.get("render_mode") or "",
                         "hook1": meta.get("hook1") or "",
                         "views": eff_views,
@@ -1163,14 +1191,28 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     if ig_tok and ig_uid:
         ig_headers = {"Authorization": f"Bearer {ig_tok}"}
         try:
-            r = requests.get(
-                f"https://graph.facebook.com/{ig_ver}/{ig_uid}/media",
-                params={"fields": "id,caption,timestamp,like_count,comments_count,permalink", "limit": 15},
-                headers=ig_headers,
-                timeout=15,
-            )
-            r.raise_for_status()
-            for m in r.json().get("data", []):
+            max_ig_media = max(15, min(200, int(os.getenv("CLIPFORGE_MAX_IG_STATS_MEDIA", "50") or "50")))
+            ig_media_items: list[dict] = []
+            next_url: str | None = f"https://graph.facebook.com/{ig_ver}/{ig_uid}/media"
+            next_params: dict | None = {"fields": "id,caption,timestamp,like_count,comments_count,permalink", "limit": min(25, max_ig_media)}
+            while next_url and len(ig_media_items) < max_ig_media:
+                r = requests.get(
+                    next_url,
+                    params=next_params,
+                    headers=ig_headers,
+                    timeout=15,
+                )
+                r.raise_for_status()
+                body = r.json()
+                ig_media_items.extend(body.get("data", []))
+                raw_next = ((body.get("paging") or {}).get("next") or "").strip()
+                # Only follow Meta Graph pagination URLs on graph.facebook.com over HTTPS.
+                if raw_next.startswith("https://graph.facebook.com/"):
+                    next_url = raw_next
+                    next_params = None
+                else:
+                    next_url = None
+            for m in ig_media_items[:max_ig_media]:
                 mid = m["id"]
                 meta = meta_by_ig.get(mid, {})
                 cap = (m.get("caption") or "").replace("\n", " ")
@@ -1214,14 +1256,15 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         except Exception as exc:
             ig_error = re.sub(r"access_token=[^&\s'\"]+", "access_token=[REDACTED]", str(exc))
 
-    by_creator = defaultdict(lambda: {"clips": 0, "yt_views": 0, "ig_views": 0, "ig_reach": 0, "saves_shares": 0, "likes_comments": 0, "ret_pcts": []})
-    by_topic = defaultdict(lambda: {"clips": 0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": []})
+    by_creator = defaultdict(lambda: {"clips": 0, "yt_clips": 0, "ig_clips": 0, "ig_measured_clips": 0, "yt_views": 0, "ig_views": 0, "ig_reach": 0, "saves_shares": 0, "likes_comments": 0, "ret_pcts": []})
+    by_topic = defaultdict(lambda: {"clips": 0, "yt_clips": 0, "ig_clips": 0, "ig_measured_clips": 0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": []})
 
     for r in yt_rows:
         for bucket, key in ((by_creator, r["creator"]), (by_topic, r["topic"])):
             if not key:
                 continue
             bucket[key]["clips"] += 1
+            bucket[key]["yt_clips"] += 1
             bucket[key]["yt_views"] += r["views"]
             if r.get("avg_view_pct") is not None:
                 bucket[key]["ret_pcts"].append(r["avg_view_pct"])
@@ -1229,15 +1272,27 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             by_creator[r["creator"]]["likes_comments"] += r["likes"] + r["comments"]
             by_creator[r["creator"]]["saves_shares"] += (r.get("shares") or 0)
 
+    yt_ids_seen = {r["video_id"] for r in yt_rows}
+    ig_to_yt_id = {
+        h["instagram"].get("media_id"): h["youtube"].get("video_id")
+        for h in enriched_hist
+        if h.get("instagram", {}).get("media_id")
+    }
     for r in ig_rows:
-        ig_v = r.get("views") or 0
+        ig_v_opt = r.get("views")
+        ig_v = ig_v_opt or 0
         ig_r = r.get("reach") or 0
         ss = (r.get("saved") or 0) + (r.get("shares") or 0)
+        paired_yt = ig_to_yt_id.get(r["media_id"])
+        is_ig_only = not (paired_yt and paired_yt in yt_ids_seen)
         for bucket, key in ((by_creator, r["creator"]), (by_topic, r["topic"])):
             if not key:
                 continue
-            if bucket[key]["clips"] == 0:
-                bucket[key]["clips"] = 1
+            if is_ig_only:
+                bucket[key]["clips"] += 1
+            bucket[key]["ig_clips"] += 1
+            if ig_v_opt is not None:
+                bucket[key]["ig_measured_clips"] += 1
             bucket[key]["ig_views"] += ig_v
             bucket[key]["saves_shares"] += ss
         if r["creator"]:
@@ -1249,16 +1304,26 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             {
                 "creator": k,
                 "clips": v["clips"],
+                "yt_clips": v["yt_clips"],
+                "ig_clips": v["ig_clips"],
                 "yt_views": v["yt_views"],
                 "ig_views": v["ig_views"],
                 "ig_reach": v["ig_reach"],
                 "saves_plus_shares": v["saves_shares"],
                 "likes_comments": v["likes_comments"],
+                "avg_yt_views": round(v["yt_views"] / v["yt_clips"], 1) if v["yt_clips"] > 0 else None,
+                "avg_ig_views": round(v["ig_views"] / v["ig_measured_clips"], 1) if v["ig_measured_clips"] > 0 else None,
+                "avg_saves_plus_shares": round(v["saves_shares"] / max(1, v["clips"]), 2),
                 "avg_yt_retention_pct": round(sum(v["ret_pcts"]) / len(v["ret_pcts"]), 1) if v["ret_pcts"] else None,
             }
             for k, v in by_creator.items()
         ],
-        key=lambda x: (x["saves_plus_shares"], x["ig_views"] + x["yt_views"], x["likes_comments"]),
+        key=lambda x: (
+            x["avg_saves_plus_shares"],
+            (x["avg_yt_views"] or 0.0) + (x["avg_ig_views"] or 0.0),
+            x["avg_yt_retention_pct"] or 0.0,
+            x["saves_plus_shares"],
+        ),
         reverse=True,
     )
     topic_rank = sorted(
@@ -1269,23 +1334,28 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                 "yt_views": v["yt_views"],
                 "ig_views": v["ig_views"],
                 "saves_plus_shares": v["saves_shares"],
+                "avg_saves_plus_shares": round(v["saves_shares"] / max(1, v["clips"]), 2),
+                "avg_yt_views": round(v["yt_views"] / v["yt_clips"], 1) if v["yt_clips"] > 0 else None,
+                "avg_ig_views": round(v["ig_views"] / v["ig_measured_clips"], 1) if v["ig_measured_clips"] > 0 else None,
                 "avg_yt_retention_pct": round(sum(v["ret_pcts"]) / len(v["ret_pcts"]), 1) if v["ret_pcts"] else None,
             }
             for k, v in by_topic.items()
         ],
-        key=lambda x: (x["saves_plus_shares"], x["ig_views"] + x["yt_views"]),
+        key=lambda x: (x["avg_saves_plus_shares"], (x["avg_yt_views"] or 0.0) + (x["avg_ig_views"] or 0.0)),
         reverse=True,
     )
 
+    # Filter YouTube baselines to Shorts-comparable uploads (<=180s) when available.
+    yt_baseline_rows = [r for r in yt_rows if r.get("is_short", True)] or yt_rows
     ig_with_views = [r for r in ig_rows if r.get("views") is not None]
     avg_ig_views = round(sum(r["views"] for r in ig_with_views) / len(ig_with_views)) if ig_with_views else None
-    avg_yt_views = round(sum(r["views"] for r in yt_rows) / len(yt_rows), 1) if yt_rows else 0.0
-    sorted_yt_views = sorted(r["views"] for r in yt_rows)
+    avg_yt_views = round(sum(r["views"] for r in yt_baseline_rows) / len(yt_baseline_rows), 1) if yt_baseline_rows else 0.0
+    sorted_yt_views = sorted(r["views"] for r in yt_baseline_rows)
     median_yt_views = round(statistics.median(sorted_yt_views), 1) if sorted_yt_views else 0.0
     p25_yt_views = round(sorted_yt_views[max(0, (len(sorted_yt_views) - 1) // 4)], 1) if sorted_yt_views else 0.0
-    engaged_vals = [r["engaged_views"] for r in yt_rows if r.get("engaged_views") is not None]
+    engaged_vals = [r["engaged_views"] for r in yt_baseline_rows if r.get("engaged_views") is not None]
     median_yt_engaged = round(statistics.median(engaged_vals), 1) if engaged_vals else None
-    ret_vals = [r["avg_view_pct"] for r in yt_rows if r.get("avg_view_pct") is not None]
+    ret_vals = [r["avg_view_pct"] for r in yt_baseline_rows if r.get("avg_view_pct") is not None]
     avg_yt_ret = round(sum(ret_vals) / len(ret_vals), 1) if ret_vals else None
     median_yt_ret = round(statistics.median(ret_vals), 1) if ret_vals else None
 
@@ -1306,8 +1376,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         return dur_buckets[-1]["name"]
 
     matched_clips: list[dict] = []
-    dur_agg = defaultdict(lambda: {"clips": 0, "w_sum": 0.0, "w_score": 0.0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": [], "lifts": []})
-    mode_agg = defaultdict(lambda: {"clips": 0, "w_sum": 0.0, "w_score": 0.0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": [], "lifts": []})
+    dur_agg = defaultdict(lambda: {"clips": 0, "yt_measured": 0, "ig_measured": 0, "w_sum": 0.0, "w_score": 0.0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": [], "lifts": []})
+    mode_agg = defaultdict(lambda: {"clips": 0, "yt_measured": 0, "ig_measured": 0, "w_sum": 0.0, "w_score": 0.0, "yt_views": 0, "ig_views": 0, "saves_shares": 0, "ret_pcts": [], "lifts": []})
     short_title_rows: list[dict] = []
     long_title_rows: list[dict] = []
     hooked_rows: list[dict] = []
@@ -1396,10 +1466,16 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
 
         for agg, key in ((dur_agg, bucket_name), (mode_agg, mode_name)):
             agg[key]["clips"] += 1
-            agg[key]["w_sum"] += w
-            agg[key]["w_score"] += comp_score * w
-            agg[key]["yt_views"] += yt_v
-            agg[key]["ig_views"] += ig_v or 0
+            if y:
+                agg[key]["yt_measured"] += 1
+                agg[key]["yt_views"] += yt_v
+            if ig_v is not None:
+                agg[key]["ig_measured"] += 1
+                agg[key]["ig_views"] += ig_v
+            # Only fold measured clips into weighted score averages so missing platform fetches don't skew them.
+            if y or ig_v is not None:
+                agg[key]["w_sum"] += w
+                agg[key]["w_score"] += comp_score * w
             agg[key]["saves_shares"] += total_ss
             if yt_ret is not None:
                 agg[key]["ret_pcts"].append(yt_ret)
@@ -1411,10 +1487,12 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             {
                 label_key: k,
                 "clips": v["clips"],
+                "yt_measured_clips": v["yt_measured"],
+                "ig_measured_clips": v["ig_measured"],
                 "confidence": _confidence_label(v["clips"]),
-                "weighted_composite_score": round(v["w_score"] / max(0.01, v["w_sum"]), 1),
-                "avg_yt_views": round(v["yt_views"] / max(1, v["clips"]), 1),
-                "avg_ig_views": round(v["ig_views"] / max(1, v["clips"]), 1),
+                "weighted_composite_score": round(v["w_score"] / v["w_sum"], 1) if v["w_sum"] > 0 else None,
+                "avg_yt_views": round(v["yt_views"] / v["yt_measured"], 1) if v["yt_measured"] > 0 else None,
+                "avg_ig_views": round(v["ig_views"] / v["ig_measured"], 1) if v["ig_measured"] > 0 else None,
                 "avg_saves_plus_shares": round(v["saves_shares"] / max(1, v["clips"]), 2),
                 "total_saves_plus_shares": v["saves_shares"],
                 "avg_yt_retention_pct": round(sum(v["ret_pcts"]) / len(v["ret_pcts"]), 1) if v["ret_pcts"] else None,
@@ -1426,7 +1504,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         rows.sort(
             key=lambda x: (
                 1 if x["clips"] >= 2 else 0,
-                x["weighted_composite_score"],
+                x["weighted_composite_score"] if x["weighted_composite_score"] is not None else -1.0,
                 x["avg_saves_plus_shares"],
                 x["avg_yt_retention_pct"] or 0.0,
             ),
@@ -1536,14 +1614,18 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     }
 
     cal_rows = [m for m in matched_clips if m.get("pred_retention_score") is not None and m.get("yt_avg_view_pct") is not None]
+    mean_abs_diff = round(sum(abs(float(m["pred_retention_score"]) - float(m["yt_avg_view_pct"])) for m in cal_rows) / len(cal_rows), 1) if cal_rows else None
     reranker_calibration = {
         "measured_clips": len(cal_rows),
         "avg_predicted_retention": round(sum(float(m["pred_retention_score"]) for m in cal_rows) / len(cal_rows), 1) if cal_rows else None,
         "avg_actual_retention_pct": round(sum(float(m["yt_avg_view_pct"]) for m in cal_rows) / len(cal_rows), 1) if cal_rows else None,
-        "mean_abs_error_pts": round(sum(abs(float(m["pred_retention_score"]) - float(m["yt_avg_view_pct"])) for m in cal_rows) / len(cal_rows), 1) if cal_rows else None,
+        "mean_abs_error_pts": mean_abs_diff,
+        "mean_abs_diff_pts": mean_abs_diff,
+        "metric_note": "Directional comparison only: LLM 0-100 retention_score is subjective, not calibrated to YouTube averageViewPercentage.",
     }
     result = {
         "niche": preset.get("niche", "custom"),
+        "analytics_lag_note": "YouTube Analytics v2 typically lags 48-72h; very recent uploads may show incomplete retention/engagedViews.",
         "reranker_calibration": reranker_calibration,
         "yt_analytics_enabled": yt_analytics_enabled,
         "yt_analytics_error": yt_analytics_error,

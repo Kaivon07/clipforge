@@ -34,6 +34,16 @@ class _BytesSocket:
 
 
 class ClipForgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        dns_patch = patch.object(
+            scout_trends.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        )
+        dns_patch.start()
+        self.addCleanup(dns_patch.stop)
+
     def test_proportional_word_timing_and_utf8_and_apostrophe_escape(self) -> None:
         raw = json.dumps({
             "events": [{
@@ -1865,10 +1875,12 @@ class ClipForgeTests(unittest.TestCase):
             raise AssertionError(url)
 
         cfg = {"ig_user_id": "123", "ig_token": "tok", "ig_ver": "v22.0"}
-        with patch.object(autopost, "maybe_exchange_meta_long_lived_token", return_value=None), \
-             patch.object(autopost.requests, "post", side_effect=fake_post), \
-             patch.object(autopost.requests, "get", side_effect=fake_get):
-            out = autopost.upload_instagram_reel(cfg, "https://example.com/a.mp4", "cap", first_comment="hi")
+        with tempfile.TemporaryDirectory() as ig_td:
+            with patch.object(autopost, "BASE_DIR", Path(ig_td)), \
+                 patch.object(autopost, "maybe_exchange_meta_long_lived_token", return_value=None), \
+                 patch.object(autopost.requests, "post", side_effect=fake_post), \
+                 patch.object(autopost.requests, "get", side_effect=fake_get):
+                out = autopost.upload_instagram_reel(cfg, "https://example.com/a.mp4", "cap", first_comment="hi")
         self.assertEqual(out["media_id"], "m1")
         self.assertIsNone(out["permalink"])
         self.assertIsNone(out["comment_id"])
@@ -1989,6 +2001,85 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("smart_reframe.py", docker_src)
         install_src = (ROOT / "install.sh").read_text(encoding="utf-8")
         self.assertIn(".[reframe]", install_src)
+
+    def test_dec25_zip_audit_fixes_ssrf_llm_analytics_and_ig_pending(self) -> None:
+        # 1. SSRF: CGNAT 100.64.0.1 blocked and gaierror fails closed
+        with self.assertRaises(ValueError):
+            scout_trends.validate_media_url("https://100.64.0.1/video.mp4")
+        with patch.object(scout_trends.socket, "getaddrinfo", side_effect=scout_trends.socket.gaierror("NXDOMAIN")):
+            with self.assertRaises(ValueError):
+                scout_trends.validate_media_url("https://nonexistent.example.invalid/watch?v=1")
+
+        # 2. reranker: remote HTTP blocked unless opted in; local HTTP allowed; codex skipped in auto mode
+        with patch.dict(os.environ, {"CLIPFORGE_ALLOW_INSECURE_LLM_HTTP": ""}, clear=False):
+            with self.assertRaises(ValueError):
+                reranker._validate_llm_endpoint("http://api.example.com/v1")
+            self.assertEqual(reranker._validate_llm_endpoint("http://127.0.0.1:11434"), "http://127.0.0.1:11434")
+            self.assertEqual(reranker._validate_llm_endpoint("https://api.example.com/v1"), "https://api.example.com/v1")
+        with patch.dict(os.environ, {"CLIPFORGE_AGENT_CLI": "auto"}, clear=False):
+            with patch.object(reranker, "detect_agent_clis", return_value=["codex"]), \
+                 patch.object(reranker.shutil, "which", return_value="/usr/bin/codex"), \
+                 patch.object(reranker.subprocess, "run") as mock_run:
+                res, meta = reranker._call_agent_cli("prompt")
+                self.assertEqual(res, {})
+                self.assertFalse(meta["enabled"])
+                mock_run.assert_not_called()
+
+        # 3. highlights: duration_sec recalculated when transcript overrides heatmap cluster boundaries
+        fused = highlights.fuse_highlight_signals(
+            heatmap_peaks=[{"start_sec": 100.0, "end_sec": 120.0, "score": 90.0}],
+            transcript_peaks=[{"start_sec": 102.5, "end_sec": 131.0, "score": 85.0, "snippet": "full arc"}],
+        )
+        self.assertEqual(fused[0]["start_sec"], 102.5)
+        self.assertEqual(fused[0]["end_sec"], 131.0)
+        self.assertEqual(fused[0]["duration_sec"], 28.5)
+
+        # 4. ISO duration parser + IG-only clip counting + pending publish persistence on lost response
+        self.assertEqual(scout_trends._parse_iso_duration_sec("PT45S"), 45)
+        self.assertEqual(scout_trends._parse_iso_duration_sec("PT2M15S"), 135)
+        self.assertEqual(scout_trends._parse_iso_duration_sec("PT1H2M3S"), 3723)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            import requests as _req
+            calls = []
+
+            def fake_post(url, data=None, headers=None, timeout=None):
+                calls.append(url)
+                if url.endswith("/media"):
+                    return type("R", (), {"ok": True, "status_code": 200, "json": lambda _s: {"id": "cont_99"}, "text": "{}"})()
+                raise _req.Timeout("read timed out after accept")
+
+            def fake_get(url, params=None, headers=None, timeout=None):
+                return type("R", (), {"ok": True, "status_code": 200, "raise_for_status": lambda _s: None, "json": lambda _s: {"status_code": "FINISHED"}})()
+
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost, "maybe_exchange_meta_long_lived_token", lambda _cfg: None), \
+                 patch.object(autopost.requests, "post", side_effect=fake_post), \
+                 patch.object(autopost.requests, "get", side_effect=fake_get):
+                with self.assertRaises(RuntimeError) as ctx:
+                    autopost.upload_instagram_reel({"ig_user_id": "u1", "ig_token": "tok", "ig_ver": "v27.0"}, "https://x.netlify.app/a.mp4", "cap")
+                self.assertIn("ambiguous", str(ctx.exception))
+            pending = json.loads((base / "build" / "ig_pending_publishes.json").read_text(encoding="utf-8"))
+            self.assertIn("cont_99", pending)
+            self.assertEqual(pending["cont_99"]["status"], "ambiguous")
+
+        # 5. discovery.approve_creator records optional permission evidence separately
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = {"version": 1, "creators": {"alice": {"creator": "Alice", "permission_status": "unverified_discovery"}}}
+            discovery.save_creator_db(base, db)
+            ok = discovery.approve_creator(base, "Alice", status="creator_approved", evidence={"granted_by": "Alice", "scope": "shorts", "expires_at": "2027-01-01"})
+            self.assertTrue(ok)
+            saved = discovery.load_creator_db(base)["creators"]["alice"]
+            self.assertEqual(saved["permission_evidence"]["scope"], "shorts")
+
+        # 6. privacy.html matches max 12 keyframes and documents full deletion list
+        priv = (ROOT / "privacy_site" / "privacy.html").read_text(encoding="utf-8")
+        self.assertIn("12 rendered JPEG keyframes", priv)
+        self.assertIn("stats_cache.json", priv)
+        self.assertIn("ig_pending_publishes.json", priv)
+        self.assertIn("creators_db.json", priv)
 
 
 if __name__ == "__main__":

@@ -290,9 +290,11 @@ def fuse_highlight_signals(
                     cl["snippet"] = cand["snippet"]
                     cl["start_sec"] = cs  # prefer pause-aligned speech boundaries (preserving decimals)
                     cl["end_sec"] = ce
+                    cl["duration_sec"] = round(float(ce - cs), 1)
                 elif sig_name == "heatmap" and "transcript" not in cl["signals_matched"]:
                     cl["start_sec"] = cs
                     cl["end_sec"] = ce
+                    cl["duration_sec"] = round(float(ce - cs), 1)
                 placed = True
                 break
         if not placed:

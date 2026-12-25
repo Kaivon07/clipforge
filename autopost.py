@@ -553,14 +553,50 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
     else:
         raise TimeoutError(f"Instagram container {container_id} did not finish processing within 180s")
 
-    pub_resp = requests.post(
-        f"{base}/{cfg['ig_user_id']}/media_publish",
-        data={"creation_id": container_id},
-        headers=ig_headers,
-        timeout=30,
-    )
-    pub_resp.raise_for_status()
-    media_id = pub_resp.json()["id"]
+    pending_path = BASE_DIR / "build" / "ig_pending_publishes.json"
+    pending_records: dict = {}
+    if pending_path.exists():
+        try:
+            loaded = json.loads(pending_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                pending_records = loaded
+        except Exception:
+            pending_records = {}
+    pending_records[str(container_id)] = {
+        "container_id": str(container_id),
+        "video_url_hint": str(public_video_url)[:120],
+        "caption_prefix": str(caption or "")[:80],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "status": "publishing",
+    }
+    _atomic_write_json(pending_path, pending_records)
+
+    try:
+        pub_resp = requests.post(
+            f"{base}/{cfg['ig_user_id']}/media_publish",
+            data={"creation_id": container_id},
+            headers=ig_headers,
+            timeout=30,
+        )
+        pub_resp.raise_for_status()
+        media_id = pub_resp.json()["id"]
+    except requests.RequestException as exc:
+        pending_records[str(container_id)]["status"] = "ambiguous"
+        pending_records[str(container_id)]["error"] = _redact(cfg, str(exc))[:240]
+        _atomic_write_json(pending_path, pending_records)
+        raise RuntimeError(
+            _redact(
+                cfg,
+                f"Instagram media_publish outcome ambiguous for container {container_id}: {exc}. "
+                f"Check your Instagram account before retrying to avoid duplicate Reels (saved in {pending_path.name}).",
+            )
+        ) from exc
+
+    pending_records.pop(str(container_id), None)
+    try:
+        _atomic_write_json(pending_path, pending_records)
+    except Exception:
+        pass
 
     # Reel is already live once media_publish returns media_id: never fail the publish on optional follow-up calls.
     permalink = None
