@@ -18,6 +18,9 @@ dependencies = [
     "yt-dlp[default]>=2025.11.12",
 ]
 
+[project.optional-dependencies]
+reframe = ["opencv-python-headless>=4.8,<5"]
+
 [project.scripts]
 clipforge = "clipforge:main"
 

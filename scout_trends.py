@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -52,6 +53,14 @@ HIST_PATH = BASE_DIR / "post_history.json"
 QUEUE_PATH = BASE_DIR / "queue.json"
 
 
+def _check_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, host: str) -> None:
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    check_ips = [ip_obj] + ([mapped] if mapped is not None else [])
+    for ip in check_ips:
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f"Private/local IP media host blocked: {host!r}")
+
+
 def validate_media_url(url: str) -> str:
     """Restrict media/feed URLs passed to yt-dlp to public http(s) hosts and reject SSRF/option strings."""
     s = str(url or "").strip()
@@ -67,16 +76,31 @@ def validate_media_url(url: str) -> str:
         or "." not in host
     ):
         raise ValueError(f"Private or non-public media host blocked: {host!r}")
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
-        ip_obj = None
+        # Catch non-canonical IPv4 literals (127.1, 0x7f.0.0.1, 0177.0.0.1, decimal ints)
+        try:
+            ip_obj = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            ip_obj = None
     if ip_obj is not None:
-        mapped = getattr(ip_obj, "ipv4_mapped", None)
-        check_ips = [ip_obj] + ([mapped] if mapped is not None else [])
-        for ip in check_ips:
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                raise ValueError(f"Private/local IP media host blocked: {host!r}")
+        _check_public_ip(ip_obj, host)
+        return s
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        infos = []
+    for info in infos:
+        addr = info[4][0] if info and len(info) > 4 and info[4] else ""
+        if not addr:
+            continue
+        try:
+            _check_public_ip(ipaddress.ip_address(addr.split("%", 1)[0]), host)
+        except ValueError as exc:
+            if "Private/local IP" in str(exc):
+                raise
     return s
 
 
@@ -454,11 +478,14 @@ def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = N
     src = Path(media_path)
     win_sec = float(window_sec or preset.get("transcript_peak_window_sec") or 20.0)
     mode, container = resolve_worker_mode()
+    copied_peak_path = ""
     if mode == "docker":
-        c_path = f"/app/assets/_peak_{src.name}" if not str(src).startswith("/app/") else str(src)
-        if not str(src).startswith("/app/"):
+        is_container_path = str(src).startswith(("/app/", "/tmp/clipforge_assets/"))
+        c_path = str(src) if is_container_path else f"/app/assets/_peak_{os.getpid()}_{src.name}"
+        if not is_container_path:
             subprocess.run(["docker", "exec", container, "mkdir", "-p", "/app/assets"], check=True)
             subprocess.run(["docker", "cp", str(src), f"{container}:{c_path}"], check=True)
+            copied_peak_path = c_path
         cmd = [
             "docker", "exec", container, "ffmpeg", "-hide_banner", "-nostats",
             "-i", c_path, "-af", "aresample=8000,asetnsamples=n=8000:p=0,astats=metadata=1:reset=1,ametadata=print:file=-", "-f", "null", "-",
@@ -472,7 +499,11 @@ def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = N
             "-i", str(src), "-af", "aresample=8000,asetnsamples=n=8000:p=0,astats=metadata=1:reset=1,ametadata=print:file=-", "-f", "null", "-",
         ]
 
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=90)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=90)
+    finally:
+        if copied_peak_path:
+            subprocess.run(["docker", "exec", container, "rm", "-f", copied_peak_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     per_sec: list[float] = []
     for line in proc.stdout.splitlines():
         if "lavfi.astats.Overall.RMS_level=" in line:

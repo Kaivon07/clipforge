@@ -657,7 +657,7 @@ def _finalize_rerank_decision(parsed: dict, meta: dict, shortlist: list[dict]) -
             a_s = _clamp_score(cs_item.get("appeal_score"))
             r_s = _clamp_score(cs_item.get("retention_score"))
             s_s = _clamp_score(cs_item.get("sharing_score"))
-            if r_s is not None and min_ret > 0 and r_s < min_ret:
+            if min_ret > 0 and (r_s is None or r_s < min_ret):
                 continue
             rank_val = (a_s or 0.0) * 0.45 + (s_s or 0.0) * 0.35 + (r_s or 0.0) * 0.20
             viable.append((rank_val, cidx, a_s, r_s, s_s))
@@ -672,10 +672,19 @@ def _finalize_rerank_decision(parsed: dict, meta: dict, shortlist: list[dict]) -
     appeal_score = _clamp_score(parsed.get("appeal_score"))
     retention_score = _clamp_score(parsed.get("retention_score"))
     sharing_score = _clamp_score(parsed.get("sharing_score"))
-    if verdict == "approve" and retention_score is not None and min_ret > 0 and retention_score < min_ret:
+    three_obj_present = (
+        appeal_score is not None
+        or sharing_score is not None
+        or (isinstance(cand_scores, list) and bool(cand_scores))
+    )
+    if verdict == "approve" and min_ret > 0 and (
+        (retention_score is not None and retention_score < min_ret)
+        or (retention_score is None and three_obj_present)
+    ):
         verdict = "reject_all"
+        detail = "missing retention_score" if retention_score is None else f"{retention_score} < {min_ret}"
         clean_reason = _sanitize_text_field(
-            f"Retention gate blocked candidate ({retention_score} < {min_ret}): {clean_reason}", 160
+            f"Retention gate blocked candidate ({detail}): {clean_reason}", 160
         )
     if verdict == "reject_all":
         return {

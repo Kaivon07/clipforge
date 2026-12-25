@@ -465,6 +465,7 @@ def main() -> None:
     args = ap.parse_args()
 
     prof = load_crop_profile(args.crop_profile, args.crop_profiles_file)
+    explicit_crop = bool((args.crop or "").strip())
     explicit_cam_crop = bool((args.cam_crop or "").strip())
     args.mode = args.mode or prof.get("mode") or "blur_card"
     args.cam_height = args.cam_height if args.cam_height > 0 else int(prof.get("cam_height") or 760)
@@ -539,30 +540,34 @@ def main() -> None:
         if args.mode == "blur_card":
             fg_h = 1140
             ass_expr = f"ass={esc_ass}:fontsdir={esc_fonts}"
+            crop_pre = f"{args.crop}," if explicit_crop else ""
             use_smart = False
-            try:
-                import smart_reframe as _sr
-                if len(keep_segments) == 1:
-                    reframe_info = _sr.analyze_shots(src_path, args.start, args.dur, fg_w=1080, fg_h=fg_h)
-                else:
-                    reframe_info = _sr._fallback_wide(0.0, final_dur, "multi_keep_wide_fit")
-                v_chain = _sr.build_blur_card_filtergraph(
-                    reframe_info.get("shots") or [], v_lbl,
-                    args.start, final_dur,
-                    fg_w=1080, fg_h=fg_h, y_offset=-40,
-                    ass_filter=ass_expr,
-                )
-                fc = f"{trim_pre}{v_chain}{audio_tail}"
-                use_smart = True
-            except Exception:
-                use_smart = False
+            if not explicit_crop:
+                try:
+                    import smart_reframe as _sr
+                    if len(keep_segments) == 1:
+                        reframe_info = _sr.analyze_shots(src_path, args.start, args.dur, fg_w=1080, fg_h=fg_h)
+                    else:
+                        reframe_info = _sr._fallback_wide(0.0, final_dur, "multi_keep_wide_fit")
+                    v_chain = _sr.build_blur_card_filtergraph(
+                        reframe_info.get("shots") or [], v_lbl,
+                        args.start, final_dur,
+                        fg_w=1080, fg_h=fg_h, y_offset=-40,
+                        ass_filter=ass_expr,
+                    )
+                    fc = f"{trim_pre}{v_chain}{audio_tail}"
+                    use_smart = True
+                except Exception:
+                    use_smart = False
             if not use_smart:
+                if explicit_crop:
+                    reframe_info = {"mode": "blur_card_explicit_crop", "shots": []}
                 fc = (
                     f"{trim_pre}"
                     f"{v_lbl}split=2[bg][fg];"
                     f"[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
                     f"gblur=sigma=20,eq=brightness=-0.05:saturation=1.20,scale=1080:1920,setsar=1[bg2];"
-                    f"[fg]scale=1080:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fg2];"
+                    f"[fg]{crop_pre}scale=1080:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fg2];"
                     f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2-40,{ass_expr},setsar=1,format=yuv420p[v];"
                     f"{audio_tail}"
                 )

@@ -1782,6 +1782,63 @@ class ClipForgeTests(unittest.TestCase):
         self.assertEqual(s_c, 10.2)
         self.assertGreaterEqual(e_c, 35.0)  # skipped "why?" and "quit. Because" to finish on "payoff."
 
+    def test_audit_security_and_reliability_regressions(self) -> None:
+        import smart_reframe
+
+        # 1. SSRF validator blocks alternate IPv4 notations and DNS-resolved private IPs
+        for bad in ("http://127.1/", "http://0x7f.0.0.1/", "http://0177.0.0.1/", "http://2130706433/"):
+            with self.assertRaises(ValueError, msg=bad):
+                scout_trends.validate_media_url(bad)
+        fake_loopback = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+        with patch.object(scout_trends.socket, "getaddrinfo", return_value=fake_loopback):
+            with self.assertRaises(ValueError):
+                scout_trends.validate_media_url("http://rebind.example.com/video")
+        fake_pub = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        with patch.object(scout_trends.socket, "getaddrinfo", return_value=fake_pub):
+            self.assertEqual(scout_trends.validate_media_url("https://www.youtube.com/watch?v=abc123def45"), "https://www.youtube.com/watch?v=abc123def45")
+
+        # 2. smart_reframe never uses cwd-relative .venv/bin/python and sanitizes delegated crop expressions
+        cands = smart_reframe._delegate_python_candidates()
+        self.assertFalse(any(c == ".venv/bin/python" or not Path(c).is_absolute() for c in cands))
+        self.assertTrue(smart_reframe._is_safe_crop_expr("crop=1022:1080:400:0"))
+        self.assertFalse(smart_reframe._is_safe_crop_expr("crop=iw:ih,movie=/etc/passwd"))
+        san = smart_reframe._sanitize_shots_payload(
+            {"shots": [{"start": 0, "end": 5, "dur": 5, "layout": "face_crop", "crop": "crop=iw:ih,movie=/etc/passwd"}]},
+            0.0, 5.0,
+        )
+        self.assertIsNotNone(san)
+        self.assertEqual(san["shots"][0]["layout"], "wide_fit")
+        self.assertEqual(san["shots"][0]["crop"], "")
+
+        # 3. Retention gate fails closed when retention_score is omitted (None)
+        rr_cands = [{"start_sec": 10, "end_sec": 28, "snippet": "test", "signals_matched": ["transcript"]}]
+        missing_ret = reranker._finalize_rerank_decision(
+            {"verdict": "approve", "best_idx": 0, "appeal_score": 90, "sharing_score": 85},
+            {"provider": "t", "model": "m"},
+            rr_cands,
+        )
+        self.assertEqual(missing_ret["verdict"], "reject_all")
+
+        # 4. Gaming Hinglish keyword list excludes ambiguous ASCII "are"
+        gaming_preset = json.loads((ROOT / "presets" / "gaming.json").read_text(encoding="utf-8"))
+        self.assertNotIn("are", gaming_preset["hook_keywords_by_lang"]["hi"])
+
+        # 5. Docker find_audio_peaks treats /tmp/clipforge_assets/ as container-side (no docker cp)
+        seen_cmds: list[list[str]] = []
+        class _FakeProc:
+            stdout = "lavfi.astats.Overall.RMS_level=-20.0\n" * 8
+        def _fake_run(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            return _FakeProc()
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("docker", "clipforge-worker")), \
+             patch.object(scout_trends.subprocess, "run", side_effect=_fake_run):
+            scout_trends.find_audio_peaks("/tmp/clipforge_assets/src_demo.mp4", {"transcript_peak_window_sec": 5}, window_sec=5)
+        self.assertFalse(any(len(c) > 1 and c[0] == "docker" and c[1] == "cp" for c in seen_cmds))
+
+        # 6. pipeline.py and clipforge.py queue writes acquire publish lock
+        self.assertIn("acquire_publish_lock", (ROOT / "pipeline.py").read_text(encoding="utf-8"))
+        self.assertIn("acquire_publish_lock", (ROOT / "clipforge.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

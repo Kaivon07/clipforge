@@ -854,57 +854,58 @@ def run_pipeline(
         return plan
 
     if auto_queue:
-        qpath = BASE_DIR / "queue.json"
-        items = json.loads(qpath.read_text()) if qpath.exists() else []
-        vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
-        vid_id = vid_match.group(1) if vid_match else ""
-        copy_pkg = reranker.generate_post_copy(
-            creator=creator,
-            niche=niche_label,
-            hook1=hook1,
-            youtube_title=yt_suggested,
-            snippet=str(best.get("snippet") or ""),
-            source_url=video_url,
-            topic=str(plan.get("topic") or ""),
-        )
-        plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
-        entry = {
-            "id": f"{slug}_{stamp}",
-            "status": "pending",
-            "scheduled_date": "",
-            "video_path": str(out_mp4.resolve()),
-            "target_platforms": ["youtube", "instagram"],
-            "youtube_title": yt_suggested,
-            "youtube_description": copy_pkg["youtube_description"],
-            "youtube_tags": copy_pkg["youtube_tags"],
-            "instagram_caption": copy_pkg["instagram_caption"],
-            "instagram_first_comment": copy_pkg["instagram_first_comment"],
-            "creator": creator,
-            "topic": plan["topic"],
-            "sourcing_type": "official_feed" if picked_verified else "discovered",
-            "channel_verified": picked_verified,
-            "permission_verified": False,  # Requires explicit creator approval or campaign_asset sourcing for strict publishing
-            "source_video_id": vid_id,
-            "start_sec": clip_start,
-            "end_sec": clip_start + int(round(clip_dur)),
-            "duration_sec": plan["render_result"].get("final_duration_sec", clip_dur),
-            "render_mode": plan["render_result"].get("mode", ""),
-            "hook1": hook1,
-            "hook_style": highlights.classify_hook_style(hook1) if hasattr(highlights, "classify_hook_style") else "",
-            "signals_matched": list(best.get("signals_matched") or []),
-            "appeal_score": rerank_res.get("appeal_score"),
-            "retention_score": rerank_res.get("retention_score"),
-            "sharing_score": rerank_res.get("sharing_score"),
-            "semantic_score": best.get("semantic_score"),
-            "paid_product_placement": _looks_like_sponsor(
-                f"{title_hint} {best.get('snippet', '')} {copy_pkg.get('youtube_description', '')}"
-            ),
-            "thumbnail_path": str(thumb_jpg) if thumb_jpg.exists() else "",
-        }
-        items.append(entry)
         import autopost as _ap
-        _ap._atomic_write_json(qpath, items)
-        plan["queued_id"] = entry["id"]
+        qpath = BASE_DIR / "queue.json"
+        with _ap.acquire_publish_lock(qpath.parent / ".publish.lock"):
+            items = json.loads(qpath.read_text()) if qpath.exists() else []
+            vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
+            vid_id = vid_match.group(1) if vid_match else ""
+            copy_pkg = reranker.generate_post_copy(
+                creator=creator,
+                niche=niche_label,
+                hook1=hook1,
+                youtube_title=yt_suggested,
+                snippet=str(best.get("snippet") or ""),
+                source_url=video_url,
+                topic=str(plan.get("topic") or ""),
+            )
+            plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
+            entry = {
+                "id": f"{slug}_{stamp}",
+                "status": "pending",
+                "scheduled_date": "",
+                "video_path": str(out_mp4.resolve()),
+                "target_platforms": ["youtube", "instagram"],
+                "youtube_title": yt_suggested,
+                "youtube_description": copy_pkg["youtube_description"],
+                "youtube_tags": copy_pkg["youtube_tags"],
+                "instagram_caption": copy_pkg["instagram_caption"],
+                "instagram_first_comment": copy_pkg["instagram_first_comment"],
+                "creator": creator,
+                "topic": plan["topic"],
+                "sourcing_type": "official_feed" if picked_verified else "discovered",
+                "channel_verified": picked_verified,
+                "permission_verified": False,  # Requires explicit creator approval or campaign_asset sourcing for strict publishing
+                "source_video_id": vid_id,
+                "start_sec": clip_start,
+                "end_sec": clip_start + int(round(clip_dur)),
+                "duration_sec": plan["render_result"].get("final_duration_sec", clip_dur),
+                "render_mode": plan["render_result"].get("mode", ""),
+                "hook1": hook1,
+                "hook_style": highlights.classify_hook_style(hook1) if hasattr(highlights, "classify_hook_style") else "",
+                "signals_matched": list(best.get("signals_matched") or []),
+                "appeal_score": rerank_res.get("appeal_score"),
+                "retention_score": rerank_res.get("retention_score"),
+                "sharing_score": rerank_res.get("sharing_score"),
+                "semantic_score": best.get("semantic_score"),
+                "paid_product_placement": _looks_like_sponsor(
+                    f"{title_hint} {best.get('snippet', '')} {copy_pkg.get('youtube_description', '')}"
+                ),
+                "thumbnail_path": str(thumb_jpg) if thumb_jpg.exists() else "",
+            }
+            items.append(entry)
+            _ap._atomic_write_json(qpath, items)
+            plan["queued_id"] = entry["id"]
 
     return plan
 

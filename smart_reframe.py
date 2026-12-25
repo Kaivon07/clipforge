@@ -20,9 +20,77 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+_SAFE_CROP_RE = re.compile(r"^crop=[A-Za-z0-9_.*+/() -]+:[A-Za-z0-9_.*+/() -]+(?::[A-Za-z0-9_.*+/() -]+:[A-Za-z0-9_.*+/() -]+)?$")
+
+
+def _is_safe_crop_expr(expr: str) -> bool:
+    s = str(expr or "").strip()
+    if not s:
+        return True
+    if s.count("=") != 1 or any(ch in s for ch in (",", ";", "[", "]", "'", '"', "`", "\n", "\r", "\\")):
+        return False
+    return bool(_SAFE_CROP_RE.match(s))
+
+
+def _delegate_python_candidates() -> list[str]:
+    """Resolve optional OpenCV interpreter relative to this module (never untrusted CWD)."""
+    cands: list[str] = []
+    env_py = os.getenv("CLIPFORGE_CV_PYTHON", "").strip()
+    if env_py:
+        ep = Path(env_py)
+        if ep.is_absolute():
+            cands.append(str(ep))
+    repo_venv = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
+    cands.extend([str(repo_venv), "/app/.venv/bin/python"])
+    return cands
+
+
+def _sanitize_shots_payload(data: dict, start: float, dur: float) -> dict | None:
+    raw_shots = data.get("shots")
+    if not isinstance(raw_shots, list) or not raw_shots:
+        return None
+    clean_shots: list[dict] = []
+    for sh in raw_shots:
+        if not isinstance(sh, dict):
+            continue
+        try:
+            s_t = float(sh.get("start", start))
+            e_t = float(sh.get("end", start + dur))
+            d_t = float(sh.get("dur", max(0.0, e_t - s_t)))
+        except (TypeError, ValueError):
+            continue
+        layout = str(sh.get("layout") or "wide_fit")
+        crop_expr = str(sh.get("crop") or "").strip()
+        if layout == "face_crop" and crop_expr and _is_safe_crop_expr(crop_expr):
+            clean_layout = "face_crop"
+            clean_crop = crop_expr
+        else:
+            clean_layout = "wide_fit"
+            clean_crop = ""
+        try:
+            faces_seen = int(sh.get("faces_seen") or 0)
+        except (TypeError, ValueError):
+            faces_seen = 0
+        clean_shots.append({
+            "start": round(s_t, 3),
+            "end": round(e_t, 3),
+            "dur": round(max(0.0, d_t), 3),
+            "layout": clean_layout,
+            "crop": clean_crop,
+            "faces_seen": faces_seen,
+        })
+    if not clean_shots:
+        return None
+    return {
+        "mode": str(data.get("mode") or "wide_fit"),
+        "analyzer": str(data.get("analyzer") or "delegated_cv2"),
+        "shots": clean_shots,
+    }
 
 
 def _fallback_wide(start: float, dur: float, reason: str = "fallback") -> dict:
@@ -286,11 +354,7 @@ def analyze_shots(
     except Exception:
         pass
 
-    cands = []
-    env_py = os.getenv("CLIPFORGE_CV_PYTHON", "").strip()
-    if env_py:
-        cands.append(env_py)
-    cands.extend([".venv/bin/python", "/app/.venv/bin/python"])
+    cands = _delegate_python_candidates()
     for py in cands:
         pp = Path(py)
         if not pp.is_file() or str(pp.resolve()) == str(Path(sys.executable).resolve()):
@@ -309,8 +373,10 @@ def analyze_shots(
             )
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 data = json.loads(proc.stdout.strip().splitlines()[-1])
-                if isinstance(data, dict) and data.get("shots"):
-                    return data
+                if isinstance(data, dict):
+                    sanitized = _sanitize_shots_payload(data, float(start), float(dur))
+                    if sanitized is not None:
+                        return sanitized
         except Exception:
             continue
     return _fallback_wide(start, dur, "no_cv2_wide_fallback")
@@ -543,11 +609,7 @@ def detect_facecam_box(
     except Exception:
         pass
 
-    cands = []
-    env_py = os.getenv("CLIPFORGE_CV_PYTHON", "").strip()
-    if env_py:
-        cands.append(env_py)
-    cands.extend([".venv/bin/python", "/app/.venv/bin/python"])
+    cands = _delegate_python_candidates()
     for py in cands:
         pp = Path(py)
         if not pp.is_file() or str(pp.resolve()) == str(Path(sys.executable).resolve()):
@@ -568,7 +630,15 @@ def detect_facecam_box(
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 data = json.loads(proc.stdout.strip().splitlines()[-1])
                 if isinstance(data, dict) and "found" in data:
-                    return data
+                    crop_val = str(data.get("cam_crop") or "").strip()
+                    if crop_val and not _is_safe_crop_expr(crop_val):
+                        return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "invalid_delegated_crop"}
+                    return {
+                        "found": bool(data.get("found")),
+                        "cam_crop": crop_val,
+                        "faces_hits": int(data.get("faces_hits") or 0),
+                        "reason": str(data.get("reason") or ""),
+                    }
         except Exception:
             continue
     return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_cv2"}

@@ -563,53 +563,54 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
         print(f"ERROR: Queued video must be an existing .mp4/.mov/.mkv file inside clips/: {abs_video}")
         return 1
 
-    queue_path = BASE_DIR / "queue.json"
-    items = json.loads(queue_path.read_text()) if queue_path.exists() else []
-    if any(it.get("id") == args.id for it in items):
-        print(f"ERROR: Queue item with id '{args.id}' already exists in queue.json.")
-        return 1
-
-    entry: dict = {
-        "id": args.id,
-        "status": "pending",
-        "scheduled_date": args.scheduled_date,
-        "video_path": str(abs_video),
-        "target_platforms": target_platforms,
-        "youtube_title": args.youtube_title.strip(),
-        "youtube_description": args.youtube_description.strip(),
-        "youtube_tags": [t.strip() for t in args.youtube_tags.split(",") if t.strip()],
-        "instagram_caption": args.instagram_caption.strip(),
-        "instagram_first_comment": args.instagram_first_comment.strip(),
-    }
-    if args.source_video_id:
-        entry["source_video_id"] = args.source_video_id
-    if args.source_channel_url:
-        entry["source_channel_url"] = args.source_channel_url
-    if args.start_sec is not None:
-        entry["start_sec"] = args.start_sec
-    if args.end_sec is not None:
-        entry["end_sec"] = args.end_sec
-    if args.duration_sec is not None:
-        entry["duration_sec"] = args.duration_sec
-    elif args.start_sec is not None and args.end_sec is not None:
-        entry["duration_sec"] = round(args.end_sec - args.start_sec, 1)
-    if args.creator:
-        entry["creator"] = args.creator
-    if args.topic:
-        entry["topic"] = args.topic
-    if args.game:
-        entry["game"] = args.game
-    if args.render_mode:
-        entry["render_mode"] = args.render_mode
-    if args.hook1:
-        entry["hook1"] = args.hook1
-
-    if getattr(args, "made_for_kids", None) is not None:
-        entry["made_for_kids"] = args.made_for_kids == "true"
-
-    items.append(entry)
     import autopost as _ap
-    _ap._atomic_write_json(queue_path, items)
+    queue_path = BASE_DIR / "queue.json"
+    with _ap.acquire_publish_lock(queue_path.parent / ".publish.lock"):
+        items = json.loads(queue_path.read_text()) if queue_path.exists() else []
+        if any(it.get("id") == args.id for it in items):
+            print(f"ERROR: Queue item with id '{args.id}' already exists in queue.json.")
+            return 1
+
+        entry: dict = {
+            "id": args.id,
+            "status": "pending",
+            "scheduled_date": args.scheduled_date,
+            "video_path": str(abs_video),
+            "target_platforms": target_platforms,
+            "youtube_title": args.youtube_title.strip(),
+            "youtube_description": args.youtube_description.strip(),
+            "youtube_tags": [t.strip() for t in args.youtube_tags.split(",") if t.strip()],
+            "instagram_caption": args.instagram_caption.strip(),
+            "instagram_first_comment": args.instagram_first_comment.strip(),
+        }
+        if args.source_video_id:
+            entry["source_video_id"] = args.source_video_id
+        if args.source_channel_url:
+            entry["source_channel_url"] = args.source_channel_url
+        if args.start_sec is not None:
+            entry["start_sec"] = args.start_sec
+        if args.end_sec is not None:
+            entry["end_sec"] = args.end_sec
+        if args.duration_sec is not None:
+            entry["duration_sec"] = args.duration_sec
+        elif args.start_sec is not None and args.end_sec is not None:
+            entry["duration_sec"] = round(args.end_sec - args.start_sec, 1)
+        if args.creator:
+            entry["creator"] = args.creator
+        if args.topic:
+            entry["topic"] = args.topic
+        if args.game:
+            entry["game"] = args.game
+        if args.render_mode:
+            entry["render_mode"] = args.render_mode
+        if args.hook1:
+            entry["hook1"] = args.hook1
+
+        if getattr(args, "made_for_kids", None) is not None:
+            entry["made_for_kids"] = args.made_for_kids == "true"
+
+        items.append(entry)
+        _ap._atomic_write_json(queue_path, items)
     print(f"[queue-add] Added '{args.id}' to {queue_path.name} (platforms={target_platforms}, scheduled={args.scheduled_date or 'immediate'}).")
     return 0
 
