@@ -910,6 +910,38 @@ def cleanup_posted_media(item: dict, video_path: Path) -> list[str]:
     return removed
 
 
+def check_min_hours_since_last_post(min_hours: float, run_platforms: set[str] | None = None) -> tuple[bool, str]:
+    """Return (blocked, reason) if a completed post happened within the last `min_hours`."""
+    if min_hours <= 0:
+        return False, ""
+    hist_path = BASE_DIR / "post_history.json"
+    if not hist_path.exists():
+        return False, ""
+    try:
+        hist = json.loads(hist_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, ""
+    now = datetime.now()
+    for h in reversed(hist):
+        if run_platforms and h.get("partial_failure"):
+            done_plats = {p for p in ("youtube", "instagram") if h.get(p)}
+            if done_plats and not (run_platforms & done_plats):
+                continue
+        ts_raw = str(h.get("timestamp") or h.get("posted_at") or "").strip()
+        if not ts_raw:
+            continue
+        try:
+            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if ts.tzinfo is not None:
+                ts = ts.astimezone().replace(tzinfo=None)
+        except ValueError:
+            continue
+        age_hr = (now - ts).total_seconds() / 3600.0
+        if 0 <= age_hr < min_hours:
+            return True, f"Cooldown active: last post [{h.get('id', '?')}] was {age_hr:.1f}h ago (< {min_hours:g}h); skipping."
+    return False, ""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ClipForge Auto-Poster (YouTube Shorts & Instagram Reels).")
     ap.add_argument("--check", action="store_true", help="Check configured local credentials")
@@ -919,6 +951,7 @@ def main() -> int:
     ap.add_argument("--cleanup-deploy-id", default="", help="Delete a specific Netlify draft preview deploy ID")
     ap.add_argument("--queue", default="queue.json", help="Queue JSON path relative to project")
     ap.add_argument("--platforms", default="youtube,instagram", help="Comma-separated: youtube,instagram")
+    ap.add_argument("--min-hours-since-last", type=float, default=float(os.getenv("CLIPFORGE_MIN_HOURS_BETWEEN_POSTS", "0") or "0"), help="Skip posting if a completed post occurred within this many hours (0 = disabled)")
     ap.add_argument("--mark-posted", action="store_true", help="Mark item posted even if only a subset of target_platforms ran")
     ap.add_argument("--allow-privacy-mismatch", action="store_true", help="Allow finalizing an item even if YouTube forced a different privacy status")
     ap.add_argument("--public-video-url", default="", help="Optional existing public HTTPS .mp4 URL for IG")
@@ -963,6 +996,12 @@ def main() -> int:
             item = items[idx]
             target_platforms = _parse_targets(item.get("target_platforms"))
             run_platforms = platforms & target_platforms
+            in_progress = any(p in (item.get("results") or {}) for p in ("youtube", "instagram"))
+            if not in_progress and args.min_hours_since_last > 0:
+                blocked, reason = check_min_hours_since_last_post(args.min_hours_since_last, run_platforms=run_platforms)
+                if blocked:
+                    print(reason)
+                    return 0
             video_path = validate_queue_item(item, run_platforms)
             print(f"Selected queue item [{item['id']}]: {video_path.name} -> {sorted(run_platforms)}")
 

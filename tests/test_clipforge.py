@@ -2431,6 +2431,27 @@ class ClipForgeTests(unittest.TestCase):
             self.assertIsNone(seen_ol["imgs"])
             self.assertTrue(meta.get("images_stripped_by_privacy"))
 
+        # 8. Rolling cooldown blocks recent post (<12h) but allows prior-night post (20h ago) and non-overlapping partial failure
+        from datetime import datetime, timedelta
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            now = datetime.now()
+            (base / "post_history.json").write_text(json.dumps([
+                {"id": "old", "timestamp": (now - timedelta(hours=20)).isoformat(), "youtube": {"video_id": "y1"}, "instagram": {"media_id": "i1"}},
+                {"id": "part", "timestamp": (now - timedelta(hours=2)).isoformat(), "partial_failure": True, "youtube": {"video_id": "y2"}},
+            ]), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                self.assertFalse(autopost.check_min_hours_since_last_post(12, run_platforms={"instagram"})[0])
+                self.assertTrue(autopost.check_min_hours_since_last_post(12, run_platforms={"youtube"})[0])
+                self.assertFalse(autopost.check_min_hours_since_last_post(0, run_platforms={"youtube"})[0])
+            (base / "post_history.json").write_text(json.dumps([
+                {"id": "recent", "timestamp": (now - timedelta(hours=3)).isoformat(), "youtube": {"video_id": "y1"}, "instagram": {"media_id": "i1"}},
+            ]), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                blocked, msg = autopost.check_min_hours_since_last_post(12, run_platforms={"youtube", "instagram"})
+                self.assertTrue(blocked)
+                self.assertIn("recent", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
