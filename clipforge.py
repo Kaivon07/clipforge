@@ -355,6 +355,19 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     host_ff_ok, host_ff_msg = _host_ffmpeg_ok()
 
     print(f"Host ffmpeg      : {host_ffmpeg or 'MISSING'} [{host_ff_msg}]")
+    if host_ffmpeg and host_ff_ok:
+        try:
+            enc_out = subprocess.check_output([host_ffmpeg, "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+            flt_out = subprocess.check_output([host_ffmpeg, "-hide_banner", "-filters"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+            has_x264 = "libx264" in enc_out
+            has_ass = bool(re.search(r"\bass\s+V->V\b", flt_out))
+            if not has_x264 or not has_ass:
+                missing_ff = ", ".join(x for x, flag in (("libx264", has_x264), ("libass/ass filter", has_ass)) if not flag)
+                print(f"Host ff codecs   : WARN — missing {missing_ff} (local captions/rendering need full ffmpeg build or Docker)")
+            else:
+                print("Host ff codecs   : OK (libx264 + libass)")
+        except Exception:
+            pass
     print(f"Host ffprobe     : {host_ffprobe or 'MISSING'}")
     print(f"Host yt-dlp      : {host_ytdlp or 'MISSING'}")
     if host_deno:

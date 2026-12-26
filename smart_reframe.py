@@ -3,7 +3,7 @@
 Face-aware, camera-cut-aware dynamic vertical reframing for ClipForge blur_card mode.
 
 Uses OpenCV (cv2 + built-in Haar frontal/profile cascades) when available — automatically
-re-invoking .venv/bin/python (e.g. inside supoclip-worker) if system python3 lacks cv2.
+re-invoking .venv/bin/python (Unix) or .venv\\Scripts\\python.exe (Windows) if system python lacks cv2.
 
 Per camera shot (quality-first, zero stretching — aspect ratio is always preserved):
   - Single clear face at >=720p that fits safely inside a native 9:16 strip (608x1080 on 1080p) ->
@@ -51,9 +51,20 @@ def _delegate_python_candidates() -> list[str]:
         ep = Path(env_py)
         if ep.is_absolute():
             cands.append(str(ep))
-    repo_venv = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
-    cands.extend([str(repo_venv), "/app/.venv/bin/python"])
+    repo_root = Path(__file__).resolve().parent
+    cands.extend([
+        str(repo_root / ".venv" / "bin" / "python"),
+        str(repo_root / ".venv" / "Scripts" / "python.exe"),
+        "/app/.venv/bin/python",
+    ])
     return cands
+
+
+def _reframe_timeout_sec() -> int:
+    try:
+        return max(30, min(600, int(os.getenv("CLIPFORGE_REFRAME_TIMEOUT", "120") or "120")))
+    except ValueError:
+        return 120
 
 
 def _sanitize_shots_payload(data: dict, start: float, dur: float) -> dict | None:
@@ -493,7 +504,7 @@ def analyze_shots(
                     "--fg-w", str(fg_w),
                     "--fg-h", str(fg_h),
                 ],
-                capture_output=True, text=True, timeout=60,
+                capture_output=True, text=True, timeout=_reframe_timeout_sec(),
             )
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 data = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -767,7 +778,7 @@ def detect_facecam_box(
                     "--fg-w", str(cam_w_out),
                     "--fg-h", str(cam_h_out),
                 ],
-                capture_output=True, text=True, timeout=60,
+                capture_output=True, text=True, timeout=_reframe_timeout_sec(),
             )
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 data = json.loads(proc.stdout.strip().splitlines()[-1])

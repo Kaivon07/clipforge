@@ -8,12 +8,7 @@ See also [`skills/clipforge/SKILL.md`](skills/clipforge/SKILL.md) and [`skills/c
 
 ## Step 1: Clone & Bootstrap Environment
 1. Clone `https://github.com/Kaivon07/clipforge.git` into the user's chosen workspace (or use the current cloned directory).
-2. Run `./install.sh` (macOS/Linux/WSL) — or on Windows PowerShell:
-   ```powershell
-   python -m venv .venv
-   .venv\Scripts\Activate.ps1
-   pip install -e .
-   ```
+2. Run `./install.sh` (macOS/Linux/WSL) — or on Windows PowerShell run `.\install.ps1` (or manually create `.venv`, run `.venv\Scripts\Activate.ps1`, and `pip install -e ".[reframe]"`).
 3. Make sure a working media engine exists:
    - **Easiest:** If Docker Desktop is running, run `docker compose up -d --build` so `clipforge-worker` (FFmpeg 7+, Deno, `yt-dlp[default]`, open-source fonts) handles downloads and 1080x1920 60fps renders cleanly.
    - **Local alternative:** Install `ffmpeg >= 5.1`, `yt-dlp[default]`, and `deno` cleanly on the host (on macOS: `brew install ffmpeg yt-dlp deno`).
@@ -63,4 +58,14 @@ Never throw raw `.env` key names at the user without explaining the exact page a
 ## Step 4: Verify Live & First Test Clip
 1. Run `clipforge doctor` and `clipforge publish --live-check` — confirm `[yt-analytics=YES]`, `@instagram_handle`, and `IG_GRAPH_VERSION=v27.0` (warned if `< v22`).
 2. Run `clipforge stats` (verifies `yt_analytics_enabled: true` and `ig_insights_enabled: true`).
-3. Scout & render one real test clip, **inspect all 3 verification frames visually**, queue it with `clipforge queue-add`, test `clipforge publish --dry-run`, and let the user preview/manage clips anytime in the local UI via `clipforge dashboard`!
+3. Scout & render one real test clip, **inspect the 9-frame `*_sheet.jpg` contact sheet visually**, queue it with `clipforge queue-add`, test `clipforge publish --dry-run`, and let the user preview/manage clips anytime in the local UI via `clipforge dashboard`!
+
+---
+
+## Portability Standard (Mandatory for All Future Changes)
+Every change in ClipForge must run cleanly on **macOS, Linux, and Windows** and on **low-RAM / CPU-only machines** as well as high-core workstations:
+- Never hardcode OS-specific user paths (`/Users/...`, `/opt/homebrew/...`, `/usr/share/fonts` as the only font dir) — always use `pathlib.Path`, cross-OS lookups, and `resolve_fonts_dir()`.
+- Check both `.venv/bin/python` (Unix) and `.venv/Scripts/python.exe` (Windows) when locating virtualenvs.
+- Never assume a GPU or specific CPU count/RAM tier — keep CPU `libx264` working everywhere, honor `CLIPFORGE_FFMPEG_THREADS` (`1` default, or `auto`), `CLIPFORGE_X264_PRESET`, `CLIPFORGE_WORKER_MEM`, `CLIPFORGE_WORKER_CPUS`, and configurable timeouts (`CLIPFORGE_REFRAME_TIMEOUT`, `CLIPFORGE_RENDER_TIMEOUT`, `CLIPFORGE_WHISPER_TIMEOUT`).
+- Use `CLIPFORGE_DOCKER_CONTAINER` consistently (not mismatched env var names) and avoid `shell=True`.
+- Keep CI green across **Ubuntu (Python 3.10–3.12), macOS (3.11), and Windows (3.11)** in `.github/workflows/ci.yml`.

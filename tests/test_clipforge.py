@@ -2199,6 +2199,41 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("requests>=2.33.0", pp_txt)
         self.assertIn("yt-dlp[default]>=2026.1.1", pp_txt)
 
+    def test_portability_fonts_windows_venv_preset_and_docker_mount(self) -> None:
+        import smart_reframe
+
+        # 1. resolve_fonts_dir returns empty string rather than nonexistent /usr/share/fonts
+        with patch.object(render_clip.Path, "exists", return_value=False):
+            self.assertEqual(render_clip.resolve_fonts_dir(""), "")
+        # Cross-OS candidates include macOS & Windows font locations
+        rc_src = (ROOT / "render_clip.py").read_text(encoding="utf-8")
+        self.assertIn("/Library/Fonts", rc_src)
+        self.assertIn("C:/Windows/Fonts", rc_src)
+        # Allowlisted x264 preset + auto fallback
+        with patch.dict(os.environ, {"CLIPFORGE_X264_PRESET": "ultrafast"}, clear=False):
+            self.assertEqual(render_clip._resolve_x264_preset(), "ultrafast")
+        with patch.dict(os.environ, {"CLIPFORGE_X264_PRESET": "invalid_preset"}, clear=False), \
+             patch.object(render_clip.os, "cpu_count", return_value=2):
+            self.assertEqual(render_clip._resolve_x264_preset(), "veryfast")
+
+        # 2. smart_reframe locates both Unix and Windows venv interpreters
+        cands = smart_reframe._delegate_python_candidates()
+        self.assertTrue(any(c.replace("\\", "/").endswith(".venv/bin/python") for c in cands))
+        self.assertTrue(any(c.replace("\\", "/").endswith(".venv/Scripts/python.exe") for c in cands))
+        self.assertGreaterEqual(smart_reframe._reframe_timeout_sec(), 30)
+
+        # 3. docker-compose mounts smart_reframe.py and parameterizes memory/cpus
+        dc_src = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("smart_reframe.py:/app/smart_reframe.py:ro", dc_src)
+        self.assertIn("CLIPFORGE_WORKER_MEM", dc_src)
+        self.assertIn("CLIPFORGE_WORKER_CPUS", dc_src)
+
+        # 4. CI covers Linux, macOS, and Windows; install.ps1 exists
+        ci_src = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("macos-latest", ci_src)
+        self.assertIn("windows-latest", ci_src)
+        self.assertTrue((ROOT / "install.ps1").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

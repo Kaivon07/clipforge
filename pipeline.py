@@ -53,7 +53,11 @@ def _should_use_worker(scout_mod) -> tuple[bool, str]:
             return True, container
         return False, ""
     raw_mode = os.getenv("CLIPFORGE_WORKER_MODE", "auto").strip().lower()
-    container = os.getenv("CLIPFORGE_WORKER_CONTAINER", "clipforge-worker").strip() or "clipforge-worker"
+    container = (
+        os.getenv("CLIPFORGE_DOCKER_CONTAINER", "").strip()
+        or os.getenv("CLIPFORGE_WORKER_CONTAINER", "").strip()
+        or "clipforge-worker"
+    )
     if raw_mode == "local":
         return False, ""
     if raw_mode == "docker":
@@ -218,7 +222,7 @@ def _transcribe_whisper_to_json3(
             w_sh = 'if [ -x .venv/bin/python ]; then exec .venv/bin/python -c "$1" "$2" "$3"; else exec python3 -c "$1" "$2" "$3"; fi'
             proc = subprocess.run(
                 ["docker", "exec", worker_container, "sh", "-c", w_sh, "_", w_py, str(media_path), model],
-                capture_output=True, text=True, timeout=300,
+                capture_output=True, text=True, timeout=max(120, min(1800, int(os.getenv("CLIPFORGE_WHISPER_TIMEOUT", "600") or "600"))),
             )
             if proc.returncode != 0 or not (proc.stdout or "").strip():
                 return False, f"worker whisper failed: {(proc.stderr or '')[-200:]}"
@@ -803,7 +807,7 @@ def run_pipeline(
             render_cmd.append("--trim-dead-air")
         if worker_subs_json:
             render_cmd.extend(["--subs-json", worker_subs_json, "--subs-offset", str(subs_offset_val)])
-        proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
+        proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=max(120, min(1800, int(os.getenv("CLIPFORGE_RENDER_TIMEOUT", "600") or "600"))))
         plan["render_result"] = json.loads(proc.stdout or "{}")
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
         verify_dir.mkdir(parents=True, exist_ok=True)
@@ -841,7 +845,7 @@ def run_pipeline(
         if subs_json.exists():
             render_cmd.extend(["--subs-json", str(subs_json), "--subs-offset", str(subs_offset_val)])
 
-        proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=300)
+        proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=max(120, min(1800, int(os.getenv("CLIPFORGE_RENDER_TIMEOUT", "600") or "600"))))
         plan["render_result"] = json.loads(proc.stdout or "{}")
     v_frames = plan["render_result"].get("verify_frames") or []
     v_frames = [

@@ -233,12 +233,33 @@ def build_trim_preamble(
 
 
 def resolve_fonts_dir(cli_dir: str) -> str:
+    """Locate a valid fonts directory across Docker/Linux, macOS, and Windows (empty string if none)."""
     if cli_dir and Path(cli_dir).exists():
         return cli_dir
-    for cand in ("/app/fonts", str(Path(__file__).resolve().parent / "fonts"), "/usr/share/fonts"):
+    cands = [
+        "/app/fonts",
+        str(Path(__file__).resolve().parent / "fonts"),
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/Library/Fonts",
+        "/System/Library/Fonts",
+    ]
+    windir = os.getenv("WINDIR", "").strip()
+    if windir:
+        cands.append(str(Path(windir) / "Fonts"))
+    cands.append("C:/Windows/Fonts")
+    for cand in cands:
         if Path(cand).exists():
             return cand
-    return "/usr/share/fonts"
+    return ""
+
+
+def _resolve_x264_preset() -> str:
+    allowed = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
+    raw = os.getenv("CLIPFORGE_X264_PRESET", "").strip().lower()
+    if raw in allowed:
+        return raw
+    return "veryfast" if (os.cpu_count() or 2) <= 2 else "fast"
 
 
 def _escape_ffmpeg_filter_path(path_val: str | Path) -> str:
@@ -481,7 +502,12 @@ def main() -> None:
     src_path = Path(args.src)
     target_fps = args.fps if args.fps > 0 else detect_source_fps(src_path)
     source_has_audio = has_audio_stream(src_path)
-    ff_threads = str(max(1, min(8, int(os.getenv("CLIPFORGE_FFMPEG_THREADS", "1") or "1"))))
+    raw_threads = os.getenv("CLIPFORGE_FFMPEG_THREADS", "1").strip().lower()
+    if raw_threads == "auto":
+        ff_threads = str(max(1, min(4, (os.cpu_count() or 2) // 2)))
+    else:
+        ff_threads = str(max(1, min(8, int(raw_threads or "1"))))
+    x264_preset = _resolve_x264_preset()
     fonts_dir = resolve_fonts_dir(args.fonts_dir)
 
     vdir = Path(args.verify_dir)
@@ -532,7 +558,7 @@ def main() -> None:
         )
 
         esc_ass = _escape_ffmpeg_filter_path(ass)
-        esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
+        ass_expr = f"ass={esc_ass}:fontsdir={_escape_ffmpeg_filter_path(fonts_dir)}" if fonts_dir else f"ass={esc_ass}"
         trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps, has_audio=source_has_audio)
         fade_out_st = max(0.1, final_dur - 0.22)
         audio_tail = (
@@ -544,7 +570,6 @@ def main() -> None:
         )
         if args.mode == "blur_card":
             fg_h = 1140
-            ass_expr = f"ass={esc_ass}:fontsdir={esc_fonts}"
             crop_pre = f"{args.crop}," if explicit_crop else ""
             use_smart = False
             if not explicit_crop:
@@ -588,7 +613,7 @@ def main() -> None:
                 f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h},setsar=1[topcam];"
                 f"[gp]{args.crop},scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h},setsar=1[bot];"
                 f"[topcam][bot]vstack=inputs=2,drawbox=x=0:y={seam_y}:w=1080:h=6:color=white@0.85:t=fill,"
-                f"ass={esc_ass}:fontsdir={esc_fonts},setsar=1,format=yuv420p[v];"
+                f"{ass_expr},setsar=1,format=yuv420p[v];"
                 f"{audio_tail}"
             )
 
@@ -599,7 +624,7 @@ def main() -> None:
             "-filter_complex", fc,
             "-map", "[v]", "-map", "[a]",
             "-fps_mode", "cfr", "-r", str(target_fps),
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-c:v", "libx264", "-preset", x264_preset, "-crf", "18",
             "-maxrate", "10M", "-bufsize", "16M", "-threads", ff_threads, "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
             "-movflags", "+faststart", "-shortest",

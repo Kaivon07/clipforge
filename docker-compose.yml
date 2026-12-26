@@ -12,8 +12,9 @@ services:
       - ./assets:/app/assets
       - ./clips:/app/clips
       - ./render_clip.py:/app/render_clip.py:ro
-    mem_limit: 2g
-    cpus: "2.0"
+      - ./smart_reframe.py:/app/smart_reframe.py:ro
+    mem_limit: ${CLIPFORGE_WORKER_MEM:-2g}
+    cpus: "${CLIPFORGE_WORKER_CPUS:-2.0}"
     security_opt:
       - no-new-privileges:true
     cap_drop:
