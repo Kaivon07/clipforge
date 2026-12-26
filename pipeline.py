@@ -874,7 +874,7 @@ def run_pipeline(
         import autopost as _ap
         qpath = BASE_DIR / "queue.json"
         with _ap.acquire_publish_lock(qpath.parent / ".publish.lock"):
-            items = json.loads(qpath.read_text()) if qpath.exists() else []
+            items = json.loads(qpath.read_text(encoding="utf-8")) if qpath.exists() else []
             vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
             vid_id = vid_match.group(1) if vid_match else ""
             copy_pkg = reranker.generate_post_copy(

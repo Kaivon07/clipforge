@@ -990,14 +990,16 @@ class ClipForgeTests(unittest.TestCase):
                 # Test _update_env_key handles backslash-digit values safely and preserves 0600
                 autopost._update_env_key("IG_ACCESS_TOKEN", r"new\1\2_tok")
                 self.assertIn(r"IG_ACCESS_TOKEN=new\1\2_tok", (td / ".env").read_text(encoding="utf-8"))
-                self.assertEqual(stat.S_IMODE((td / ".env").stat().st_mode), 0o600)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE((td / ".env").stat().st_mode), 0o600)
                 with self.assertRaises(ValueError):
                     autopost._update_env_key("IG_ACCESS_TOKEN", "bad\nEXTRA=1")
 
                 # Test auth_youtube._atomic_write_secret creates 0600 atomically
                 tok_file = td / "secrets" / "yt_tok.json"
                 auth_youtube._atomic_write_secret(tok_file, '{"token":"x"}')
-                self.assertEqual(stat.S_IMODE(tok_file.stat().st_mode), 0o600)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(tok_file.stat().st_mode), 0o600)
 
                 # Simulate run 1: c1 uploads YT ok, IG fails -> c1 gets backoff; run 2 picks c2 instead of blocking!
                 with patch.dict(os.environ, {"CLIPFORGE_QUEUE_MAX_ATTEMPTS": "2"}, clear=False), \

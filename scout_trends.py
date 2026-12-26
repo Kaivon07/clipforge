@@ -118,18 +118,18 @@ def load_preset(preset_arg: str = "") -> dict:
             p = BASE_DIR / "presets" / f"{preset_arg}.json"
         if not p.exists():
             raise FileNotFoundError(f"Preset not found: {preset_arg}")
-        return json.loads(p.read_text())
+        return json.loads(p.read_text(encoding="utf-8"))
 
     custom_file = BASE_DIR / "creators.json"
     if custom_file.exists():
-        return json.loads(custom_file.read_text())
+        return json.loads(custom_file.read_text(encoding="utf-8"))
 
     env_preset = os.getenv("CLIPFORGE_PRESET", "gaming").strip() or "gaming"
     p = Path(env_preset)
     if not p.exists():
         p = BASE_DIR / "presets" / f"{env_preset}.json"
     if p.exists():
-        return json.loads(p.read_text())
+        return json.loads(p.read_text(encoding="utf-8"))
     raise FileNotFoundError("No creators.json or presets/<name>.json found.")
 
 
@@ -161,7 +161,7 @@ def resolve_worker_mode() -> tuple[str, str]:
 def load_used_segments_and_history() -> tuple[dict[str, list[list[float]]], list[dict]]:
     if not HIST_PATH.exists():
         return {}, []
-    hist = json.loads(HIST_PATH.read_text())
+    hist = json.loads(HIST_PATH.read_text(encoding="utf-8"))
     used: dict[str, list[list[float]]] = {}
     for h in hist:
         vid = str(h.get("source_video_id") or "")
@@ -1055,7 +1055,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     q_by_id: dict[str, dict] = {}
     if QUEUE_PATH.exists():
         try:
-            for qi in json.loads(QUEUE_PATH.read_text()):
+            for qi in json.loads(QUEUE_PATH.read_text(encoding="utf-8")):
                 q_by_id[qi.get("id", "")] = qi
         except Exception:
             pass
@@ -1098,7 +1098,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             from google.oauth2.credentials import Credentials
             from googleapiclient.discovery import build
 
-            tok_json = json.loads(tok_file.read_text())
+            tok_json = json.loads(tok_file.read_text(encoding="utf-8"))
             granted_scopes = tok_json.get("scopes") or [
                 "https://www.googleapis.com/auth/youtube.upload",
                 "https://www.googleapis.com/auth/youtube.readonly",

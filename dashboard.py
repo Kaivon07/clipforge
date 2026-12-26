@@ -57,7 +57,7 @@ def _resolve_preset_status(base_dir: Path) -> tuple[str, bool]:
     creators_path = base_dir / "creators.json"
     if creators_path.exists():
         try:
-            niche = str(json.loads(creators_path.read_text()).get("niche") or "").strip()
+            niche = str(json.loads(creators_path.read_text(encoding="utf-8")).get("niche") or "").strip()
             if niche:
                 return niche, True
         except Exception:
@@ -78,8 +78,8 @@ def _collect_state(base_dir: Path) -> dict:
     hist_path = base_dir / "post_history.json"
     stats_cache_path = base_dir / "build" / "stats_cache.json"
 
-    queue_items = json.loads(queue_path.read_text()) if queue_path.exists() else []
-    hist_items = json.loads(hist_path.read_text()) if hist_path.exists() else []
+    queue_items = json.loads(queue_path.read_text(encoding="utf-8")) if queue_path.exists() else []
+    hist_items = json.loads(hist_path.read_text(encoding="utf-8")) if hist_path.exists() else []
 
     by_video: dict[str, dict] = {}
     for q in queue_items:
@@ -117,7 +117,7 @@ def _collect_state(base_dir: Path) -> dict:
     stats_cached = None
     if stats_cache_path.exists():
         try:
-            stats_cached = json.loads(stats_cache_path.read_text())
+            stats_cached = json.loads(stats_cache_path.read_text(encoding="utf-8"))
         except Exception:
             stats_cached = None
 
@@ -125,7 +125,7 @@ def _collect_state(base_dir: Path) -> dict:
     creators_db = []
     if creators_db_path.exists():
         try:
-            cdb = json.loads(creators_db_path.read_text())
+            cdb = json.loads(creators_db_path.read_text(encoding="utf-8"))
             creators_db = sorted(
                 (cdb.get("creators") or {}).values(),
                 key=lambda x: (float(x.get("avg_yt_views") or 0) + float(x.get("avg_ig_views") or 0), float(x.get("discovery_score") or 0)),
@@ -1095,7 +1095,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 qpath = base_dir / "queue.json"
                 import autopost as _ap
                 with _ap.acquire_publish_lock(base_dir / ".publish.lock"):
-                    items = json.loads(qpath.read_text()) if qpath.exists() else []
+                    items = json.loads(qpath.read_text(encoding="utf-8")) if qpath.exists() else []
                     if any(it.get("id") == clip_id for it in items):
                         raise ValueError(f"Queue item '{clip_id}' already exists.")
 
@@ -1201,7 +1201,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 payload = json.loads(proc.stdout)
                 cache_path = base_dir / "build" / "stats_cache.json"
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(json.dumps(payload, indent=2) + "\n")
+                cache_path.write_text(json.dumps(payload, indent=2, encoding="utf-8") + "\n")
                 self._send_json(HTTPStatus.OK, payload)
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": self._redact_env_secrets(str(exc))})
@@ -1250,7 +1250,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             try:
                 import autopost as _ap
                 with _ap.acquire_publish_lock(base_dir / ".publish.lock"):
-                    items = json.loads(qpath.read_text())
+                    items = json.loads(qpath.read_text(encoding="utf-8"))
                     new_items = [it for it in items if not (it.get("id") == target_id and it.get("status", "pending") == "pending")]
                     _ap._atomic_write_json(qpath, new_items)
                 self._send_json(HTTPStatus.OK, {"ok": True, "removed": len(items) - len(new_items)})

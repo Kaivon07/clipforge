@@ -65,7 +65,7 @@ def load_preset_defaults() -> dict:
     custom_file = BASE_DIR / "creators.json"
     if custom_file.exists():
         try:
-            return json.loads(custom_file.read_text())
+            return json.loads(custom_file.read_text(encoding="utf-8"))
         except Exception:
             pass
     p = Path(preset_val)
@@ -73,7 +73,7 @@ def load_preset_defaults() -> dict:
         p = BASE_DIR / "presets" / f"{preset_val}.json"
     if p.exists():
         try:
-            return json.loads(p.read_text())
+            return json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {"youtube_category_id": "22", "default_youtube_tags": ["shorts"], "topic_label": "topic"}
@@ -249,7 +249,7 @@ def check_status(cfg: dict, live: bool = False) -> int:
     ok = True
     if live and yt_ready:
         try:
-            tok_scopes = json.loads(cfg["yt_token"].read_text()).get("scopes") or YT_SCOPES
+            tok_scopes = json.loads(cfg["yt_token"].read_text(encoding="utf-8")).get("scopes") or YT_SCOPES
             creds = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
             if creds.expired and creds.refresh_token:
                 creds.refresh(Request())
@@ -298,7 +298,7 @@ def upload_youtube(
     if not cfg["yt_token"].exists():
         raise RuntimeError(f"Missing YouTube token at {cfg['yt_token']}. Run auth_youtube.py first.")
 
-    tok_scopes = json.loads(cfg["yt_token"].read_text()).get("scopes") or YT_SCOPES
+    tok_scopes = json.loads(cfg["yt_token"].read_text(encoding="utf-8")).get("scopes") or YT_SCOPES
     creds = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
@@ -430,7 +430,7 @@ def stage_public_mp4_netlify(cfg: dict, video_path: Path) -> tuple[str, str]:
 def _record_failed_cleanup(deploy_id: str) -> None:
     p = BASE_DIR / "failed_netlify_cleanups.json"
     try:
-        items = json.loads(p.read_text()) if p.exists() else []
+        items = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
     except Exception:
         items = []
     if deploy_id not in items:
@@ -463,7 +463,7 @@ def retry_failed_netlify_cleanups(cfg: dict) -> None:
     if not p.exists() or not cfg.get("netlify_token"):
         return
     try:
-        pending = json.loads(p.read_text())
+        pending = json.loads(p.read_text(encoding="utf-8"))
     except Exception as exc:
         print(f"[Netlify] Warning: could not parse failed_netlify_cleanups.json ({exc}); skipped retry.")
         return
@@ -776,7 +776,7 @@ def _retry_due(next_retry_raw: object, now: datetime) -> bool:
 def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_run: bool = False) -> tuple[list[dict], int | None]:
     if not queue_path.exists():
         return [], None
-    items = json.loads(queue_path.read_text())
+    items = json.loads(queue_path.read_text(encoding="utf-8"))
     today = date.today().isoformat()
     now = datetime.now()
     max_attempts = _max_queue_attempts()
@@ -815,7 +815,7 @@ def check_duplicate_segment(item: dict) -> None:
     hist_path = BASE_DIR / "post_history.json"
     if not hist_path.exists():
         return
-    hist = json.loads(hist_path.read_text())
+    hist = json.loads(hist_path.read_text(encoding="utf-8"))
     item_id = str(item.get("id") or "").strip()
     vid_name = Path(str(item.get("video_path") or "")).name.strip() if item.get("video_path") else ""
     vid = str(item.get("source_video_id") or "").strip()
@@ -839,7 +839,7 @@ def check_duplicate_segment(item: dict) -> None:
 
 def append_history(entry: dict) -> None:
     hist_path = BASE_DIR / "post_history.json"
-    hist = json.loads(hist_path.read_text()) if hist_path.exists() else []
+    hist = json.loads(hist_path.read_text(encoding="utf-8")) if hist_path.exists() else []
     hist.append(entry)
     _atomic_write_json(hist_path, hist)
 

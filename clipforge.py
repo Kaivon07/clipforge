@@ -250,14 +250,14 @@ def cmd_init(args: argparse.Namespace) -> int:
     env_path = BASE_DIR / ".env"
     if not env_path.exists():
         env_example = (BASE_DIR / ".env.example") if (BASE_DIR / ".env.example").exists() else (DATA_DIR / ".env.example")
-        env_text = env_example.read_text()
+        env_text = env_example.read_text(encoding="utf-8")
         env_text = _set_env_var(env_text, "CLIPFORGE_PRESET", preset_name)
         env_text = _set_env_var(env_text, "YOUTUBE_PRIVACY", yt_privacy)
         env_text = _set_env_var(env_text, "REQUIRE_PERMISSION_FLAG", req_perm)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_PROVIDER", llm_provider)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_BASE_URL", llm_base_url)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_MODEL", llm_model)
-        env_path.write_text(env_text)
+        env_path.write_text(env_text, encoding="utf-8")
         try:
             os.chmod(env_path, 0o600)
         except OSError:
@@ -269,7 +269,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     for fname in ("queue.json", "post_history.json"):
         p = BASE_DIR / fname
         if not p.exists():
-            p.write_text("[]\n")
+            p.write_text("[]\n", encoding="utf-8")
             print(f"[init] Initialized empty {fname}.")
 
     # Render privacy templates from tracked privacy_site/ into gitignored build/privacy_site/
@@ -579,7 +579,7 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
     import autopost as _ap
     queue_path = BASE_DIR / "queue.json"
     with _ap.acquire_publish_lock(queue_path.parent / ".publish.lock"):
-        items = json.loads(queue_path.read_text()) if queue_path.exists() else []
+        items = json.loads(queue_path.read_text(encoding="utf-8")) if queue_path.exists() else []
         if any(it.get("id") == args.id for it in items):
             print(f"ERROR: Queue item with id '{args.id}' already exists in queue.json.")
             return 1
@@ -633,7 +633,7 @@ def cmd_queue_list() -> int:
     if not queue_path.exists():
         print("queue.json does not exist yet (run `python clipforge.py init`).")
         return 0
-    items = json.loads(queue_path.read_text())
+    items = json.loads(queue_path.read_text(encoding="utf-8"))
     if not items:
         print("queue.json is empty.")
         return 0
