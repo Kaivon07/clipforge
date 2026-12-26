@@ -323,7 +323,8 @@ def upload_youtube(
             "hasPaidProductPlacement": has_ppp,
         },
     }
-    media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
+    video_mime = {".mp4": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska"}.get(video_path.suffix.lower(), "video/mp4")
+    media = MediaFileUpload(str(video_path), mimetype=video_mime, chunksize=4 * 1024 * 1024, resumable=True)
     req = yt.videos().insert(part="snippet,status,paidProductPlacementDetails", body=body, media_body=media)
 
     response = None
@@ -722,15 +723,31 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
             raise PermissionError(
                 f"REQUIRE_PERMISSION_FLAG enabled: stored permission for '{item.get('creator')}' expired ({exp_raw})"
             )
+        ev_plats_raw = ev.get("platforms")
+        if ev_plats_raw and item.get("permission_verified") is not True:
+            if isinstance(ev_plats_raw, str):
+                ev_plats = {p.strip().lower() for p in ev_plats_raw.split(",") if p.strip()}
+            elif isinstance(ev_plats_raw, (list, tuple, set)):
+                ev_plats = {str(p).strip().lower() for p in ev_plats_raw if str(p).strip()}
+            else:
+                ev_plats = set()
+            if ev_plats and not (ev_plats & {"all", "any", "*"}) and not platforms.issubset(ev_plats):
+                raise PermissionError(
+                    f"REQUIRE_PERMISSION_FLAG enabled: stored permission for '{item.get('creator')}' "
+                    f"covers {sorted(ev_plats)}, not target platforms {sorted(platforms)}"
+                )
+        has_ev_record = any(
+            str(ev.get(k) or "").strip() for k in ("granted_by", "reference_url", "scope", "notes", "platforms")
+        )
         has_reuse_perm = bool(
             item.get("permission_verified") is True
             or src_type in explicit_reuse_src
-            or (creator and db_perm in {"creator_approved", "campaign_eligible"} and not perm_expired)
+            or (creator and db_perm in {"creator_approved", "campaign_eligible"} and has_ev_record and not perm_expired)
         )
         if not has_reuse_perm:
             raise PermissionError(
                 f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' requires explicit reuse permission "
-                "(permission_verified=true, sourcing_type=creator_approved|campaign_asset, or creator_approved in creators_db.json)"
+                "(permission_verified=true, sourcing_type=creator_approved|campaign_asset, or creator_approved with permission_evidence in creators_db.json)"
             )
 
     rules = item.get("campaign_rules")
@@ -806,7 +823,7 @@ def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_ru
             continue
         try:
             validate_queue_item(item, run_plats)
-            check_duplicate_segment(item)
+            check_duplicate_segment(item, run_platforms=run_plats)
             check_creator_and_campaign_guardrails(item, run_plats)
             return items, idx
         except Exception as exc:
@@ -816,8 +833,12 @@ def find_first_runnable_queue_item(queue_path: Path, platforms: set[str], dry_ru
     return items, None
 
 
-def check_duplicate_segment(item: dict) -> None:
-    """Prevent re-posting the same clip ID/file or overlapping source video timestamp range."""
+def check_duplicate_segment(item: dict, run_platforms: set[str] | None = None) -> None:
+    """Prevent re-posting the same clip ID/file or overlapping source video timestamp range.
+
+    When `run_platforms` is provided, a `partial_failure` history entry only blocks
+    platforms that already succeeded in that record, allowing missing platforms to retry.
+    """
     hist_path = BASE_DIR / "post_history.json"
     if not hist_path.exists():
         return
@@ -828,6 +849,10 @@ def check_duplicate_segment(item: dict) -> None:
     s_new = item.get("start_sec")
     e_new = item.get("end_sec")
     for h in hist:
+        if run_platforms and h.get("partial_failure"):
+            done_plats = {p for p in ("youtube", "instagram") if h.get(p)}
+            if done_plats and not (run_platforms & done_plats):
+                continue
         if item_id and str(h.get("id") or "").strip() == item_id:
             raise RuntimeError(f"Duplicate queue clip id={item_id} already logged in post_history.json")
         if vid_name and h.get("video") and Path(str(h.get("video"))).name.strip() == vid_name:

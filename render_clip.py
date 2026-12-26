@@ -482,6 +482,7 @@ def run_media_qa(out_path: Path, probe: dict, *, expect_audio: bool = True) -> d
 
     black_sec = 0.0
     freeze_sec = 0.0
+    scan_ok = True
     if os.getenv("CLIPFORGE_MEDIA_QA", "1").strip().lower() not in ("0", "false", "no", "off"):
         try:
             proc = subprocess.run(
@@ -495,19 +496,25 @@ def run_media_qa(out_path: Path, probe: dict, *, expect_audio: bool = True) -> d
                 text=True,
                 timeout=30,
             )
-            err = proc.stderr or ""
-            for m in re.finditer(r"black_duration:([0-9.]+)", err):
-                black_sec += float(m.group(1))
-            for m in re.finditer(r"freeze_duration:\s*([0-9.]+)", err):
-                freeze_sec += float(m.group(1))
-            if black_sec >= 0.8:
-                issues.append(f"black_frames:{black_sec:.2f}s")
-            if freeze_sec >= 2.5:
-                issues.append(f"frozen_frames:{freeze_sec:.2f}s")
-        except Exception:
-            pass
+            if proc.returncode != 0:
+                scan_ok = False
+                issues.append(f"qa_scan_failed:rc={proc.returncode}")
+            else:
+                err = proc.stderr or ""
+                for m in re.finditer(r"black_duration:([0-9.]+)", err):
+                    black_sec += float(m.group(1))
+                for m in re.finditer(r"freeze_duration:\s*([0-9.]+)", err):
+                    freeze_sec += float(m.group(1))
+                if black_sec >= 0.8:
+                    issues.append(f"black_frames:{black_sec:.2f}s")
+                if freeze_sec >= 2.5:
+                    issues.append(f"frozen_frames:{freeze_sec:.2f}s")
+        except Exception as exc:
+            scan_ok = False
+            issues.append(f"qa_scan_error:{type(exc).__name__}")
     return {
         "ok": len(issues) == 0,
+        "scan_ok": scan_ok,
         "issues": issues,
         "black_sec": round(black_sec, 2),
         "freeze_sec": round(freeze_sec, 2),

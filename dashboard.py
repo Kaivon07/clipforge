@@ -10,6 +10,7 @@ Runs strictly on 127.0.0.1 by default:
 
 import argparse
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -738,9 +739,9 @@ HTML_PAGE = r"""<!doctype html>
         for (const c of STATE.creators_db) {
           const rightSide = [el("span", { text: "perm: " + (c.permission_status || "official_feed") + " · score " + (c.discovery_score ?? "-") })];
           if (c.permission_status === "unverified_discovery") {
-            const apBtn = el("button", { class: "ghost", type: "button", style: "padding:.22rem .55rem;font-size:.74rem;", text: "Approve" });
+            const apBtn = el("button", { class: "ghost", type: "button", style: "padding:.22rem .55rem;font-size:.74rem;", text: "Verify Official" });
             apBtn.addEventListener("click", async () => {
-              await api("/api/creator/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ creator: c.creator, status: "creator_approved" }) });
+              await api("/api/creator/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ creator: c.creator, status: "official_feed" }) });
               await refresh();
             });
             rightSide.push(apBtn);
@@ -1168,18 +1169,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not cname:
                     raise ValueError("creator is required")
                 evidence = data.get("evidence") if isinstance(data.get("evidence"), dict) else None
+                if status in ("creator_approved", "campaign_eligible"):
+                    has_ev = bool(
+                        evidence
+                        and any(str(evidence.get(k) or "").strip() for k in ("granted_by", "reference_url", "scope", "notes", "platforms"))
+                    )
+                    if not has_ev:
+                        raise ValueError(
+                            "Reuse approval requires permission evidence (granted_by, reference_url, scope, platforms, or notes). "
+                            "Use status='official_feed' to mark discovery verified without reuse rights."
+                        )
                 ok = discovery.approve_creator(base_dir, cname, status=status, evidence=evidence)
                 if not ok:
                     raise ValueError(f"Creator '{cname}' not found in creators_db.json")
-                note = (
-                    "Discovery status updated. Record written reuse permission (evidence/scope/expiry) before publishing."
-                    if status == "creator_approved" and not evidence
-                    else ""
-                )
-                resp = {"ok": True, "creator": cname, "status": status}
-                if note:
-                    resp["note"] = note
-                self._send_json(HTTPStatus.OK, resp)
+                self._send_json(HTTPStatus.OK, {"ok": True, "creator": cname, "status": status})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
@@ -1201,7 +1204,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 payload = json.loads(proc.stdout)
                 cache_path = base_dir / "build" / "stats_cache.json"
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(json.dumps(payload, indent=2, encoding="utf-8") + "\n")
+                cache_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
                 self._send_json(HTTPStatus.OK, payload)
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": self._redact_env_secrets(str(exc))})
@@ -1260,7 +1263,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def serve_dashboard(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> int:
+    if not _is_loopback_host(host) and os.getenv("CLIPFORGE_ALLOW_REMOTE_DASHBOARD", "").strip().lower() not in ("1", "true", "yes"):
+        print(
+            f"Refusing to bind unauthenticated dashboard to non-loopback host '{host}'. "
+            "Use 127.0.0.1/localhost (recommended), or set CLIPFORGE_ALLOW_REMOTE_DASHBOARD=1 only behind an authenticated proxy/VPN.",
+            file=sys.stderr,
+        )
+        return 1
     base_dir = _base_dir()
     server = ThreadingHTTPServer((host, port), DashboardHandler)
     server.base_dir = base_dir  # type: ignore[attr-defined]

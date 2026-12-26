@@ -2282,6 +2282,130 @@ class ClipForgeTests(unittest.TestCase):
             self.assertIsInstance(smart_reframe._find_yunet_model_path(), str)
         self.assertIn("queue_blocked_by_media_qa", (ROOT / "pipeline.py").read_text(encoding="utf-8"))
 
+    def test_dec26_second_audit_fixes(self) -> None:
+        import dashboard
+
+        # 1. dashboard.py does not pass encoding= to json.dumps (TypeError regression)
+        dash_src = (ROOT / "dashboard.py").read_text(encoding="utf-8")
+        self.assertNotIn("json.dumps(payload, indent=2, encoding=", dash_src)
+        self.assertIn("json.dumps(payload, indent=2) + \"\\n\", encoding=\"utf-8\"", dash_src)
+
+        # 2. dashboard refuses non-loopback bind without explicit opt-in
+        with patch.dict(os.environ, {"CLIPFORGE_ALLOW_REMOTE_DASHBOARD": ""}, clear=False):
+            self.assertEqual(dashboard.serve_dashboard(host="0.0.0.0", port=0, open_browser=False), 1)
+        self.assertTrue(dashboard._is_loopback_host("127.0.0.1"))
+        self.assertTrue(dashboard._is_loopback_host("::1"))
+        self.assertTrue(dashboard._is_loopback_host("localhost"))
+        self.assertFalse(dashboard._is_loopback_host("0.0.0.0"))
+
+        # 3. reranker AUTO + remote base_url honors local_only and cloud_text
+        seen_auto = {}
+
+        def fake_oa(base_url, model, prompt, *, api_key="", provider_label="openai", images_b64=None):
+            seen_auto["url"] = base_url
+            seen_auto["key"] = api_key
+            seen_auto["imgs"] = images_b64
+            return {"ok": True}, {"enabled": True, "provider": provider_label}
+
+        with patch.dict(os.environ, {
+            "CLIPFORGE_LLM_PROVIDER": "auto",
+            "CLIPFORGE_LLM_BASE_URL": "https://remote.example.com/v1",
+            "CLIPFORGE_LLM_API_KEY": "sk-remote",
+            "CLIPFORGE_LLM_PRIVACY": "local_only",
+            "OPENAI_API_KEY": "",
+        }, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[]), \
+             patch.object(reranker, "_call_openai_compatible", side_effect=fake_oa):
+            parsed, meta = reranker._call_llm_json("prompt", images_b64=["img1"])
+            self.assertEqual(parsed, {})
+            self.assertNotIn("url", seen_auto)
+            self.assertTrue(meta.get("needs_agent_rerank"))
+
+        with patch.dict(os.environ, {
+            "CLIPFORGE_LLM_PROVIDER": "auto",
+            "CLIPFORGE_LLM_BASE_URL": "https://remote.example.com/v1",
+            "CLIPFORGE_LLM_API_KEY": "sk-remote",
+            "CLIPFORGE_LLM_PRIVACY": "cloud_text",
+        }, clear=False), \
+             patch.object(reranker, "_call_openai_compatible", side_effect=fake_oa):
+            _, meta = reranker._call_llm_json("prompt", images_b64=["img1"])
+            self.assertEqual(seen_auto["url"], "https://remote.example.com/v1")
+            self.assertIsNone(seen_auto["imgs"])
+            self.assertTrue(meta.get("images_stripped_by_privacy"))
+
+        # 4. Explicit local provider never forwards global OPENAI_API_KEY
+        seen_local = {}
+
+        def fake_models(ep, key=""):
+            seen_local["models_key"] = key
+            return ["qwen"]
+
+        def fake_local_oa(base_url, model, prompt, *, api_key="", provider_label="local", images_b64=None):
+            seen_local["call_key"] = api_key
+            return {"ok": True}, {"enabled": True, "provider": provider_label}
+
+        with patch.dict(os.environ, {
+            "CLIPFORGE_LLM_PROVIDER": "lmstudio",
+            "CLIPFORGE_LLM_BASE_URL": "",
+            "CLIPFORGE_LLM_API_KEY": "",
+            "OPENAI_API_KEY": "sk-global-must-not-leak",
+        }, clear=False), \
+             patch.object(reranker, "_openai_compat_models", side_effect=fake_models), \
+             patch.object(reranker, "_call_openai_compatible", side_effect=fake_local_oa):
+            reranker._call_llm_json("prompt")
+            self.assertEqual(seen_local["models_key"], "")
+            self.assertEqual(seen_local["call_key"], "")
+
+        # 5. run_media_qa fails closed when FFmpeg scan returns nonzero or raises
+        ok_probe = {"format": {"duration": "3.0"}, "streams": [
+            {"codec_type": "video", "width": 1080, "height": 1920},
+            {"codec_type": "audio"},
+        ]}
+        with patch.dict(os.environ, {"CLIPFORGE_MEDIA_QA": "1"}, clear=False), \
+             patch.object(render_clip.subprocess, "run", return_value=type("P", (), {"returncode": 1, "stderr": "boom"})()):
+            qa = render_clip.run_media_qa(Path("x.mp4"), ok_probe, expect_audio=True)
+            self.assertFalse(qa["ok"])
+            self.assertFalse(qa["scan_ok"])
+            self.assertIn("qa_scan_failed:rc=1", qa["issues"])
+        with patch.dict(os.environ, {"CLIPFORGE_MEDIA_QA": "1"}, clear=False), \
+             patch.object(render_clip.subprocess, "run", side_effect=OSError("no ffmpeg")):
+            qa = render_clip.run_media_qa(Path("x.mp4"), ok_probe, expect_audio=True)
+            self.assertFalse(qa["ok"])
+            self.assertFalse(qa["scan_ok"])
+            self.assertIn("qa_scan_error:OSError", qa["issues"])
+
+        # 6. autopost: YouTube MIME map, platform-scoped permission evidence, and partial-failure retry
+        ap_src = (ROOT / "autopost.py").read_text(encoding="utf-8")
+        self.assertIn('"video/quicktime"', ap_src)
+        self.assertIn('"video/x-matroska"', ap_src)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = {"version": 1, "creators": {
+                "alice": {"creator": "Alice", "permission_status": "creator_approved", "permission_evidence": {"granted_by": "Alice", "platforms": "instagram"}},
+                "bob": {"creator": "Bob", "permission_status": "creator_approved"},
+            }}
+            discovery.save_creator_db(base, db)
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "true"}, clear=False):
+                # Alice IG passes; Alice YT fails platform scope
+                autopost.check_creator_and_campaign_guardrails({"id": "c1", "creator": "Alice", "sourcing_type": "official_feed"}, {"instagram"})
+                with self.assertRaises(PermissionError) as ctx:
+                    autopost.check_creator_and_campaign_guardrails({"id": "c1", "creator": "Alice", "sourcing_type": "official_feed"}, {"youtube"})
+                self.assertIn("not target platforms", str(ctx.exception))
+                # Bob has no permission_evidence record -> fails strict mode
+                with self.assertRaises(PermissionError):
+                    autopost.check_creator_and_campaign_guardrails({"id": "c2", "creator": "Bob", "sourcing_type": "official_feed"}, {"youtube"})
+
+            # Partial failure lets missing IG retry without allowing YT repost
+            (base / "post_history.json").write_text(json.dumps([{
+                "id": "clip1", "source_video_id": "v1", "start_sec": 10.0, "end_sec": 30.0,
+                "video": "clip1.mp4", "partial_failure": True, "youtube": {"video_id": "yt1"},
+            }]), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                autopost.check_duplicate_segment({"id": "clip1", "source_video_id": "v1", "start_sec": 10.0, "end_sec": 30.0, "video_path": "clip1.mp4"}, run_platforms={"instagram"})
+                with self.assertRaises(RuntimeError):
+                    autopost.check_duplicate_segment({"id": "clip1", "source_video_id": "v1", "start_sec": 10.0, "end_sec": 30.0, "video_path": "clip1.mp4"}, run_platforms={"youtube"})
+
 
 if __name__ == "__main__":
     unittest.main()

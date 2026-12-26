@@ -516,25 +516,38 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
         return _call_ollama(ep, _pick_model(installed, pref_model), prompt, images_b64=images_b64)
     if provider in ("local", "lmstudio", "llamacpp", "jan", "localai", "vllm"):
         ep = base_url or LOCAL_PROVIDER_DEFAULTS.get(provider, "http://127.0.0.1:1234/v1")
-        key = _resolve_api_key("openai")
+        allowed, use_imgs, stripped = _apply_cloud_privacy(ep, images_b64)
+        if not allowed:
+            return {}, {"enabled": False, "needs_agent_rerank": True, "reason": "Blocked by CLIPFORGE_LLM_PRIVACY=local_only"}
+        # Never forward global OPENAI_API_KEY to a local-compatible or custom endpoint.
+        key = os.getenv("CLIPFORGE_LLM_API_KEY", "").strip() if base_url else ""
         installed = _openai_compat_models(ep, key)
         if not installed and not pref_model:
             return {}, {"enabled": False, "needs_agent_rerank": True, "reason": f"No local OpenAI-compatible model server reachable at {ep}"}
         model = _pick_model(installed, pref_model) if installed else pref_model
-        return _call_openai_compatible(ep, model, prompt, api_key=key, provider_label=provider, images_b64=images_b64)
+        parsed, meta = _call_openai_compatible(ep, model, prompt, api_key=key, provider_label=provider, images_b64=use_imgs)
+        if stripped:
+            meta["images_stripped_by_privacy"] = True
+        return parsed, meta
 
     # AUTO mode:
     # 1. Explicit remote base URL (with CLIPFORGE_LLM_API_KEY or OPENAI_API_KEY)
+    provider_errors: list[str] = []
     llm_key = os.getenv("CLIPFORGE_LLM_API_KEY", "").strip()
     openai_key = _resolve_api_key("openai")
     is_local_url = _is_local_url(base_url)
     if base_url and not is_local_url and (llm_key or openai_key):
-        model = pref_model or DEFAULT_CLOUD_MODELS["openai"]
-        return _call_openai_compatible(base_url, model, prompt, api_key=llm_key or openai_key, provider_label="openai", images_b64=images_b64)
+        allowed, use_imgs, stripped = _apply_cloud_privacy(base_url, images_b64)
+        if allowed:
+            model = pref_model or DEFAULT_CLOUD_MODELS["openai"]
+            parsed, meta = _call_openai_compatible(base_url, model, prompt, api_key=llm_key or openai_key, provider_label="openai", images_b64=use_imgs)
+            if stripped:
+                meta["images_stripped_by_privacy"] = True
+            return parsed, meta
+        provider_errors.append("remote CLIPFORGE_LLM_BASE_URL blocked by CLIPFORGE_LLM_PRIVACY=local_only")
 
     # 2. Local model servers (configured local base_url first, then Ollama, LM Studio, llama.cpp, Jan)
     # Never forward CLIPFORGE_LLM_API_KEY to an unrelated auto-discovered local server.
-    provider_errors: list[str] = []
     local_servers = discover_local_models(custom_base_url=base_url if is_local_url else "")
     norm_cfg_url = _norm_root(base_url) if (base_url and is_local_url) else ""
     for srv in local_servers:
@@ -579,7 +592,7 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
                     continue
 
     # 4. Headless host AI agent CLI (text rerank only; never skips silently)
-    if not images_b64:
+    if not images_b64 and _llm_privacy_mode() != "local_only":
         parsed, meta = _call_agent_cli(prompt)
         if parsed and meta.get("enabled"):
             return parsed, meta
