@@ -2452,6 +2452,78 @@ class ClipForgeTests(unittest.TestCase):
                 self.assertTrue(blocked)
                 self.assertIn("recent", msg)
 
+    def test_dec26_third_audit_and_clip_quality(self) -> None:
+        # 1. fetch_official_feed fails closed when yt-dlp omits channel_id
+        with patch.object(scout_trends, "run_ytdlp_flat", return_value={"entries": [{"id": "v1", "title": "T", "duration": 60}]}):
+            res = scout_trends.fetch_official_feed({"creator": "CaseOh", "channel_id": "UC_REAL", "feeds": ["https://www.youtube.com/@caseohgames/videos"]}, {})
+            self.assertEqual(res["uploads"], [])
+
+        # 2. _pick_source_candidate prefers unused VOD when load_used_segments_and_history returns dict
+        fake_scout = type("S", (), {
+            "load_used_segments_and_history": staticmethod(lambda: ({"used_vid": [[10, 30]]}, [])),
+            "run_ytdlp_flat": staticmethod(lambda _f, limit=3: {"entries": [{"id": "used_vid", "title": "Old"}, {"id": "fresh_vid", "title": "New"}]}),
+        })()
+        preset = {"official_channels": [{"creator": "CaseOh", "channel_id": "UC1", "feeds": ["https://www.youtube.com/@caseohgames/videos"]}]}
+        picked = pipeline._pick_source_candidate({}, {}, fake_scout, preferred_creator="CaseOh", preset=preset)
+        self.assertEqual(picked["video_id"], "fresh_vid")
+
+        # 3. reranker: 0.0.0.0 not treated as local; is_filler_or_giveaway forces reject_all; candidate_scores returned
+        self.assertFalse(reranker._is_local_url("http://0.0.0.0:11434"))
+        cands = [
+            {"start_sec": 10.0, "end_sec": 30.0, "duration_sec": 20.0, "score": 80.0, "signals_matched": ["transcript"], "snippet": "a"},
+            {"start_sec": 90.0, "end_sec": 110.0, "duration_sec": 20.0, "score": 78.0, "signals_matched": ["transcript"], "snippet": "b"},
+        ]
+        filler = reranker._finalize_rerank_decision(
+            {"verdict": "approve", "best_idx": 0, "is_filler_or_giveaway": True, "appeal_score": 90, "retention_score": 85, "sharing_score": 80},
+            {"provider": "t", "model": "m"},
+            cands,
+        )
+        self.assertEqual(filler["verdict"], "reject_all")
+        self.assertIn("filler", filler["reason"].lower())
+
+        scored = reranker._finalize_rerank_decision(
+            {
+                "verdict": "approve", "best_idx": 0, "appeal_score": 70, "retention_score": 60, "sharing_score": 60,
+                "candidate_scores": [
+                    {"idx": 0, "appeal_score": 70, "retention_score": 60, "sharing_score": 60},
+                    {"idx": 1, "appeal_score": 92, "retention_score": 85, "sharing_score": 88},
+                ],
+            },
+            {"provider": "t", "model": "m", "has_visual_evidence": True},
+            cands,
+        )
+        self.assertEqual(scored["selected_idx"], 1)
+        self.assertEqual(len(scored["candidate_scores"]), 2)
+        self.assertTrue(scored["has_visual_evidence"])
+
+        # 4. IG_GRAPH_VERSION rejects malformed values
+        with patch.dict(os.environ, {"IG_GRAPH_VERSION": "v27.0/evil"}, clear=False):
+            with self.assertRaises(ValueError):
+                autopost.load_config()
+
+        # 5. highlights: distinct nearby non-overlapping windows (10s apart, short clips) stay separate
+        fused = highlights.fuse_highlight_signals(
+            transcript_peaks=[
+                {"start_sec": 100.0, "end_sec": 108.0, "score": 85.0, "snippet": "event A"},
+                {"start_sec": 110.0, "end_sec": 118.0, "score": 82.0, "snippet": "event B"},
+            ]
+        )
+        self.assertEqual(len(fused), 2)
+
+        # 6. _log_candidate_history records both selected and rejected candidates
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(pipeline, "BASE_DIR", Path(td)):
+                pipeline._log_candidate_history(video_id="vid1", creator="CaseOh", candidates=cands, rerank_res=scored, had_keyframes=True)
+                rows = [json.loads(line) for line in (Path(td) / "build" / "candidate_history.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(sum(1 for r in rows if r["selected"]), 1)
+                self.assertTrue(all(r["had_keyframes"] for r in rows))
+
+        # 7. gaming preset no longer scores empty streamer filler words as hook triggers
+        g_preset = json.loads((ROOT / "presets" / "gaming.json").read_text(encoding="utf-8"))
+        for filler_w in ("what", "wait", "bro", "actually", "literally", "crazy", "chat"):
+            self.assertNotIn(filler_w, g_preset["hook_keywords"])
+
 
 if __name__ == "__main__":
     unittest.main()

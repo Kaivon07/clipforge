@@ -120,6 +120,8 @@ def _pick_source_candidate(
         if hasattr(scout_mod, "load_used_segments_and_history")
         else scout_mod.load_posted_ids_and_history()
     )
+    used_vids = set(used_raw.keys()) if isinstance(used_raw, dict) else (used_raw if isinstance(used_raw, set) else set())
+    fallback_pick: dict | None = None
     for ch in channels:
         cname = ch.get("creator", "")
         cname_low = cname.lower()
@@ -137,9 +139,7 @@ def _pick_source_candidate(
             vid = e.get("id")
             if not vid:
                 continue
-            if isinstance(used_raw, set) and vid in used_raw:
-                continue
-            return {
+            cand_row = {
                 "platform": "youtube",
                 "creator": cname,
                 "title": e.get("title", ""),
@@ -149,13 +149,67 @@ def _pick_source_candidate(
                 "view_count": e.get("view_count", 0),
                 "is_verified_official": True,
             }
-    return None
+            if vid in used_vids:
+                if fallback_pick is None:
+                    fallback_pick = cand_row
+                continue
+            return cand_row
+    return fallback_pick
 
 
 _SPONSOR_RE = re.compile(
     r"\b(sponsor(?:ed)?|brought to you by|use code|promo code|discount code|percent off|ag1|athletic greens|betterhelp|squarespace|shopify|nordvpn|expressvpn|mint mobile|hellofresh|function health)\b",
     re.I,
 )
+
+
+def _log_candidate_history(
+    *,
+    video_id: str,
+    creator: str,
+    candidates: list[dict],
+    rerank_res: dict,
+    had_keyframes: bool = False,
+) -> None:
+    """Append all shortlisted candidates (selected and rejected) to build/candidate_history.jsonl for calibration."""
+    if not candidates or not rerank_res.get("reranked"):
+        return
+    try:
+        out_path = BASE_DIR / "build" / "candidate_history.jsonl"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cs_map = {
+            int(c["idx"]): c
+            for c in (rerank_res.get("candidate_scores") or [])
+            if isinstance(c, dict) and c.get("idx") is not None
+        }
+        sel_idx = rerank_res.get("selected_idx")
+        verdict = rerank_res.get("verdict")
+        now_iso = datetime.now().isoformat()
+        with out_path.open("a", encoding="utf-8") as f:
+            for idx, cand in enumerate(candidates[:5]):
+                cs = cs_map.get(idx) or {}
+                row = {
+                    "timestamp": now_iso,
+                    "source_video_id": video_id,
+                    "creator": creator,
+                    "idx": idx,
+                    "start_sec": cand.get("start_sec"),
+                    "end_sec": cand.get("end_sec"),
+                    "duration_sec": cand.get("duration_sec"),
+                    "signals_matched": cand.get("signals_matched") or [],
+                    "raw_scores": cand.get("raw_scores") or {},
+                    "normalized_scores": cand.get("normalized_scores") or {},
+                    "heuristic_score": cand.get("score"),
+                    "appeal_score": cs.get("appeal_score", rerank_res.get("appeal_score") if idx == sel_idx else None),
+                    "retention_score": cs.get("retention_score", rerank_res.get("retention_score") if idx == sel_idx else None),
+                    "sharing_score": cs.get("sharing_score", rerank_res.get("sharing_score") if idx == sel_idx else None),
+                    "selected": bool(verdict == "approve" and idx == sel_idx),
+                    "verdict": verdict,
+                    "had_keyframes": bool(had_keyframes or rerank_res.get("has_visual_evidence")),
+                }
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _looks_like_sponsor(text: str) -> bool:
@@ -511,6 +565,14 @@ def run_pipeline(
             "agent_prompt": rerank_res.get("agent_prompt", ""),
             "candidates": top_hls,
         }
+    _cand_vid_m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", video_url or "")
+    _log_candidate_history(
+        video_id=str(ms.get("video_id") or (_cand_vid_m.group(1) if _cand_vid_m else "")),
+        creator=creator,
+        candidates=top_hls,
+        rerank_res=rerank_res,
+        had_keyframes=bool(probe_frames),
+    )
     if rerank_res.get("reranked") and rerank_res.get("verdict") == "reject_all" and not allow_fallback:
         return {
             "ok": False,

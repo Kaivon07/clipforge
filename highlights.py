@@ -274,7 +274,7 @@ def fuse_highlight_signals(
     if not pool:
         return []
 
-    # Sort best normalized individual candidates first, then cluster within +-12s
+    # Sort best normalized individual candidates first, then cluster by real temporal overlap (not loose +-12s start gap)
     pool.sort(key=lambda tup: (tup[3], tup[2]), reverse=True)
     clusters: list[dict] = []
 
@@ -283,7 +283,9 @@ def fuse_highlight_signals(
         ce = round(max(cs + 1.0, float(cand.get("end_sec") or (cs + float(window_sec)))), 2)
         placed = False
         for cl in clusters:
-            if abs(cs - cl["start_sec"]) <= 12.0:
+            ov = max(0.0, min(ce, cl["end_sec"]) - max(cs, cl["start_sec"]))
+            min_dur = max(1.0, min(ce - cs, cl["end_sec"] - cl["start_sec"]))
+            if (ov >= min(0.35 * min_dur, 8.0)) or abs(cs - cl["start_sec"]) <= 6.0:
                 is_new_sig = sig_name not in cl["signals_matched"]
                 if is_new_sig:
                     cl["signals_matched"].append(sig_name)

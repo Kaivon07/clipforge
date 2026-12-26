@@ -214,8 +214,8 @@ def fetch_official_feed(
     for feed_url in entry.get("feeds", []):
         try:
             data = run_ytdlp_flat(feed_url, limit=limit)
-            ch_id = data.get("channel_id") or entry["channel_id"]
-            if ch_id != entry["channel_id"]:
+            ch_id = (data.get("channel_id") or "").strip()
+            if not ch_id or ch_id != entry["channel_id"]:
                 continue
             for e in data.get("entries", []) or []:
                 vid = e.get("id")

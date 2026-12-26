@@ -122,12 +122,15 @@ def _parse_bool_flag(val: object, default: bool = False) -> bool:
 
 def load_config() -> dict:
     load_dotenv(BASE_DIR / ".env", override=True)
+    ig_ver = os.getenv("IG_GRAPH_VERSION", "v27.0").strip()
+    if not re.fullmatch(r"v\d+\.\d+", ig_ver):
+        raise ValueError(f"Invalid IG_GRAPH_VERSION {ig_ver!r} (expected format like 'v27.0')")
     return {
         "yt_privacy": os.getenv("YOUTUBE_PRIVACY", "private").strip().lower(),
         "yt_made_for_kids": _parse_bool_flag(os.getenv("YOUTUBE_MADE_FOR_KIDS", "false"), default=False),
         "yt_secret": BASE_DIR / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json"),
         "yt_token": BASE_DIR / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json"),
-        "ig_ver": os.getenv("IG_GRAPH_VERSION", "v27.0").strip(),
+        "ig_ver": ig_ver,
         "ig_user_id": os.getenv("IG_USER_ID", "").strip(),
         "ig_token": os.getenv("IG_ACCESS_TOKEN", "").strip(),
         "meta_app_id": os.getenv("META_APP_ID", "").strip(),
