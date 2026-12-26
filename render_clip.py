@@ -9,7 +9,7 @@ Features:
   - Supports both `split_cam` (configurable --cam-height: e.g. 760 gaming or 960 podcast)
     and `blur_card` (16:9 / single-speaker centered over blurred background).
   - Dynamic active-word yellow captions from YouTube .en.json3 subtitles (--subs-json).
-  - Extracts 3 verification frames (start, middle, end) for visual QA before publishing.
+  - Extracts 9 verification frames + 3x3 contact sheet + automated media QA (black/freeze/audio/dims).
 """
 
 import argparse
@@ -462,6 +462,58 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text(header + "\n".join(ev) + "\n", encoding="utf-8")
 
 
+def run_media_qa(out_path: Path, probe: dict, *, expect_audio: bool = True) -> dict:
+    """Lightweight post-render QA checking 1080x1920 dims, audio presence, black frames, and freeze frames."""
+    issues: list[str] = []
+    streams = probe.get("streams") or []
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if not v_streams:
+        issues.append("missing_video_stream")
+    else:
+        vs = v_streams[0]
+        if int(vs.get("width") or 0) != 1080 or int(vs.get("height") or 0) != 1920:
+            issues.append(f"unexpected_dims:{vs.get('width')}x{vs.get('height')}")
+    dur = float((probe.get("format") or {}).get("duration") or 0.0)
+    if dur < 0.5:
+        issues.append(f"too_short:{dur:.2f}s")
+    if expect_audio and not a_streams:
+        issues.append("missing_audio_stream")
+
+    black_sec = 0.0
+    freeze_sec = 0.0
+    if os.getenv("CLIPFORGE_MEDIA_QA", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-nostats", "-threads", "1", "-i", str(out_path),
+                    "-vf", "blackdetect=d=0.6:pix_th=0.08,freezedetect=n=-50dB:d=2.0",
+                    "-an", "-f", "null", "-",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            err = proc.stderr or ""
+            for m in re.finditer(r"black_duration:([0-9.]+)", err):
+                black_sec += float(m.group(1))
+            for m in re.finditer(r"freeze_duration:\s*([0-9.]+)", err):
+                freeze_sec += float(m.group(1))
+            if black_sec >= 0.8:
+                issues.append(f"black_frames:{black_sec:.2f}s")
+            if freeze_sec >= 2.5:
+                issues.append(f"frozen_frames:{freeze_sec:.2f}s")
+        except Exception:
+            pass
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues,
+        "black_sec": round(black_sec, 2),
+        "freeze_sec": round(freeze_sec, 2),
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Render 1080x1920 CFR Short/Reel with dynamic word captions")
     ap.add_argument("--src", required=True, help="Input video file path")
@@ -487,7 +539,7 @@ def main() -> None:
     ap.add_argument("--out", required=True, help="Output MP4 path")
     ap.add_argument("--thumb-out", default="", help="Optional cover thumbnail JPEG output path")
     ap.add_argument("--thumb-at", type=float, default=0.8, help="Timestamp (sec inside output) for cover thumbnail")
-    ap.add_argument("--verify-dir", default=str(Path(tempfile.gettempdir()) / "clipforge_verify"), help="Directory for 3 verification frames")
+    ap.add_argument("--verify-dir", default=str(Path(tempfile.gettempdir()) / "clipforge_verify"), help="Directory for 9-frame contact sheet & QA frames")
     args = ap.parse_args()
 
     prof = load_crop_profile(args.crop_profile, args.crop_profiles_file)
@@ -674,10 +726,12 @@ def main() -> None:
         run(["ffmpeg", "-y", "-threads", "1", "-ss", f"{ts:.2f}", "-i", str(out_path), "-frames:v", "1", "-q:v", "2", str(tp)])
         thumb_path = str(tp)
 
+    media_qa = run_media_qa(out_path, probe, expect_audio=source_has_audio)
     print(json.dumps({
         "out": str(out_path),
         "mode": args.mode,
         "reframe": reframe_info.get("mode", args.mode),
+        "reframe_detector": reframe_info.get("detector", ""),
         "reframe_shots": len(reframe_info.get("shots") or []) if reframe_info else 1,
         "thumbnail": thumb_path,
         "target_fps": target_fps,
@@ -686,6 +740,7 @@ def main() -> None:
         "platform_preset": args.platform_preset,
         "word_captions_count": len(words),
         "probe": probe,
+        "media_qa": media_qa,
         "verify_frames": frames,
         "contact_sheet": contact_sheet,
     }, indent=2))

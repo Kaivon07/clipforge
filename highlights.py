@@ -295,6 +295,8 @@ def fuse_highlight_signals(
                     if is_new_sig or raw_score > prev_tr_raw:
                         cl["_best_tr_raw"] = raw_score
                         cl["snippet"] = cand["snippet"]
+                        if cand.get("context_snippet"):
+                            cl["context_snippet"] = cand["context_snippet"]
                         cl["start_sec"] = cs  # prefer pause-aligned speech boundaries (preserving decimals)
                         cl["end_sec"] = ce
                         cl["duration_sec"] = round(float(ce - cs), 1)
@@ -317,6 +319,8 @@ def fuse_highlight_signals(
                 "normalized_scores": {sig_name: round(norm_score, 1)},
                 "snippet": cand.get("snippet", ""),
             }
+            if cand.get("context_snippet"):
+                item_cl["context_snippet"] = cand["context_snippet"]
             if sig_name == "transcript":
                 item_cl["_best_tr_raw"] = raw_score
             elif sig_name == "heatmap":

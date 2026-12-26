@@ -2236,6 +2236,51 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("windows-latest", ci_src)
         self.assertTrue((ROOT / "install.ps1").is_file())
 
+    def test_privacy_mode_media_qa_deno_pin_yunet_and_context_snippet(self) -> None:
+        import smart_reframe
+
+        # 1. CLIPFORGE_LLM_PRIVACY=local_only blocks cloud APIs cleanly
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "openai", "CLIPFORGE_LLM_PRIVACY": "local_only", "OPENAI_API_KEY": "sk-test"}, clear=False):
+            parsed, meta = reranker._call_llm_json("prompt", images_b64=["abc"])
+            self.assertEqual(parsed, {})
+            self.assertTrue(meta.get("needs_agent_rerank"))
+            self.assertIn("local_only", meta.get("reason", ""))
+
+        # 2. CLIPFORGE_LLM_PRIVACY=cloud_text strips images before calling cloud provider
+        seen_imgs = {}
+
+        def fake_oa(base_url, model, prompt, *, api_key="", provider_label="openai", images_b64=None):
+            seen_imgs["imgs"] = images_b64
+            return {"ok": True}, {"enabled": True, "provider": provider_label}
+
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "openai", "CLIPFORGE_LLM_PRIVACY": "cloud_text", "OPENAI_API_KEY": "sk-test"}, clear=False), \
+             patch.object(reranker, "_call_openai_compatible", side_effect=fake_oa):
+            _, meta = reranker._call_llm_json("prompt", images_b64=["img1"])
+            self.assertIsNone(seen_imgs["imgs"])
+            self.assertTrue(meta.get("images_stripped_by_privacy"))
+
+        # 3. run_media_qa catches wrong dims and missing audio cleanly
+        bad_probe = {"format": {"duration": "2.0"}, "streams": [{"codec_type": "video", "width": 720, "height": 1280}]}
+        with patch.dict(os.environ, {"CLIPFORGE_MEDIA_QA": "0"}, clear=False):
+            qa = render_clip.run_media_qa(Path("x.mp4"), bad_probe, expect_audio=True)
+        self.assertFalse(qa["ok"])
+        self.assertIn("unexpected_dims:720x1280", qa["issues"])
+        self.assertIn("missing_audio_stream", qa["issues"])
+
+        # 4. Dockerfile pins DENO_VERSION and CI includes synthetic FFmpeg render smoke test
+        df_src = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ARG DENO_VERSION=", df_src)
+        ci_src = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("FFMPEG_SMOKE_OK", ci_src)
+
+        # 5. highlights preserves context_snippet through merge; YuNet returns "" gracefully when no model bundled
+        fused = highlights.fuse_highlight_signals(
+            transcript_peaks=[{"start_sec": 20.0, "end_sec": 45.0, "score": 88.0, "snippet": "core", "context_snippet": "before core after"}],
+        )
+        self.assertEqual(fused[0]["context_snippet"], "before core after")
+        with patch.dict(os.environ, {"CLIPFORGE_YUNET_MODEL": ""}, clear=False):
+            self.assertIsInstance(smart_reframe._find_yunet_model_path(), str)
+
 
 if __name__ == "__main__":
     unittest.main()

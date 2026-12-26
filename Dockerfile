@@ -9,8 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Deno JS runtime required by modern yt-dlp (>= 2025.11.12) for YouTube extraction
-RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh \
+# Install pinned Deno JS runtime required by modern yt-dlp for YouTube extraction
+ARG DENO_VERSION=v2.1.4
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s "${DENO_VERSION}" \
     && /usr/local/bin/deno --version
 
 # Install open-source Poppins ExtraBold for crisp Shorts/Reels captions (falls back cleanly to DejaVu Sans if offline)

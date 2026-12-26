@@ -6,7 +6,7 @@ Connects:
   1. Performance-first playbook + dynamic Twitch/YouTube discovery (creators_db.json)
   2. Multi-signal highlight detection (Heatmap + Live Chat + Transcript fusion)
   3. Lightweight trimmed download (--download-sections) & auto crop-profile selection
-  4. Vertical 1080x1920 render (--trim-dead-air + cover thumbnail + 3 QA frames)
+  4. Vertical 1080x1920 render (--trim-dead-air + cover thumbnail + 9-frame contact sheet & media QA)
   5. Optional queue-add into queue.json with sourcing/permission metadata
 """
 

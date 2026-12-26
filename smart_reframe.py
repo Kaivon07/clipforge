@@ -355,6 +355,44 @@ def _classify_shot(
     return {"layout": "wide_fit", "crop": "", "faces_seen": max_faces}
 
 
+def _find_yunet_model_path() -> str:
+    """Return optional local OpenCV YuNet ONNX model path (zero downloads, falls back cleanly to Haar)."""
+    env_m = os.getenv("CLIPFORGE_YUNET_MODEL", "").strip()
+    if env_m and Path(env_m).is_file():
+        return env_m
+    bundled = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
+    return str(bundled) if bundled.is_file() else ""
+
+
+def _detect_faces_frame(small, cv2, front_casc, prof_casc, yunet=None) -> list[tuple[int, int, int, int]]:
+    sh, sw = small.shape[:2]
+    if yunet is not None:
+        try:
+            yunet.setInputSize((sw, sh))
+            _, faces = yunet.detect(small)
+            if faces is not None and len(faces) > 0:
+                return [
+                    (int(max(0, f[0])), int(max(0, f[1])), int(max(1, f[2])), int(max(1, f[3])))
+                    for f in faces
+                    if len(f) >= 15 and float(f[14]) >= 0.55
+                ]
+            return []
+        except Exception:
+            pass
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    min_sz = max(22, int(sh * 0.055))
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for x, y, w, h in front_casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
+        raw_boxes.append((int(x), int(y), int(w), int(h)))
+    if not raw_boxes and prof_casc is not None and not prof_casc.empty():
+        for x, y, w, h in prof_casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
+            raw_boxes.append((int(x), int(y), int(w), int(h)))
+        flipped = cv2.flip(gray, 1)
+        for x, y, w, h in prof_casc.detectMultiScale(flipped, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
+            raw_boxes.append((int(sw - x - w), int(y), int(w), int(h)))
+    return raw_boxes
+
+
 def _analyze_with_cv2(src_path: str, start: float, dur: float, fg_w: int = 1080, fg_h: int = 1140) -> dict:
     import cv2  # type: ignore[import-not-found]
     import numpy as np  # type: ignore[import-not-found]
@@ -372,7 +410,15 @@ def _analyze_with_cv2(src_path: str, start: float, dur: float, fg_w: int = 1080,
         casc_dir = Path(cv2.data.haarcascades)
         front_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_frontalface_default.xml"))
         prof_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_profileface.xml"))
-        if front_casc.empty():
+        yunet = None
+        yunet_path = _find_yunet_model_path()
+        if yunet_path and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                yunet = cv2.FaceDetectorYN.create(yunet_path, "", (320, 320), 0.55, 0.3, 5000)
+            except Exception:
+                yunet = None
+        detector_label = "yunet" if yunet is not None else "haar"
+        if yunet is None and front_casc.empty():
             return _fallback_wide(start, dur, "cv2_missing_cascade")
 
         step_s = 0.5  # 2 fps sampling: fast (<1.5s for 30s clip) and catches every wide shot
@@ -402,18 +448,7 @@ def _analyze_with_cv2(src_path: str, start: float, dur: float, fg_w: int = 1080,
                     is_cut = True
             prev_hist = hist
 
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            min_sz = max(22, int(sh * 0.055))
-            raw_boxes: list[tuple[int, int, int, int]] = []
-            for x, y, w, h in front_casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
-                raw_boxes.append((int(x), int(y), int(w), int(h)))
-            if not raw_boxes and not prof_casc.empty():
-                for x, y, w, h in prof_casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
-                    raw_boxes.append((int(x), int(y), int(w), int(h)))
-                flipped = cv2.flip(gray, 1)
-                for x, y, w, h in prof_casc.detectMultiScale(flipped, scaleFactor=1.12, minNeighbors=5, minSize=(min_sz, min_sz)):
-                    raw_boxes.append((int(sw - x - w), int(y), int(w), int(h)))
-
+            raw_boxes = _detect_faces_frame(small, cv2, front_casc, prof_casc, yunet=yunet)
             boxes = _dedup_boxes(raw_boxes)
             scaled_boxes = [(x / scale, y / scale, w / scale, h / scale) for x, y, w, h in boxes]
             records.append({"t": round(t, 3), "cut": is_cut, "boxes": scaled_boxes})
@@ -466,7 +501,7 @@ def _analyze_with_cv2(src_path: str, start: float, dur: float, fg_w: int = 1080,
             if len({s["layout"] for s in out_shots}) > 1
             else (out_shots[0]["layout"] if out_shots else "wide_fit")
         )
-        return {"mode": mode_summary, "analyzer": "opencv_haar", "fps_src": round(fps, 2), "dims": [iw, ih], "shots": out_shots}
+        return {"mode": mode_summary, "analyzer": f"opencv_{detector_label}", "detector": detector_label, "fps_src": round(fps, 2), "dims": [iw, ih], "shots": out_shots}
     except Exception as exc:
         return _fallback_wide(start, dur, f"cv2_error:{type(exc).__name__}")
     finally:

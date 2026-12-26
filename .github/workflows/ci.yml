@@ -37,6 +37,37 @@ jobs:
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
       - name: Run unit tests
         run: python -B -m unittest discover -s tests -v
+      - name: Synthetic FFmpeg render smoke test (Ubuntu 3.11)
+        if: runner.os == 'Linux' && matrix.python-version == '3.11'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          python -B - <<'EOF'
+          import json, subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              src = Path(td) / "src.mp4"
+              sub = Path(td) / "src.en.json3"
+              out = Path(td) / "out.mp4"
+              vdir = Path(td) / "verify"
+              subprocess.run([
+                  "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=30:duration=3",
+                  "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(src),
+              ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              sub.write_text(json.dumps({"events": [{"tStartMs": 0, "dDurationMs": 2800, "segs": [{"utf8": "hello world test"}]}]}), encoding="utf-8")
+              proc = subprocess.run([
+                  "python", "render_clip.py", "--src", str(src), "--start", "0", "--dur", "3",
+                  "--out", str(out), "--verify-dir", str(vdir), "--mode", "blur_card",
+                  "--subs-json", str(sub), "--hook1", "SMOKE TEST",
+              ], check=True, capture_output=True, text=True)
+              res = json.loads(proc.stdout)
+              assert out.is_file() and out.stat().st_size > 1000, "missing rendered mp4"
+              assert res.get("contact_sheet") and Path(res["contact_sheet"]).is_file(), "missing contact sheet"
+              vs = [s for s in res["probe"]["streams"] if s["codec_type"] == "video"][0]
+              assert vs["width"] == 1080 and vs["height"] == 1920, f"bad dims: {vs}"
+              assert res["media_qa"]["ok"] is True, f"media_qa failed: {res['media_qa']}"
+              print("FFMPEG_SMOKE_OK", res["media_qa"])
+          EOF
       - name: Validate install.ps1 syntax (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

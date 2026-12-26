@@ -478,6 +478,8 @@ def score_transcript_windows(
                 ),
                 1,
             )
+            ctx_words = [w[1] for w in words if max(0.0, snapped_s - 10.0) <= w[0] <= (snapped_e + 10.0)]
+            context_snippet = " ".join(ctx_words)[:1200]
             scored.append({
                 "start_sec": int(round(snapped_s)),
                 "end_sec": int(round(snapped_e)),
@@ -492,6 +494,7 @@ def score_transcript_windows(
                 "hook_hits": total_hooks,
                 "reaction_tag_hits": reaction_hits,
                 "snippet": text[:900],
+                "context_snippet": context_snippet,
             })
         t += step
 

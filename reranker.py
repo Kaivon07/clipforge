@@ -424,6 +424,28 @@ def _resolve_api_key(provider: str) -> str:
     return ""
 
 
+def _llm_privacy_mode() -> str:
+    """Privacy policy for external LLM endpoints: cloud_multimodal (default) | cloud_text | local_only."""
+    raw = os.getenv("CLIPFORGE_LLM_PRIVACY", "cloud_multimodal").strip().lower()
+    if raw in ("local_only", "local", "offline"):
+        return "local_only"
+    if raw in ("cloud_text", "text_only", "no_images"):
+        return "cloud_text"
+    return "cloud_multimodal"
+
+
+def _apply_cloud_privacy(endpoint_url: str, images_b64: list[str] | None) -> tuple[bool, list[str] | None, bool]:
+    """Return (allowed, filtered_images, images_stripped) for an endpoint under CLIPFORGE_LLM_PRIVACY."""
+    if _is_local_url(endpoint_url):
+        return True, images_b64, False
+    mode = _llm_privacy_mode()
+    if mode == "local_only":
+        return False, None, False
+    if mode == "cloud_text" and images_b64:
+        return True, None, True
+    return True, images_b64, False
+
+
 def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_override: str = "") -> tuple[dict, dict]:
     """
     Route prompt to configured local/cloud model, falling back in `auto` mode across:
@@ -452,20 +474,38 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
 
     # Explicit cloud providers
     if provider == "anthropic":
+        allowed, use_imgs, stripped = _apply_cloud_privacy("https://api.anthropic.com", images_b64)
+        if not allowed:
+            return {}, {"enabled": False, "needs_agent_rerank": True, "reason": "Blocked by CLIPFORGE_LLM_PRIVACY=local_only"}
         key = _resolve_api_key("anthropic")
         model = pref_model or DEFAULT_CLOUD_MODELS["anthropic"]
-        return _call_anthropic(key, model, prompt, images_b64=images_b64)
+        parsed, meta = _call_anthropic(key, model, prompt, images_b64=use_imgs)
+        if stripped:
+            meta["images_stripped_by_privacy"] = True
+        return parsed, meta
     if provider == "gemini":
+        allowed, use_imgs, stripped = _apply_cloud_privacy("https://generativelanguage.googleapis.com", images_b64)
+        if not allowed:
+            return {}, {"enabled": False, "needs_agent_rerank": True, "reason": "Blocked by CLIPFORGE_LLM_PRIVACY=local_only"}
         key = _resolve_api_key("gemini")
         model = pref_model or DEFAULT_CLOUD_MODELS["gemini"]
-        return _call_gemini(key, model, prompt, images_b64=images_b64)
+        parsed, meta = _call_gemini(key, model, prompt, images_b64=use_imgs)
+        if stripped:
+            meta["images_stripped_by_privacy"] = True
+        return parsed, meta
     if provider == "openai":
         key = _resolve_api_key("openai")
         ep = base_url or "https://api.openai.com/v1"
+        allowed, use_imgs, stripped = _apply_cloud_privacy(ep, images_b64)
+        if not allowed:
+            return {}, {"enabled": False, "needs_agent_rerank": True, "reason": "Blocked by CLIPFORGE_LLM_PRIVACY=local_only"}
         if not key and not _is_local_url(ep):
             return {}, {"enabled": False, "reason": "Missing OPENAI_API_KEY / CLIPFORGE_LLM_API_KEY"}
         model = pref_model or DEFAULT_CLOUD_MODELS["openai"]
-        return _call_openai_compatible(ep, model, prompt, api_key=key, provider_label="openai", images_b64=images_b64)
+        parsed, meta = _call_openai_compatible(ep, model, prompt, api_key=key, provider_label="openai", images_b64=use_imgs)
+        if stripped:
+            meta["images_stripped_by_privacy"] = True
+        return parsed, meta
 
     # Explicit local providers
     if provider == "ollama":
@@ -518,18 +558,25 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
             provider_errors.append(f"{srv['provider']}:{chosen_model}: {type(exc).__name__}: {str(exc)[:140]}")
             continue
 
-    # 3. Cloud API keys present in env if no local server matched
-    for cloud_name, fn in (("openai", None), ("gemini", _call_gemini), ("anthropic", _call_anthropic)):
-        ck = _resolve_api_key(cloud_name)
-        if ck:
-            model = pref_model or DEFAULT_CLOUD_MODELS[cloud_name]
-            try:
-                if cloud_name == "openai":
-                    return _call_openai_compatible("https://api.openai.com/v1", model, prompt, api_key=ck, provider_label="openai", images_b64=images_b64)
-                return fn(ck, model, prompt, images_b64=images_b64)
-            except Exception as exc:
-                provider_errors.append(f"{cloud_name}:{model}: {type(exc).__name__}: {str(exc)[:140]}")
-                continue
+    # 3. Cloud API keys present in env if no local server matched (honors CLIPFORGE_LLM_PRIVACY)
+    if _llm_privacy_mode() != "local_only":
+        for cloud_name, fn in (("openai", None), ("gemini", _call_gemini), ("anthropic", _call_anthropic)):
+            ck = _resolve_api_key(cloud_name)
+            if ck:
+                model = pref_model or DEFAULT_CLOUD_MODELS[cloud_name]
+                use_imgs = None if _llm_privacy_mode() == "cloud_text" else images_b64
+                stripped = bool(_llm_privacy_mode() == "cloud_text" and images_b64)
+                try:
+                    if cloud_name == "openai":
+                        parsed, meta = _call_openai_compatible("https://api.openai.com/v1", model, prompt, api_key=ck, provider_label="openai", images_b64=use_imgs)
+                    else:
+                        parsed, meta = fn(ck, model, prompt, images_b64=use_imgs)
+                    if stripped:
+                        meta["images_stripped_by_privacy"] = True
+                    return parsed, meta
+                except Exception as exc:
+                    provider_errors.append(f"{cloud_name}:{model}: {type(exc).__name__}: {str(exc)[:140]}")
+                    continue
 
     # 4. Headless host AI agent CLI (text rerank only; never skips silently)
     if not images_b64:
@@ -918,8 +965,10 @@ def rerank_highlights(
             "end_sec": c.get("end_sec"),
             "signals": c.get("signals_matched"),
             "heuristic_score": c.get("score"),
-            "snippet": (c.get("snippet") or "")[:280],
+            "snippet": (c.get("snippet") or "")[:900],
         }
+        if c.get("context_snippet"):
+            row["context_snippet"] = str(c.get("context_snippet"))[:1200]
         if c.get("audio_lift_db") is not None:
             row["audio_lift_db"] = c.get("audio_lift_db")
         if c.get("audio_spike_db") is not None:
