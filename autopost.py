@@ -562,10 +562,26 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
                 pending_records = loaded
         except Exception:
             pending_records = {}
+    cap_prefix = str(caption or "")[:80]
+    url_hint = str(public_video_url)[:120]
+    allow_ambig = os.getenv("CLIPFORGE_ALLOW_AMBIGUOUS_RETRY", "").strip().lower() in ("1", "true", "yes")
+    if not allow_ambig:
+        for cid_prev, rec_prev in pending_records.items():
+            if not isinstance(rec_prev, dict):
+                continue
+            if rec_prev.get("status") in ("ambiguous", "publishing") and (
+                (cap_prefix and rec_prev.get("caption_prefix") == cap_prefix)
+                or (url_hint and rec_prev.get("video_url_hint") == url_hint)
+            ):
+                raise RuntimeError(
+                    f"Blocking Instagram retry: prior publish container {cid_prev} has status "
+                    f"'{rec_prev.get('status')}' in {pending_path.name}. Verify on Instagram whether the Reel "
+                    "went live, remove that entry if it did not, or set CLIPFORGE_ALLOW_AMBIGUOUS_RETRY=1 to force."
+                )
     pending_records[str(container_id)] = {
         "container_id": str(container_id),
-        "video_url_hint": str(public_video_url)[:120],
-        "caption_prefix": str(caption or "")[:80],
+        "video_url_hint": url_hint,
+        "caption_prefix": cap_prefix,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "status": "publishing",
     }
@@ -684,10 +700,26 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
         explicit_reuse_src = {"creator_approved", "campaign_asset"}
         src_type = str(item.get("sourcing_type") or "").strip().lower()
         db_perm = str(rec.get("permission_status") or "").strip().lower()
+        # Check recorded reuse-permission expiry (fail closed on expired ISO dates).
+        ev = rec.get("permission_evidence") if isinstance(rec.get("permission_evidence"), dict) else {}
+        exp_raw = str(ev.get("expires_at") or "").strip()
+        perm_expired = False
+        if exp_raw:
+            try:
+                exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                perm_expired = exp_dt < datetime.now(timezone.utc)
+            except ValueError:
+                perm_expired = True
+        if perm_expired and item.get("permission_verified") is not True:
+            raise PermissionError(
+                f"REQUIRE_PERMISSION_FLAG enabled: stored permission for '{item.get('creator')}' expired ({exp_raw})"
+            )
         has_reuse_perm = bool(
             item.get("permission_verified") is True
             or src_type in explicit_reuse_src
-            or (creator and db_perm in {"creator_approved", "campaign_eligible"})
+            or (creator and db_perm in {"creator_approved", "campaign_eligible"} and not perm_expired)
         )
         if not has_reuse_perm:
             raise PermissionError(

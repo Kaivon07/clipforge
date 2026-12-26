@@ -464,8 +464,18 @@ def score_transcript_windows(
                 pacing_score = max(0.0, round(25.0 * (270.0 - wpm) / 65.0, 1))
 
             total_hooks = len(hook_re.findall(text))
+            reaction_hits = len(re.findall(r"\[(?:laughter|applause|cheering|gasp|screaming)\]", text, re.I))
+            reaction_bonus = min(12.0, reaction_hits * 4.0)
             composite = round(
-                opening_hook_score + payoff_score + pacing_score + min(15.0, total_hooks * 3.0) + (8.0 if boundary_clean else 0.0),
+                min(
+                    100.0,
+                    opening_hook_score
+                    + payoff_score
+                    + pacing_score
+                    + min(15.0, total_hooks * 3.0)
+                    + reaction_bonus
+                    + (8.0 if boundary_clean else 0.0),
+                ),
                 1,
             )
             scored.append({
@@ -480,7 +490,8 @@ def score_transcript_windows(
                 "boundary_clean": boundary_clean,
                 "word_count": len(chunk),
                 "hook_hits": total_hooks,
-                "snippet": text[:240],
+                "reaction_tag_hits": reaction_hits,
+                "snippet": text[:900],
             })
         t += step
 
@@ -780,7 +791,7 @@ def find_multi_signal_highlights(
             "with tempfile.TemporaryDirectory(prefix='cfms_') as td:\n"
             "    for i, trk in enumerate(attempts):\n"
             "        langs_arg = f'{trk},live_chat' if i == 0 else trk\n"
-            "        p = subprocess.run([*yt_cmd,'-J','--no-playlist','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs_arg,'-o',f'{td}/ms','--',url], capture_output=True, text=True, env=env)\n"
+            "        p = subprocess.run([*yt_cmd,'-J','--no-simulate','--no-playlist','--skip-download','--write-auto-subs','--write-subs','--sub-format','json3','--sub-langs',langs_arg,'-o',f'{td}/ms','--',url], capture_output=True, text=True, env=env)\n"
             "        last_rc, last_err = p.returncode, (p.stderr or '')[-400:]\n"
             "        try:\n"
             "            cand_meta = json.loads(p.stdout or '{}')\n"
@@ -833,7 +844,7 @@ def find_multi_signal_highlights(
                 langs_arg = f"{trk},live_chat" if i == 0 else trk
                 try:
                     proc = subprocess.run(
-                        [*base_cmd, "-J", "--no-playlist", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", langs_arg, "-o", str(tmp_base), "--", video_url],
+                        [*base_cmd, "-J", "--no-simulate", "--no-playlist", "--skip-download", "--write-auto-subs", "--write-subs", "--sub-format", "json3", "--sub-langs", langs_arg, "-o", str(tmp_base), "--", video_url],
                         capture_output=True,
                         text=True,
                         timeout=180,
@@ -1019,7 +1030,10 @@ def _infer_creator(text: str, channels: list[dict]) -> str:
 def _infer_topic(text: str, topic_keywords: list[list[str]]) -> str:
     low = text.lower()
     for needle, label in topic_keywords:
-        if needle.lower() in low:
+        n_low = needle.lower().strip()
+        if not n_low:
+            continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(n_low)}(?![a-z0-9])", low):
             return label
     return ""
 
@@ -1691,7 +1705,7 @@ def _format_scout_json(payload: dict, *, summary: bool = False, top_n: int = 0, 
         for c in fused[:cap]:
             cc = dict(c)
             if summary and cc.get("snippet"):
-                cc["snippet"] = str(cc["snippet"])[:160]
+                cc["snippet"] = str(cc["snippet"])[:320]
             trimmed_fused.append(cc)
         out["fused_highlights"] = trimmed_fused
         if summary:
@@ -1713,13 +1727,14 @@ def _format_scout_json(payload: dict, *, summary: bool = False, top_n: int = 0, 
         feeds = []
         for f in (out.get("official_creator_feeds") or []):
             ff = dict(f)
+            feed_key = "uploads" if "uploads" in ff else "entries"
             ents = []
-            for e in (ff.get("entries") or [])[:cap]:
+            for e in (ff.get(feed_key) or [])[:cap]:
                 ee = dict(e)
                 if summary and not ee.get("used_segments"):
                     ee.pop("used_segments", None)
                 ents.append(ee)
-            ff["entries"] = ents
+            ff[feed_key] = ents
             feeds.append(ff)
         out["official_creator_feeds"] = feeds
         sig_out = {}

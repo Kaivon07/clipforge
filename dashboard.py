@@ -813,6 +813,8 @@ HTML_PAGE = r"""<!doctype html>
             hook1: document.getElementById("f-hook1").value,
           }),
         });
+        document.getElementById("queue-form").reset();
+        document.getElementById("yt-len").textContent = "0 / 55";
         document.getElementById("queue-modal").classList.remove("open");
         await refresh();
       } catch (err) {

@@ -883,6 +883,23 @@ def run_pipeline(
                 topic=str(plan.get("topic") or ""),
             )
             plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
+            clip_end = round(float(clip_start) + float(clip_dur), 2)
+            # Guard against duplicate pending queue entries covering the same source segment.
+            dup_pending = next(
+                (
+                    q for q in items
+                    if isinstance(q, dict)
+                    and q.get("status", "pending") == "pending"
+                    and vid_id
+                    and str(q.get("source_video_id") or "") == vid_id
+                    and max(float(clip_start), float(q.get("start_sec") or 0.0)) < min(clip_end, float(q.get("end_sec") or 0.0))
+                ),
+                None,
+            )
+            if dup_pending is not None:
+                plan["queued_id"] = dup_pending.get("id")
+                plan["duplicate_pending_skipped"] = True
+                return plan
             entry = {
                 "id": f"{slug}_{stamp}",
                 "status": "pending",
@@ -894,6 +911,8 @@ def run_pipeline(
                 "youtube_tags": copy_pkg["youtube_tags"],
                 "instagram_caption": copy_pkg["instagram_caption"],
                 "instagram_first_comment": copy_pkg["instagram_first_comment"],
+                "ig_caption_style": copy_pkg.get("ig_caption_style", ""),
+                "originality_tip": copy_pkg.get("originality_tip", ""),
                 "creator": creator,
                 "topic": plan["topic"],
                 "sourcing_type": "official_feed" if picked_verified else "discovered",

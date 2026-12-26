@@ -2111,6 +2111,94 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("ig_pending_publishes.json", priv)
         self.assertIn("creators_db.json", priv)
 
+    def test_dec26_audit_no_simulate_key_isolation_ig_block_and_highlights(self) -> None:
+        # 1. Both Docker and local yt-dlp -J commands include --no-simulate so subs/chat actually write
+        seen_cmds = []
+
+        def fake_sub_run(cmd, **_kw):
+            seen_cmds.append(cmd)
+            return type("P", (), {"returncode": 0, "stdout": json.dumps({"title": "T", "duration": 60}), "stderr": ""})()
+
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "w")), \
+             patch.object(scout_trends.subprocess, "run", side_effect=fake_sub_run):
+            scout_trends.find_multi_signal_highlights("https://www.youtube.com/watch?v=abc12345678", {}, {})
+        self.assertTrue(seen_cmds and "--no-simulate" in seen_cmds[0])
+        st_src = (ROOT / "scout_trends.py").read_text(encoding="utf-8")
+        self.assertIn("'-J','--no-simulate'", st_src)
+
+        # 2. _resolve_api_key never sprays an Anthropic key to OpenAI/Gemini in auto mode
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "auto", "CLIPFORGE_LLM_API_KEY": "sk-ant-secret123", "OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "GOOGLE_API_KEY": "", "ANTHROPIC_API_KEY": ""}, clear=False):
+            self.assertEqual(reranker._resolve_api_key("openai"), "")
+            self.assertEqual(reranker._resolve_api_key("gemini"), "")
+            self.assertEqual(reranker._resolve_api_key("anthropic"), "sk-ant-secret123")
+
+        # 3. Ollama custom remote HTTP endpoint rejected unless opted in
+        with patch.dict(os.environ, {"CLIPFORGE_ALLOW_INSECURE_LLM_HTTP": ""}, clear=False):
+            with self.assertRaises(ValueError):
+                reranker._call_ollama("http://remote.example.com:11434", "qwen3.5:4b", "hi")
+
+        # 4. ig_pending_publishes.json blocks duplicate retry for ambiguous publish
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "build").mkdir(parents=True, exist_ok=True)
+            (base / "build" / "ig_pending_publishes.json").write_text(json.dumps({
+                "old_c": {"container_id": "old_c", "caption_prefix": "same cap", "video_url_hint": "https://x.netlify.app/a.mp4", "status": "ambiguous"}
+            }), encoding="utf-8")
+
+            def fake_post(url, data=None, headers=None, timeout=None):
+                if url.endswith("/media"):
+                    return type("R", (), {"ok": True, "status_code": 200, "json": lambda _s: {"id": "new_c"}, "text": "{}"})()
+                raise AssertionError("media_publish must NOT be called when ambiguous entry exists")
+
+            def fake_get(url, params=None, headers=None, timeout=None):
+                return type("R", (), {"ok": True, "status_code": 200, "raise_for_status": lambda _s: None, "json": lambda _s: {"status_code": "FINISHED"}})()
+
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost, "maybe_exchange_meta_long_lived_token", lambda _c: None), \
+                 patch.object(autopost.requests, "post", side_effect=fake_post), \
+                 patch.object(autopost.requests, "get", side_effect=fake_get):
+                with self.assertRaises(RuntimeError) as ctx:
+                    autopost.upload_instagram_reel({"ig_user_id": "u1", "ig_token": "tok", "ig_ver": "v27.0"}, "https://x.netlify.app/a.mp4", "same cap")
+                self.assertIn("Blocking Instagram retry", str(ctx.exception))
+
+        # 5. Expired permission_evidence fails closed in strict mode
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = {"version": 1, "creators": {"alice": {"creator": "Alice", "permission_status": "creator_approved", "permission_evidence": {"expires_at": "2020-01-01"}}}}
+            discovery.save_creator_db(base, db)
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "true"}, clear=False):
+                with self.assertRaises(PermissionError) as ctx:
+                    autopost.check_creator_and_campaign_guardrails({"id": "c1", "creator": "Alice", "sourcing_type": "official_feed"}, {"youtube"})
+                self.assertIn("expired", str(ctx.exception))
+
+        # 6. highlights: weaker duplicate transcript does not overwrite stronger one; shifted chat respects used_segments
+        fused = highlights.fuse_highlight_signals(
+            transcript_peaks=[
+                {"start_sec": 100.0, "end_sec": 122.0, "score": 90.0, "snippet": "BEST PAYOFF"},
+                {"start_sec": 104.0, "end_sec": 124.0, "score": 30.0, "snippet": "WEAK NOISE"},
+            ]
+        )
+        self.assertEqual(fused[0]["snippet"], "BEST PAYOFF")
+        self.assertEqual(fused[0]["start_sec"], 100.0)
+
+        # Chat burst shifted back 8s overlapping [12, 32] is skipped
+        chat_lines = "\n".join(json.dumps({"replayChatItemAction": {"videoOffsetTimeMsec": str(int((30.0 + i * 0.2) * 1000)), "actions": [{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"message": {"runs": [{"text": "POG W"}]}}}}}]}}) for i in range(12))
+        self.assertEqual(highlights.score_live_chat_bursts(chat_lines, window_sec=20.0, used_segments=[[12.0, 32.0]]), [])
+
+        # 7. Word-boundary topic matching + ASS timestamp rollover + summary trims uploads + pyproject sync
+        self.assertEqual(scout_trends._infer_topic("he said again", [["ai", "AI"]]), "")
+        self.assertEqual(scout_trends._infer_topic("talking about ai tools", [["ai", "AI"]]), "AI")
+        self.assertEqual(render_clip.ass_time(59.999), "0:01:00.00")
+        trimmed = json.loads(scout_trends._format_scout_json(
+            {"official_creator_feeds": [{"creator": "A", "uploads": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}]},
+            summary=True, top_n=1, mode="scout",
+        ))
+        self.assertEqual(len(trimmed["official_creator_feeds"][0]["uploads"]), 1)
+        pp_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("requests>=2.33.0", pp_txt)
+        self.assertIn("yt-dlp[default]>=2026.1.1", pp_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -228,7 +228,7 @@ def _ollama_timeout() -> int:
 
 
 def _call_ollama(base_url: str, model: str, prompt: str, images_b64: list[str] | None = None) -> tuple[dict, dict]:
-    root = base_url.rstrip("/")
+    root = _validate_llm_endpoint(base_url).rstrip("/")
     if root.endswith("/v1"):
         root = root[:-3]
     msg: dict = {"role": "user", "content": prompt}
@@ -403,7 +403,18 @@ def _call_agent_cli(prompt: str, preferred_cli: str = "") -> tuple[dict, dict]:
 def _resolve_api_key(provider: str) -> str:
     direct = os.getenv("CLIPFORGE_LLM_API_KEY", "").strip()
     if direct:
-        return direct
+        explicit_prov = os.getenv("CLIPFORGE_LLM_PROVIDER", "").strip().lower()
+        # Only forward generic CLIPFORGE_LLM_API_KEY when the provider matches explicitly
+        # or by unmistakable key prefix — never spray an Anthropic key to OpenAI/Gemini in auto mode.
+        if explicit_prov == provider:
+            return direct
+        if not explicit_prov or explicit_prov == "auto":
+            if provider == "anthropic" and direct.startswith("sk-ant-"):
+                return direct
+            if provider == "gemini" and direct.startswith("AIza"):
+                return direct
+            if provider == "openai" and direct.startswith("sk-") and not direct.startswith("sk-ant-"):
+                return direct
     if provider == "openai":
         return os.getenv("OPENAI_API_KEY", "").strip()
     if provider == "anthropic":

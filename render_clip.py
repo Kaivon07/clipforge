@@ -296,14 +296,10 @@ clean_ascii = clean_subtitle_text
 
 
 def ass_time(t: float) -> str:
-    t = max(0.0, t)
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = int(t % 60)
-    cs = int(round((t - int(t)) * 100))
-    if cs >= 100:
-        s += 1
-        cs -= 100
+    total_cs = max(0, int(round(max(0.0, t) * 100)))
+    h, rem = divmod(total_cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, cs = divmod(rem, 100)
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 

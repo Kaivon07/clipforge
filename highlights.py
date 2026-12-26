@@ -186,15 +186,19 @@ def score_live_chat_bursts(
     if max_sec < 10 or not bins:
         return []
 
-    dense = [bins.get(s, 0) for s in range(max_sec + 1)]
-    non_zero = [c for c in dense if c > 0]
-    med_rate = statistics.median(non_zero) if non_zero else 1.0
-    med_rate = max(0.5, float(med_rate))
+    # Baseline uses all seconds blended softly with floor 0.25 msg/s so quiet chats still catch real 5x bursts.
+    total_msgs = sum(bins.values())
+    all_sec_rate = float(total_msgs) / float(max(1, max_sec))
+    non_zero = [c for c in bins.values() if c > 0]
+    nz_med = statistics.median(non_zero) if non_zero else 1.0
+    med_rate = max(0.25, min(float(nz_med), all_sec_rate * 2.0 + 0.25)) if total_msgs else 0.5
 
     w_len = max(8, int(round(window_sec)))
     scored: list[dict] = []
     for s in range(0, max(1, max_sec - w_len + 1), 5):
-        if _overlaps_used(float(s), float(s + w_len), used_segments):
+        # Shift window earlier first (chat lags live events by ~8s) THEN check used_segments!
+        clip_s = max(0, s - CHAT_LAG_SEC)
+        if _overlaps_used(float(clip_s), float(clip_s + w_len), used_segments):
             continue
         msg_count = sum(bins.get(t, 0) for t in range(s, s + w_len))
         if msg_count < 5:
@@ -208,8 +212,6 @@ def score_live_chat_bursts(
         if vel_ratio < 1.6 and react_hits < 3:
             continue
         score = round(min(100.0, vel_ratio * 20.0 + react_hits * 4.5 + min(18.0, msg_count * 0.4)), 1)
-        # Shift window earlier to capture the moment viewers reacted to (chat lags live events by ~8s)
-        clip_s = max(0, s - CHAT_LAG_SEC)
         scored.append({
             "start_sec": clip_s,
             "end_sec": clip_s + w_len,
@@ -282,23 +284,31 @@ def fuse_highlight_signals(
         placed = False
         for cl in clusters:
             if abs(cs - cl["start_sec"]) <= 12.0:
-                if sig_name not in cl["signals_matched"]:
+                is_new_sig = sig_name not in cl["signals_matched"]
+                if is_new_sig:
                     cl["signals_matched"].append(sig_name)
                     cl["raw_scores"][sig_name] = round(raw_score, 1)
                     cl["normalized_scores"][sig_name] = round(norm_score, 1)
                 if sig_name == "transcript" and cand.get("snippet"):
-                    cl["snippet"] = cand["snippet"]
-                    cl["start_sec"] = cs  # prefer pause-aligned speech boundaries (preserving decimals)
-                    cl["end_sec"] = ce
-                    cl["duration_sec"] = round(float(ce - cs), 1)
+                    # Never let a weaker duplicate transcript window overwrite a stronger one.
+                    prev_tr_raw = cl.get("_best_tr_raw", -1.0)
+                    if is_new_sig or raw_score > prev_tr_raw:
+                        cl["_best_tr_raw"] = raw_score
+                        cl["snippet"] = cand["snippet"]
+                        cl["start_sec"] = cs  # prefer pause-aligned speech boundaries (preserving decimals)
+                        cl["end_sec"] = ce
+                        cl["duration_sec"] = round(float(ce - cs), 1)
                 elif sig_name == "heatmap" and "transcript" not in cl["signals_matched"]:
-                    cl["start_sec"] = cs
-                    cl["end_sec"] = ce
-                    cl["duration_sec"] = round(float(ce - cs), 1)
+                    prev_hm_raw = cl.get("_best_hm_raw", -1.0)
+                    if is_new_sig or raw_score > prev_hm_raw:
+                        cl["_best_hm_raw"] = raw_score
+                        cl["start_sec"] = cs
+                        cl["end_sec"] = ce
+                        cl["duration_sec"] = round(float(ce - cs), 1)
                 placed = True
                 break
         if not placed:
-            clusters.append({
+            item_cl = {
                 "start_sec": cs,
                 "end_sec": ce,
                 "duration_sec": round(float(ce - cs), 1),
@@ -306,9 +316,16 @@ def fuse_highlight_signals(
                 "raw_scores": {sig_name: round(raw_score, 1)},
                 "normalized_scores": {sig_name: round(norm_score, 1)},
                 "snippet": cand.get("snippet", ""),
-            })
+            }
+            if sig_name == "transcript":
+                item_cl["_best_tr_raw"] = raw_score
+            elif sig_name == "heatmap":
+                item_cl["_best_hm_raw"] = raw_score
+            clusters.append(item_cl)
 
     for cl in clusters:
+        cl.pop("_best_tr_raw", None)
+        cl.pop("_best_hm_raw", None)
         vals = sorted(cl["normalized_scores"].values(), reverse=True)
         strongest = vals[0]
         # Monotonic fusion: corroborating signals only add confidence bonus and never lower `strongest`.
