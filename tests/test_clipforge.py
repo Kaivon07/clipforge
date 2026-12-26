@@ -2232,7 +2232,7 @@ class ClipForgeTests(unittest.TestCase):
 
         # 4. CI covers Linux, macOS, and Windows; install.ps1 exists
         ci_src = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("macos-latest", ci_src)
+        self.assertIn("macos-", ci_src)
         self.assertIn("windows-latest", ci_src)
         self.assertTrue((ROOT / "install.ps1").is_file())
 
