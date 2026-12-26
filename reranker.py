@@ -462,14 +462,18 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
     pref_model = (model_override or os.getenv("CLIPFORGE_LLM_MODEL", "")).strip()
 
     if provider == "agent":
-        if not images_b64:
+        if not images_b64 and _llm_privacy_mode() != "local_only":
             parsed, meta = _call_agent_cli(prompt)
             if parsed and meta.get("enabled"):
                 return parsed, meta
         return {}, {
             "enabled": False,
             "needs_agent_rerank": True,
-            "reason": "Host AI agent selected (CLIPFORGE_LLM_PROVIDER=agent); evaluate candidates with your active model.",
+            "reason": (
+                "Blocked by CLIPFORGE_LLM_PRIVACY=local_only"
+                if _llm_privacy_mode() == "local_only"
+                else "Host AI agent selected (CLIPFORGE_LLM_PROVIDER=agent); evaluate candidates with your active model."
+            ),
         }
 
     # Explicit cloud providers
@@ -510,10 +514,16 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
     # Explicit local providers
     if provider == "ollama":
         ep = base_url or LOCAL_PROVIDER_DEFAULTS["ollama"]
+        allowed, use_imgs, stripped = _apply_cloud_privacy(ep, images_b64)
+        if not allowed:
+            return {}, {"enabled": False, "needs_agent_rerank": True, "reason": "Blocked by CLIPFORGE_LLM_PRIVACY=local_only"}
         installed = _ollama_running(ep)
         if not installed:
             return {}, {"enabled": False, "needs_agent_rerank": True, "reason": f"Ollama not running or unreachable at {ep}"}
-        return _call_ollama(ep, _pick_model(installed, pref_model), prompt, images_b64=images_b64)
+        parsed, meta = _call_ollama(ep, _pick_model(installed, pref_model), prompt, images_b64=use_imgs)
+        if stripped:
+            meta["images_stripped_by_privacy"] = True
+        return parsed, meta
     if provider in ("local", "lmstudio", "llamacpp", "jan", "localai", "vllm"):
         ep = base_url or LOCAL_PROVIDER_DEFAULTS.get(provider, "http://127.0.0.1:1234/v1")
         allowed, use_imgs, stripped = _apply_cloud_privacy(ep, images_b64)

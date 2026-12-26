@@ -2406,6 +2406,31 @@ class ClipForgeTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     autopost.check_duplicate_segment({"id": "clip1", "source_video_id": "v1", "start_sec": 10.0, "end_sec": 30.0, "video_path": "clip1.mp4"}, run_platforms={"youtube"})
 
+        # 7. Explicit provider=agent and remote provider=ollama honor CLIPFORGE_LLM_PRIVACY=local_only / cloud_text
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "agent", "CLIPFORGE_LLM_PRIVACY": "local_only"}, clear=False), \
+             patch.object(reranker, "_call_agent_cli", side_effect=AssertionError("agent CLI must not run under local_only")):
+            parsed, meta = reranker._call_llm_json("prompt")
+            self.assertEqual(parsed, {})
+            self.assertTrue(meta.get("needs_agent_rerank"))
+            self.assertIn("local_only", meta.get("reason", ""))
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "ollama", "CLIPFORGE_LLM_BASE_URL": "https://ollama.example.com", "CLIPFORGE_LLM_PRIVACY": "local_only"}, clear=False), \
+             patch.object(reranker, "_ollama_running", side_effect=AssertionError("remote ollama must not be probed under local_only")):
+            parsed, meta = reranker._call_llm_json("prompt")
+            self.assertEqual(parsed, {})
+            self.assertIn("local_only", meta.get("reason", ""))
+        seen_ol = {}
+
+        def fake_ol(ep, model, prompt, *, images_b64=None):
+            seen_ol["imgs"] = images_b64
+            return {"ok": True}, {"enabled": True, "provider": "ollama"}
+
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "ollama", "CLIPFORGE_LLM_BASE_URL": "https://ollama.example.com", "CLIPFORGE_LLM_PRIVACY": "cloud_text"}, clear=False), \
+             patch.object(reranker, "_ollama_running", return_value=["qwen3.5:4b"]), \
+             patch.object(reranker, "_call_ollama", side_effect=fake_ol):
+            _, meta = reranker._call_llm_json("prompt", images_b64=["img1"])
+            self.assertIsNone(seen_ol["imgs"])
+            self.assertTrue(meta.get("images_stripped_by_privacy"))
+
 
 if __name__ == "__main__":
     unittest.main()
