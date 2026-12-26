@@ -870,6 +870,18 @@ def run_pipeline(
         plan["error"] = f"Rendered frames failed Vision QA: {vqa.get('issue', 'visual check failed')}"
         return plan
 
+    mqa = (plan.get("render_result") or {}).get("media_qa")
+    if (
+        auto_queue
+        and isinstance(mqa, dict)
+        and mqa.get("ok") is False
+        and os.getenv("CLIPFORGE_SKIP_MEDIA_QA_GATE", "").strip().lower() not in ("1", "true", "yes")
+    ):
+        plan["ok"] = False
+        plan["queue_blocked_by_media_qa"] = True
+        plan["error"] = f"Rendered clip failed automated Media QA: {', '.join(mqa.get('issues') or ['unknown'])}"
+        return plan
+
     if auto_queue:
         import autopost as _ap
         qpath = BASE_DIR / "queue.json"

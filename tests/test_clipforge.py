@@ -2280,6 +2280,7 @@ class ClipForgeTests(unittest.TestCase):
         self.assertEqual(fused[0]["context_snippet"], "before core after")
         with patch.dict(os.environ, {"CLIPFORGE_YUNET_MODEL": ""}, clear=False):
             self.assertIsInstance(smart_reframe._find_yunet_model_path(), str)
+        self.assertIn("queue_blocked_by_media_qa", (ROOT / "pipeline.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
