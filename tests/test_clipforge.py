@@ -1367,7 +1367,7 @@ class ClipForgeTests(unittest.TestCase):
                      patch.object(pipeline, "_should_use_worker", return_value=(True, "clipforge-worker")), \
                      patch.object(reranker, "rerank_highlights", return_value=fake_rr), \
                      patch.object(pipeline.subprocess, "run", side_effect=fake_subproc):
-                    res = pipeline.run_pipeline(video_url="https://www.youtube.com/watch?v=abc12345678", allow_unverified=True, execute_render=True)
+                    res = pipeline.run_pipeline(video_url="https://www.youtube.com/watch?v=abc12345678", allow_unverified=True, execute_render=True, probe_multimodal=False)
                 self.assertTrue(res["ok"])
                 dl_cmds = [c for c in seen_cmds if "--download-sections" in c]
                 self.assertEqual(len(dl_cmds), 1)
@@ -2523,6 +2523,68 @@ class ClipForgeTests(unittest.TestCase):
         g_preset = json.loads((ROOT / "presets" / "gaming.json").read_text(encoding="utf-8"))
         for filler_w in ("what", "wait", "bro", "actually", "literally", "crazy", "chat"):
             self.assertNotIn(filler_w, g_preset["hook_keywords"])
+
+    def test_docker_keyframe_probe_and_twitch_vph_picker(self) -> None:
+        # 1. _pick_source_candidate picks verified Twitch Helix clip by highest views_per_hour
+        preset = {"niche": "gaming", "official_channels": [{"creator": "CaseOh", "channel_id": "UC1", "feeds": ["https://www.youtube.com/@caseohgames/videos"]}]}
+        disc = {
+            "youtube": {"candidates": []},
+            "twitch": {
+                "trending_clips": [
+                    {"creator": "RandomGuy", "url": "https://clips.twitch.tv/Bad1", "views_per_hour": 9999.0, "view_count": 50000, "duration": 20.0},
+                    {"creator": "CaseOh", "url": "https://clips.twitch.tv/Slow1", "views_per_hour": 120.0, "view_count": 500, "duration": 20.0, "clip_id": "c_slow"},
+                    {"creator": "CaseOh", "url": "https://clips.twitch.tv/Fast1", "views_per_hour": 850.0, "view_count": 1700, "duration": 22.0, "clip_id": "c_fast", "vod_offset": 300},
+                ]
+            },
+        }
+        fake_scout = type("S", (), {"load_used_segments_and_history": staticmethod(lambda: ({}, [])), "run_ytdlp_flat": staticmethod(lambda _f, limit=3: {"entries": []})})()
+        picked = pipeline._pick_source_candidate(disc, {}, fake_scout, preset=preset, allow_unverified=False)
+        self.assertEqual(picked["platform"], "twitch")
+        self.assertEqual(picked["video_id"], "c_fast")
+        self.assertEqual(picked["twitch_vod_offset"], 300)
+        self.assertIsNone(pipeline._pick_source_candidate(disc, {}, fake_scout, preset={"niche": "podcast", "official_channels": preset["official_channels"]}))
+
+        # 2. Docker worker mode runs candidate keyframe probing and cleans up /tmp/cf_probe_*
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["docker", "cp"] and cmd[3].endswith(".jpg"):
+                Path(cmd[3]).write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 32)
+            return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        seen_frames = {}
+
+        def fake_rerank(cands, **kw):
+            seen_frames["frames"] = kw.get("candidate_frames")
+            return {"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": cands[0], "appeal_score": 85, "retention_score": 82, "sharing_score": 80}
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(pipeline, "BASE_DIR", Path(td)), \
+                 patch.object(pipeline, "_should_use_worker", return_value=(True, "clipforge-worker")), \
+                 patch.object(discovery, "run_discovery_cycle", return_value=disc), \
+                 patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
+                 patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
+                 patch.object(reranker, "rerank_highlights", side_effect=fake_rerank), \
+                 patch.object(pipeline.subprocess, "run", side_effect=fake_run):
+                plan = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+            self.assertTrue(plan["ok"])
+            self.assertTrue(plan["rerank"]["multimodal_probe_attempted"])
+            self.assertEqual(plan["rerank"]["multimodal_probe_candidates"], 1)
+            self.assertEqual(len(seen_frames["frames"][0]), 2)
+            self.assertTrue(any("rm" in c and "-rf" in c for c in calls))
+            self.assertTrue(any("ffmpeg" in c and "-frames:v" in c for c in calls))
+            self.assertEqual(plan["signals_available"], ["twitch_vph"])
+
+        # 3. CLIPFORGE_SKIP_MULTIMODAL_PROBE=1 disables probing cleanly
+        with patch.dict(os.environ, {"CLIPFORGE_SKIP_MULTIMODAL_PROBE": "1"}, clear=False), \
+             patch.object(pipeline, "_should_use_worker", return_value=(True, "clipforge-worker")), \
+             patch.object(discovery, "run_discovery_cycle", return_value=disc), \
+             patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
+             patch.object(reranker, "rerank_highlights", return_value={"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": {"start_sec": 0, "end_sec": 22, "duration_sec": 22, "score": 80, "snippet": "t"}}), \
+             patch.object(pipeline.subprocess, "run", side_effect=AssertionError("probe must not run when skipped")):
+            plan2 = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+            self.assertTrue(plan2["ok"])
 
 
 if __name__ == "__main__":

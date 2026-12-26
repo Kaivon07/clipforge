@@ -82,6 +82,48 @@ def _pick_source_candidate(
     core_set = {c.strip().lower() for c in os.getenv("CLIPFORGE_CORE_CREATORS", "").split(",") if c.strip()}
     pref = preferred_creator.strip().lower()
 
+    # Check verified Twitch Helix clips sorted by views_per_hour (gaming/multi-signal discovery)
+    tw_clips = (disc_res.get("twitch") or {}).get("trending_clips") or []
+    if tw_clips and (not preset or preset.get("niche") != "podcast"):
+        official_names = {
+            (ch.get("creator") or "").strip().lower()
+            for ch in ((preset or {}).get("official_channels") or [])
+            if ch.get("creator")
+        }
+        valid_tw = []
+        for cl in tw_clips:
+            cr = (cl.get("creator") or "").strip()
+            cr_low = cr.lower()
+            cl_url = str(cl.get("url") or "").strip()
+            if not cl_url:
+                continue
+            is_off = cr_low in official_names
+            if not is_off and not allow_unverified:
+                continue
+            if pref and pref not in cr_low:
+                continue
+            if not pref and core_set and cr_low not in core_set:
+                continue
+            if not pref and eligible and cr and cr_low not in eligible:
+                continue
+            valid_tw.append((float(cl.get("views_per_hour") or 0.0), int(cl.get("view_count") or 0), cl))
+        if valid_tw:
+            valid_tw.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            cl = valid_tw[0][2]
+            return {
+                "platform": "twitch",
+                "creator": (cl.get("creator") or "").strip() or "TwitchCreator",
+                "title": cl.get("title", ""),
+                "url": cl.get("url", ""),
+                "video_id": cl.get("clip_id") or cl.get("video_id", ""),
+                "duration": float(cl.get("duration") or 0.0),
+                "twitch_vod_offset": cl.get("vod_offset"),
+                "view_count": int(cl.get("view_count") or 0),
+                "views_per_hour": float(cl.get("views_per_hour") or 0.0),
+                "channel_id": "",
+                "is_verified_official": (cl.get("creator") or "").strip().lower() in official_names,
+            }
+
     # Check YouTube discovery candidates first: require verified official channel unless allow_unverified=True
     yt_cands = (disc_res.get("youtube") or {}).get("candidates") or []
     valid_yt = []
@@ -382,6 +424,7 @@ def run_pipeline(
     )
 
     picked_verified = False
+    picked_cand: dict | None = None
     if not video_url:
         cand = _pick_source_candidate(
             disc_res, perf, scout_trends, preset,
@@ -395,6 +438,7 @@ def run_pipeline(
                 else "No eligible verified creator VOD discovered (pass --allow-unverified to include new channels)."
             )
             return {"ok": False, "error": msg}
+        picked_cand = cand
         video_url = cand["url"]
         creator = creator or cand["creator"]
         title_hint = cand["title"]
@@ -403,7 +447,27 @@ def run_pipeline(
         title_hint = ""
 
     lang_arg = (sub_lang or os.getenv("CLIPFORGE_SUB_LANGS", "en")).strip() or "en"
-    if has_preset:
+    if picked_cand and picked_cand.get("platform") == "twitch":
+        tw_dur = max(10.0, min(48.0, float(picked_cand.get("duration") or chosen_dur)))
+        tw_vph = float(picked_cand.get("views_per_hour") or 0.0)
+        ms = {
+            "channel": creator,
+            "channel_id": "",
+            "title": title_hint,
+            "video_id": picked_cand.get("video_id", ""),
+            "signals_available": ["twitch_vph"],
+            "fused_highlights": [{
+                "start_sec": 0.0,
+                "end_sec": round(tw_dur, 1),
+                "duration_sec": round(tw_dur, 1),
+                "signals_matched": ["twitch_vph"],
+                "raw_scores": {"twitch_vph": round(tw_vph, 1)},
+                "normalized_scores": {"twitch_vph": round(min(100.0, 55.0 + tw_vph / 20.0), 1)},
+                "score": round(min(99.0, 55.0 + tw_vph / 20.0), 1),
+                "snippet": title_hint,
+            }],
+        }
+    elif has_preset:
         ms = scout_trends.find_multi_signal_highlights(video_url, used_segments, preset=preset, window_sec=chosen_dur, sub_lang=lang_arg)
     else:
         ms = scout_trends.find_multi_signal_highlights(video_url, window_sec=chosen_dur, sub_lang=lang_arg)
@@ -451,67 +515,146 @@ def run_pipeline(
 
     niche_label = preset.get("niche") if preset else "gaming"
     use_worker, worker_container = _should_use_worker(scout_trends)
-    do_probe = (execute_render and not use_worker) if probe_multimodal is None else (bool(probe_multimodal) and not use_worker)
+    skip_probe_env = os.getenv("CLIPFORGE_SKIP_MULTIMODAL_PROBE", "").strip().lower() in ("1", "true", "yes")
+    do_probe = (execute_render if probe_multimodal is None else bool(probe_multimodal)) and not skip_probe_env
     probe_ctx = None
     probe_frames: dict[int, list[str]] = {}
     probe_attempted = False
+    c_probe_dir = ""
     if do_probe and not skip_rerank and not rerank_decision and top_hls:
         probe_attempted = True
         try:
             probe_ctx = tempfile.TemporaryDirectory(prefix="cf_probe_")
             probe_root = Path(probe_ctx.name)
-            ytdlp_bin = shutil.which("yt-dlp")
-            base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
             safe_url = scout_trends.validate_media_url(video_url)
-            for idx, cand in enumerate(top_hls[:3]):
-                cs = max(0, int(float(cand.get("start_sec") or 0)))
-                ce = max(cs + 8, int(round(float(cand.get("end_sec") or (cs + chosen_dur)))))
-                out_tpl = probe_root / f"cand_{idx}.%(ext)s"
-                try:
-                    subprocess.run(
-                        [
-                            *base_cmd,
-                            "--no-playlist",
-                            "--download-sections", f"*{cs}-{ce}",
-                            "-f", "b[height<=360][ext=mp4]/worst[ext=mp4]/b",
-                            "--merge-output-format", "mp4",
-                            "-o", str(out_tpl),
-                            "--",
-                            safe_url,
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=True,
-                        timeout=60,
-                    )
-                    cand_mp4s = sorted(probe_root.glob(f"cand_{idx}*.mp4"))
-                    if not cand_mp4s:
-                        continue
-                    c_mp4 = cand_mp4s[0]
-                    rel_cand = [{**cand, "start_sec": 0.0, "end_sec": max(5.0, float(ce - cs))}]
-                    sampled = reranker.sample_candidate_keyframes(
-                        c_mp4,
-                        rel_cand,
-                        max_candidates=1,
-                        frames_per_candidate=2,
-                        out_dir=probe_root / f"frames_{idx}",
-                    )
-                    if sampled.get(0):
-                        probe_frames[idx] = sampled[0]
-                    if hasattr(scout_trends, "find_audio_peaks"):
-                        ap_info = (
-                            scout_trends.find_audio_peaks(str(c_mp4), preset=preset, window_sec=chosen_dur)
-                            if has_preset
-                            else scout_trends.find_audio_peaks(str(c_mp4), window_sec=chosen_dur)
+            if use_worker and worker_container:
+                c_probe_dir = f"/tmp/cf_probe_{os.getpid()}_{int(datetime.now().timestamp())}"
+                subprocess.run(["docker", "exec", worker_container, "mkdir", "-p", c_probe_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=20)
+                for idx, cand in enumerate(top_hls[:3]):
+                    cs = max(0, int(float(cand.get("start_sec") or 0)))
+                    ce = max(cs + 8, int(round(float(cand.get("end_sec") or (cs + chosen_dur)))))
+                    c_out_tpl = f"{c_probe_dir}/cand_{idx}.%(ext)s"
+                    try:
+                        subprocess.run(
+                            [
+                                "docker", "exec", worker_container,
+                                "env", "PATH=/root/.deno/bin:/usr/local/bin:/usr/bin:/bin", "PYTHONPATH=/tmp/ytpkg",
+                                ".venv/bin/yt-dlp",
+                                "--no-playlist",
+                                "--download-sections", f"*{cs}-{ce}",
+                                "-f", "b[height<=360][ext=mp4]/worst[ext=mp4]/b",
+                                "--merge-output-format", "mp4",
+                                "-o", c_out_tpl,
+                                "--",
+                                safe_url,
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=True,
+                            timeout=60,
                         )
-                        top_p = (ap_info.get("top_audio_peaks") or [])
-                        if top_p:
-                            cand["audio_lift_db"] = top_p[0].get("avg_lift_vs_median_db")
-                            cand["audio_spike_db"] = top_p[0].get("peak_spike_vs_median_db")
-                except (subprocess.SubprocessError, OSError, ValueError):
-                    continue
-        except (OSError, ValueError):
+                        c_mp4 = f"{c_probe_dir}/cand_{idx}.mp4"
+                        span = max(5.0, float(ce - cs))
+                        fdir = probe_root / f"frames_{idx}"
+                        fdir.mkdir(parents=True, exist_ok=True)
+                        got_imgs: list[str] = []
+                        for fi, frac in enumerate((0.25, 0.65), 1):
+                            ts_sec = round(span * frac, 2)
+                            c_jpg = f"{c_probe_dir}/cand_{idx}_f{fi}.jpg"
+                            h_jpg = fdir / f"cand_{idx}_f{fi}.jpg"
+                            subprocess.run(
+                                [
+                                    "docker", "exec", worker_container,
+                                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                                    "-ss", str(ts_sec), "-i", c_mp4,
+                                    "-frames:v", "1", "-q:v", "5", c_jpg,
+                                ],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                                timeout=25,
+                            )
+                            cp = subprocess.run(
+                                ["docker", "cp", f"{worker_container}:{c_jpg}", str(h_jpg)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                                timeout=20,
+                            )
+                            if cp.returncode == 0 and h_jpg.is_file() and h_jpg.stat().st_size > 0:
+                                got_imgs.append(str(h_jpg))
+                        if got_imgs:
+                            probe_frames[idx] = got_imgs
+                        if hasattr(scout_trends, "find_audio_peaks"):
+                            ap_info = (
+                                scout_trends.find_audio_peaks(c_mp4, preset=preset, window_sec=chosen_dur)
+                                if has_preset
+                                else scout_trends.find_audio_peaks(c_mp4, window_sec=chosen_dur)
+                            )
+                            top_p = (ap_info.get("top_audio_peaks") or [])
+                            if top_p:
+                                cand["audio_lift_db"] = top_p[0].get("avg_lift_vs_median_db")
+                                cand["audio_spike_db"] = top_p[0].get("peak_spike_vs_median_db")
+                    except (subprocess.SubprocessError, OSError, ValueError):
+                        continue
+            else:
+                ytdlp_bin = shutil.which("yt-dlp")
+                base_cmd = [ytdlp_bin] if ytdlp_bin else [sys.executable, "-m", "yt_dlp"]
+                for idx, cand in enumerate(top_hls[:3]):
+                    cs = max(0, int(float(cand.get("start_sec") or 0)))
+                    ce = max(cs + 8, int(round(float(cand.get("end_sec") or (cs + chosen_dur)))))
+                    out_tpl = probe_root / f"cand_{idx}.%(ext)s"
+                    try:
+                        subprocess.run(
+                            [
+                                *base_cmd,
+                                "--no-playlist",
+                                "--download-sections", f"*{cs}-{ce}",
+                                "-f", "b[height<=360][ext=mp4]/worst[ext=mp4]/b",
+                                "--merge-output-format", "mp4",
+                                "-o", str(out_tpl),
+                                "--",
+                                safe_url,
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=True,
+                            timeout=60,
+                        )
+                        cand_mp4s = sorted(probe_root.glob(f"cand_{idx}*.mp4"))
+                        if not cand_mp4s:
+                            continue
+                        c_mp4 = cand_mp4s[0]
+                        rel_cand = [{**cand, "start_sec": 0.0, "end_sec": max(5.0, float(ce - cs))}]
+                        sampled = reranker.sample_candidate_keyframes(
+                            c_mp4,
+                            rel_cand,
+                            max_candidates=1,
+                            frames_per_candidate=2,
+                            out_dir=probe_root / f"frames_{idx}",
+                        )
+                        if sampled.get(0):
+                            probe_frames[idx] = sampled[0]
+                        if hasattr(scout_trends, "find_audio_peaks"):
+                            ap_info = (
+                                scout_trends.find_audio_peaks(str(c_mp4), preset=preset, window_sec=chosen_dur)
+                                if has_preset
+                                else scout_trends.find_audio_peaks(str(c_mp4), window_sec=chosen_dur)
+                            )
+                            top_p = (ap_info.get("top_audio_peaks") or [])
+                            if top_p:
+                                cand["audio_lift_db"] = top_p[0].get("avg_lift_vs_median_db")
+                                cand["audio_spike_db"] = top_p[0].get("peak_spike_vs_median_db")
+                    except (subprocess.SubprocessError, OSError, ValueError):
+                        continue
+        except (subprocess.SubprocessError, OSError, ValueError):
             pass
+        finally:
+            if c_probe_dir and worker_container:
+                try:
+                    subprocess.run(["docker", "exec", worker_container, "rm", "-rf", c_probe_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+                except Exception:
+                    pass
 
     try:
         if skip_rerank:
