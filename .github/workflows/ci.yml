@@ -31,3 +31,11 @@ jobs:
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
       - name: Run unit tests
         run: python -B -m unittest discover -s tests -v
+      - name: Validate install.ps1 syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$null, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          Write-Host "install.ps1 syntax OK"
