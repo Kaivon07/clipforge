@@ -2586,6 +2586,23 @@ class ClipForgeTests(unittest.TestCase):
             plan2 = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
             self.assertTrue(plan2["ok"])
 
+        # 4. On needs_agent_rerank, extracted preview frames persist under clips/_verify/probe_frames
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(pipeline, "BASE_DIR", Path(td)), \
+                 patch.object(pipeline, "_should_use_worker", return_value=(True, "clipforge-worker")), \
+                 patch.object(discovery, "run_discovery_cycle", return_value=disc), \
+                 patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
+                 patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
+                 patch.object(reranker, "rerank_highlights", return_value={"reranked": False, "needs_agent_rerank": True, "reason": "timeout", "agent_prompt": "p"}), \
+                 patch.object(pipeline.subprocess, "run", side_effect=fake_run):
+                handoff = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+            self.assertTrue(handoff["needs_agent_rerank"])
+            self.assertEqual(len(handoff["candidate_frame_paths"][0]), 2)
+            self.assertTrue(all(Path(p).is_file() for p in handoff["candidate_frame_paths"][0]))
+        rr_src = (ROOT / "reranker.py").read_text(encoding="utf-8")
+        self.assertIn('"num_predict": 650', rr_src)
+        self.assertIn("max(_ollama_timeout(), 120) if images_b64", rr_src)
+
 
 if __name__ == "__main__":
     unittest.main()

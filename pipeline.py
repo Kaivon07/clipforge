@@ -690,11 +690,26 @@ def run_pipeline(
             if probe_frames:
                 rr_kw["candidate_frames"] = probe_frames
             rerank_res = reranker.rerank_highlights(top_hls, **rr_kw)
+        saved_probe_paths: dict[int, list[str]] = {}
+        if rerank_res.get("needs_agent_rerank") and not allow_fallback and probe_frames:
+            pf_dir = BASE_DIR / "clips" / "_verify" / "probe_frames"
+            shutil.rmtree(pf_dir, ignore_errors=True)
+            pf_dir.mkdir(parents=True, exist_ok=True)
+            for pidx, plist in probe_frames.items():
+                kept: list[str] = []
+                for src_p in plist:
+                    sp = Path(src_p)
+                    if sp.is_file():
+                        dp = pf_dir / sp.name
+                        shutil.copy2(sp, dp)
+                        kept.append(str(dp))
+                if kept:
+                    saved_probe_paths[pidx] = kept
     finally:
         if probe_ctx is not None:
             probe_ctx.cleanup()
     if rerank_res.get("needs_agent_rerank") and not allow_fallback:
-        return {
+        out_handoff = {
             "ok": False,
             "needs_agent_rerank": True,
             "status": rerank_res.get("status", "awaiting_agent_rerank"),
@@ -708,6 +723,9 @@ def run_pipeline(
             "agent_prompt": rerank_res.get("agent_prompt", ""),
             "candidates": top_hls,
         }
+        if saved_probe_paths:
+            out_handoff["candidate_frame_paths"] = saved_probe_paths
+        return out_handoff
     _cand_vid_m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", video_url or "")
     _log_candidate_history(
         video_id=str(ms.get("video_id") or (_cand_vid_m.group(1) if _cand_vid_m else "")),

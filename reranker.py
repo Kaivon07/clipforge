@@ -240,11 +240,11 @@ def _call_ollama(base_url: str, model: str, prompt: str, images_b64: list[str] |
         "stream": False,
         "format": "json",
         "keep_alive": _ollama_keep_alive(),  # stay warm between rerank/QA/copy; override with 0 on tight RAM
-        "options": {"temperature": 0.2, "num_predict": 450},
+        "options": {"temperature": 0.2, "num_predict": 650},
     }
     if "qwen3" in model.lower():
         payload["think"] = False
-    timeout_s = _ollama_timeout()
+    timeout_s = max(_ollama_timeout(), 120) if images_b64 else _ollama_timeout()
     r = requests.post(f"{root}/api/chat", json=payload, timeout=timeout_s)
     if r.status_code == 400 and "think" in payload:
         payload.pop("think", None)
