@@ -487,27 +487,33 @@ def acquire_publish_lock(lock_path: Path | None = None):
     lp = lock_path or (BASE_DIR / ".publish.lock")
     lp.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
     try:
         if fcntl is not None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
             except BlockingIOError as exc:
                 raise PublishLockError("Another publish run is already in progress (.publish.lock active).") from exc
         elif msvcrt is not None:
             try:
+                os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
             except OSError as exc:
                 raise PublishLockError("Another publish run is already in progress (.publish.lock active).") from exc
         os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
         yield
     finally:
         try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            if locked:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         finally:
             os.close(fd)
 

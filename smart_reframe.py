@@ -55,8 +55,9 @@ def _delegate_python_candidates() -> list[str]:
     cands.extend([
         str(repo_root / ".venv" / "bin" / "python"),
         str(repo_root / ".venv" / "Scripts" / "python.exe"),
-        "/app/.venv/bin/python",
     ])
+    if os.name != "nt":
+        cands.append("/app/.venv/bin/python")
     return cands
 
 
