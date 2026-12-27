@@ -615,7 +615,7 @@ HTML_PAGE = r"""<!doctype html>
             el("div", { class: "muted", text: "Schedule: " + (item.scheduled_date || "immediate") + " · Platforms: " + (item.target_platforms || ["youtube","instagram"]).join(", ") }),
           ]);
           if (item.last_error) card.appendChild(el("div", { class: "muted", style: "color:var(--err);", text: "Error: " + item.last_error }));
-          const safeHref = (u) => /^https?:\/\//i.test(String(u || "")) ? String(u) : "";
+          const safeHref = (u) => { try { const p = new URL(String(u || "")); return p.protocol === "https:" && /(^|\.)(youtube\.com|youtu\.be|instagram\.com)$/i.test(p.hostname) && !p.username && !p.password ? p.href : ""; } catch { return ""; } };
           const ytUrl = safeHref(item.results && item.results.youtube && item.results.youtube.url);
           const igUrl = safeHref(item.results && item.results.instagram && item.results.instagram.permalink);
           if (ytUrl || igUrl) {

@@ -2622,31 +2622,58 @@ class ClipForgeTests(unittest.TestCase):
             self.assertEqual(rr_blk["agent_prompt"], "")
             self.assertIsNone(rr_blk["selected"])
 
-        # 3. dashboard.py sanitizes href URLs against javascript: XSS
+        # 3. dashboard.py sanitizes href URLs against javascript: XSS AND host phishing
         dash_src = (ROOT / "dashboard.py").read_text(encoding="utf-8")
-        self.assertIn("const safeHref = (u) => /^https?:\\/\\//i", dash_src)
+        self.assertIn("youtube\\.com|youtu\\.be|instagram\\.com", dash_src)
+        self.assertIn("!p.username && !p.password", dash_src)
 
-        # 4. autopost.py checks upload dict IDs (not bare key presence) and fails closed on corrupt IG journal
-        ap_src = (ROOT / "autopost.py").read_text(encoding="utf-8")
-        self.assertIn("def _plat_done(p_name: str)", ap_src)
+        # 4. autopost.py checks real remote IDs via _platform_upload_succeeded and checks IG ledger BEFORE container creation
+        self.assertTrue(autopost._platform_upload_succeeded({"youtube": {"video_id": "y1"}}, "youtube"))
+        self.assertFalse(autopost._platform_upload_succeeded({"youtube": {"url": "x"}}, "youtube"))
+        self.assertFalse(autopost._platform_upload_succeeded({"youtube": None}, "youtube"))
+        self.assertTrue(autopost._platform_upload_succeeded({"instagram": {"media_id": "m1"}}, "instagram"))
+        self.assertFalse(autopost._platform_upload_succeeded({"instagram": {"permalink": "p"}}, "instagram"))
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             (base / "build").mkdir(parents=True, exist_ok=True)
             (base / "build" / "ig_pending_publishes.json").write_text("{corrupt", encoding="utf-8")
             with patch.object(autopost, "BASE_DIR", base), \
                  patch.object(autopost, "maybe_exchange_meta_long_lived_token", lambda _c: None), \
-                 patch.object(autopost.requests, "post", return_value=type("R", (), {"ok": True, "status_code": 200, "json": lambda _s: {"id": "c1"}, "text": "{}"})()), \
-                 patch.object(autopost.requests, "get", return_value=type("R", (), {"ok": True, "status_code": 200, "raise_for_status": lambda _s: None, "json": lambda _s: {"status_code": "FINISHED"}})()):
+                 patch.object(autopost.requests, "post", side_effect=AssertionError("must NOT create IG container when ledger is corrupt")):
                 with self.assertRaises(RuntimeError) as ctx:
                     autopost.upload_instagram_reel({"ig_user_id": "u1", "ig_token": "tok", "ig_ver": "v27.0"}, "https://x.netlify.app/a.mp4", "cap")
                 self.assertIn("fail-closed", str(ctx.exception))
 
-        # 5. scout_trends copies predicted reranker scores into enriched_hist (fixes dead reranker_calibration)
+        # 5. smart_reframe rejects **, leading -, /0, unbalanced parens
+        self.assertFalse(smart_reframe._is_safe_crop_expr("crop=iw**2:ih:0:0"))
+        self.assertFalse(smart_reframe._is_safe_crop_expr("crop=iw/0:ih:0:0"))
+        self.assertFalse(smart_reframe._is_safe_crop_expr("crop=-iw:ih:0:0"))
+        self.assertFalse(smart_reframe._is_safe_crop_expr("crop=(iw*0.5:ih:0:0"))
+
+        # 6. reranker: unknown provider fails closed; local_only hides frames+prompt on exception & fallback; Podcast rubric matches
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "typo_prov"}, clear=False):
+            p_unk, m_unk = reranker._call_llm_json("prompt")
+            self.assertEqual(p_unk, {})
+            self.assertTrue(m_unk.get("needs_agent_rerank"))
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "f.jpg"
+            fp.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 16)
+            with patch.dict(os.environ, {"CLIPFORGE_LLM_PRIVACY": "local_only"}, clear=False), \
+                 patch.object(reranker, "_call_llm_json", side_effect=RuntimeError("boom")):
+                rr_exc = reranker.rerank_highlights(
+                    [{"start_sec": 0, "end_sec": 20, "duration_sec": 20, "score": 80, "snippet": "PRIVATE_QUOTE"}],
+                    candidate_frames={0: [fp]},
+                )
+            self.assertEqual(rr_exc["agent_prompt"], "")
+            self.assertEqual(rr_exc["candidate_frame_paths"], {})
+            self.assertIsNone(rr_exc["selected"])
+
+        # 7. scout_trends copies predicted reranker scores into enriched_hist (fixes dead reranker_calibration)
         st_src = (ROOT / "scout_trends.py").read_text(encoding="utf-8")
         self.assertIn('"appeal_score": h.get("appeal_score")', st_src)
-        self.assertIn('if st_s["clips"] >= 3 and lt_s["clips"] >= 3', st_src)
+        self.assertIn('dur_measured >= 3', st_src)
 
-        # 6. highlights live chat caps single-author spammer credit
+        # 8. highlights live chat caps single-author velocity & reaction spam AND anonymous reaction spam
         spam_chat = "\n".join(
             json.dumps({
                 "replayChatItemAction": {
@@ -2659,13 +2686,29 @@ class ClipForgeTests(unittest.TestCase):
             })
             for i in range(10)
         )
-        bursts = highlights.score_live_chat_bursts(spam_chat, window_sec=20.0)
-        self.assertTrue(all(b["reaction_hits"] <= 6 for b in bursts))
+        self.assertEqual(highlights.score_live_chat_bursts(spam_chat, window_sec=20.0), [])
+        # Anonymous flood of 30 POGs stays capped
+        anon_chat = "\n".join(
+            json.dumps({
+                "replayChatItemAction": {
+                    "videoOffsetTimeMsec": str((10 + (i % 10)) * 1000),
+                    "actions": [{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {
+                        "message": {"runs": [{"text": "POG POG POG POG POG"}]},
+                    }}}}],
+                }
+            })
+            for i in range(30)
+        )
+        anon_bursts = highlights.score_live_chat_bursts(anon_chat, window_sec=20.0)
+        self.assertTrue(all(b["reaction_hits"] <= 20 for b in anon_bursts))
 
-        # 7. render_clip guards font injection and --out == --src
-        rc_src = (ROOT / "render_clip.py").read_text(encoding="utf-8")
-        self.assertIn('args.hook_font = re.sub(r"[^A-Za-z0-9 _-]"', rc_src)
-        self.assertIn("must not be the same file as --src", rc_src)
+        # 9. write_ass sanitizes injected font names even when called directly (library path)
+        with tempfile.TemporaryDirectory() as td:
+            ass_p = Path(td) / "t.ass"
+            render_clip.write_ass(ass_p, "HI", "", "", 10.0, [], "blur_card", hook_font="Arial,1\nDialogue:Evil", cap_font="Bad{Font}\nX")
+            ass_txt = ass_p.read_text(encoding="utf-8")
+            self.assertNotIn("Dialogue:Evil", ass_txt)
+            self.assertNotIn("{Font}", ass_txt)
 
 
 if __name__ == "__main__":

@@ -143,7 +143,9 @@ def score_live_chat_bursts(
     bins: dict[int, int] = defaultdict(int)
     emote_bins: dict[int, int] = defaultdict(int)
     noise_bins: dict[int, int] = defaultdict(int)
+    author_msg_counts: dict[tuple[int, str], int] = defaultdict(int)
     author_emote_counts: dict[tuple[int, str], int] = defaultdict(int)
+    anon_emote_sec: dict[int, int] = defaultdict(int)
     max_sec = 0
 
     for line in raw_chat_text.splitlines():
@@ -163,7 +165,6 @@ def score_live_chat_bursts(
         except Exception:
             continue
         max_sec = max(max_sec, sec)
-        bins[sec] += 1
 
         msg_text = ""
         author_id = ""
@@ -184,12 +185,18 @@ def score_live_chat_bursts(
                     parts_msg.append(str(r.get("text") or em))
                 msg_text = " ".join(parts_msg)
                 break
+        # Cap per-author message velocity inside a 10s bucket so one spammer can't manufacture a 100 velocity peak.
+        if author_id:
+            mk = (sec // 10, author_id)
+            if author_msg_counts[mk] >= 2:
+                continue
+            author_msg_counts[mk] += 1
+        bins[sec] += 1
         if msg_text:
             clean_msg = _URL_RE.sub(" ", msg_text)
             if CHAT_NOISE_RE.search(clean_msg):
                 noise_bins[sec] += 1
             elif CHAT_REACTION_RE.search(clean_msg):
-                # Cap per-author reaction credit inside a 10s bucket so one spammer can't manufacture a 100 peak.
                 hits = min(2, len(CHAT_REACTION_RE.findall(clean_msg)))
                 if author_id:
                     ak = (sec // 10, author_id)
@@ -198,7 +205,10 @@ def score_live_chat_bursts(
                     author_emote_counts[ak] += take
                     emote_bins[sec] += take
                 else:
-                    emote_bins[sec] += hits
+                    rem = max(0, 2 - anon_emote_sec[sec])
+                    take = min(hits, rem)
+                    anon_emote_sec[sec] += take
+                    emote_bins[sec] += take
 
     if max_sec < 10 or not bins:
         return []

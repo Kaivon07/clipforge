@@ -522,10 +522,49 @@ def acquire_publish_lock(lock_path: Path | None = None):
             os.close(fd)
 
 
+def _platform_upload_succeeded(results: object, platform: str) -> bool:
+    """Single strict upload-completion check requiring the platform's real remote ID."""
+    if not isinstance(results, dict):
+        return False
+    val = results.get(platform)
+    if not isinstance(val, dict):
+        return False
+    req_key = "video_id" if platform == "youtube" else "media_id"
+    return bool(str(val.get(req_key) or "").strip())
+
+
 def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_comment: str | None = None) -> dict:
     maybe_exchange_meta_long_lived_token(cfg)
     if not (cfg["ig_user_id"] and cfg["ig_token"]):
         raise RuntimeError("Missing IG_USER_ID or IG_ACCESS_TOKEN in .env")
+
+    # Fail closed on corrupt pending ledger and block ambiguous retries BEFORE creating a new IG container.
+    pending_path = BASE_DIR / "build" / "ig_pending_publishes.json"
+    pending_records: dict = {}
+    if pending_path.exists():
+        try:
+            loaded = json.loads(pending_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Malformed {pending_path.name} prevents safe Instagram retry (fail-closed): {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Malformed {pending_path.name}: expected JSON object (fail-closed)")
+        pending_records = loaded
+    cap_prefix = str(caption or "")[:80]
+    url_hint = str(public_video_url)[:120]
+    allow_ambig = os.getenv("CLIPFORGE_ALLOW_AMBIGUOUS_RETRY", "").strip().lower() in ("1", "true", "yes")
+    if not allow_ambig:
+        for cid_prev, rec_prev in pending_records.items():
+            if not isinstance(rec_prev, dict):
+                raise RuntimeError(f"Malformed entry {cid_prev!r} in {pending_path.name} (fail-closed)")
+            if rec_prev.get("status") in ("ambiguous", "publishing") and (
+                (cap_prefix and rec_prev.get("caption_prefix") == cap_prefix)
+                or (url_hint and rec_prev.get("video_url_hint") == url_hint)
+            ):
+                raise RuntimeError(
+                    f"Blocking Instagram retry: prior publish container {cid_prev} has status "
+                    f"'{rec_prev.get('status')}' in {pending_path.name}. Verify on Instagram whether the Reel "
+                    "went live, remove that entry if it did not, or set CLIPFORGE_ALLOW_AMBIGUOUS_RETRY=1 to force."
+                )
 
     base = f"https://graph.facebook.com/{cfg['ig_ver']}"
     ig_headers = {"Authorization": f"Bearer {cfg['ig_token']}"}
@@ -563,32 +602,6 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
     else:
         raise TimeoutError(f"Instagram container {container_id} did not finish processing within 180s")
 
-    pending_path = BASE_DIR / "build" / "ig_pending_publishes.json"
-    pending_records: dict = {}
-    if pending_path.exists():
-        try:
-            loaded = json.loads(pending_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise RuntimeError(f"Malformed {pending_path.name} prevents safe Instagram retry (fail-closed): {exc}") from exc
-        if not isinstance(loaded, dict):
-            raise RuntimeError(f"Malformed {pending_path.name}: expected JSON object (fail-closed)")
-        pending_records = loaded
-    cap_prefix = str(caption or "")[:80]
-    url_hint = str(public_video_url)[:120]
-    allow_ambig = os.getenv("CLIPFORGE_ALLOW_AMBIGUOUS_RETRY", "").strip().lower() in ("1", "true", "yes")
-    if not allow_ambig:
-        for cid_prev, rec_prev in pending_records.items():
-            if not isinstance(rec_prev, dict):
-                continue
-            if rec_prev.get("status") in ("ambiguous", "publishing") and (
-                (cap_prefix and rec_prev.get("caption_prefix") == cap_prefix)
-                or (url_hint and rec_prev.get("video_url_hint") == url_hint)
-            ):
-                raise RuntimeError(
-                    f"Blocking Instagram retry: prior publish container {cid_prev} has status "
-                    f"'{rec_prev.get('status')}' in {pending_path.name}. Verify on Instagram whether the Reel "
-                    "went live, remove that entry if it did not, or set CLIPFORGE_ALLOW_AMBIGUOUS_RETRY=1 to force."
-                )
     pending_records[str(container_id)] = {
         "container_id": str(container_id),
         "video_url_hint": url_hint,
@@ -1037,7 +1050,7 @@ def main() -> int:
 
             errors = []
 
-            if "youtube" in run_platforms and "youtube" not in results:
+            if "youtube" in run_platforms and not _platform_upload_succeeded(results, "youtube"):
                 try:
                     item_mfk = (
                         _parse_bool_flag(item.get("made_for_kids"), default=bool(cfg.get("yt_made_for_kids", False)))
@@ -1077,7 +1090,7 @@ def main() -> int:
             if yt_mismatch and not args.allow_privacy_mismatch:
                 errors.append(f"youtube privacy mismatch ({yt_mismatch})")
 
-            if "instagram" in run_platforms and "instagram" not in results:
+            if "instagram" in run_platforms and not _platform_upload_succeeded(results, "instagram"):
                 staged_deploy_id = None
                 try:
                     pub_url = args.public_video_url
@@ -1101,11 +1114,7 @@ def main() -> int:
 
             results["timestamp"] = datetime.now().isoformat()
             required_done = run_platforms if args.mark_posted else target_platforms
-            def _plat_done(p_name: str) -> bool:
-                val = results.get(p_name)
-                return isinstance(val, dict) and bool(val.get("video_id") or val.get("media_id") or val.get("url") or val.get("permalink"))
-
-            if not errors and all(_plat_done(p) for p in required_done):
+            if not errors and all(_platform_upload_succeeded(results, p) for p in required_done):
                 item.pop("last_error", None)
                 item.pop("next_retry_at", None)
                 item["status"] = "posted"

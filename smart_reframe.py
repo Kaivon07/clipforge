@@ -51,6 +51,18 @@ def _is_safe_crop_expr(expr: str) -> bool:
         compact = re.sub(r"\s+", "", part)
         if not compact or not _SAFE_CROP_CHARS_RE.match(compact):
             return False
+        if "**" in compact or compact.startswith("-") or re.search(r"/0(?:\.0+)?(?![\d.])", compact):
+            return False
+        depth = 0
+        for ch in compact:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+        if depth != 0:
+            return False
         atoms = [tok for tok in re.split(r"[+\-*/()]+", compact) if tok]
         if not atoms or not all(_SAFE_CROP_ATOM_RE.match(tok) for tok in atoms):
             return False

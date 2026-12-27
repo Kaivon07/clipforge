@@ -1569,23 +1569,25 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     if duration_perf:
         best_dur = duration_perf[0]
         binfo = bucket_meta.get(best_dur["duration_bucket"], {})
-        if best_dur["clips"] >= 3:
+        dur_measured = max(best_dur.get("yt_measured_clips") or 0, best_dur.get("ig_measured_clips") or 0)
+        if dur_measured >= 3:
             target_duration = binfo.get("target_range", target_duration)
         lift_note = f", lift={best_dur['avg_retention_lift_pct']:+.1f}% vs median" if best_dur.get("avg_retention_lift_pct") is not None else ""
         trends_detected.append(
             f"Duration '{best_dur['duration_bucket']}' leads composite score ({best_dur['weighted_composite_score']}; "
-            f"n={best_dur['clips']}, confidence={best_dur['confidence']}{lift_note})."
+            f"n={best_dur['clips']}, measured={dur_measured}, confidence={best_dur['confidence']}{lift_note})."
         )
-        if best_dur["clips"] >= 3 and binfo.get("rule"):
+        if dur_measured >= 3 and binfo.get("rule"):
             adaptations.append(binfo["rule"])
 
     if mode_perf:
         best_mode = mode_perf[0]
+        mode_measured = max(best_mode.get("yt_measured_clips") or 0, best_mode.get("ig_measured_clips") or 0)
         trends_detected.append(
-            f"Framing '{best_mode['render_mode']}' (n={best_mode['clips']}, confidence={best_mode['confidence']}) "
+            f"Framing '{best_mode['render_mode']}' (n={best_mode['clips']}, measured={mode_measured}, confidence={best_mode['confidence']}) "
             f"leads composite score ({best_mode['weighted_composite_score']}, avg YT={best_mode['avg_yt_views']}, avg IG={best_mode['avg_ig_views']})."
         )
-        if best_mode["clips"] >= 3:
+        if mode_measured >= 3:
             adaptations.append(f"Favor --mode {best_mode['render_mode']} when source framing supports it cleanly.")
 
     matched_with_ret = [m for m in matched_clips if m.get("yt_avg_view_pct") is not None]

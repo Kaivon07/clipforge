@@ -444,6 +444,8 @@ def write_ass(
         en = ass_time(dur)
         ev.append(f"Dialogue: 2,{st},{en},SubHint,,0,0,0,,{{\\an5\\pos(540,1610)}}{bottom}")
 
+    safe_hook_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(hook_font or "")).strip()[:48] or "Poppins"
+    safe_cap_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(cap_font or "")).strip()[:48] or "Poppins"
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -452,9 +454,9 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: HookText,{hook_font},54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,3,5,40,40,0,1
-Style: WordCap,{cap_font},64,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,1,0,0,0,100,100,0,0,1,7,3,5,40,40,0,1
-Style: SubHint,{hook_font},38,&H00E8E8E8,&H000000FF,&H00000000,&H90000000,1,0,0,0,100,100,0,0,1,4,2,5,40,40,0,1
+Style: HookText,{safe_hook_font},54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,3,5,40,40,0,1
+Style: WordCap,{safe_cap_font},64,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,1,0,0,0,100,100,0,0,1,7,3,5,40,40,0,1
+Style: SubHint,{safe_hook_font},38,&H00E8E8E8,&H000000FF,&H00000000,&H90000000,1,0,0,0,100,100,0,0,1,4,2,5,40,40,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -556,7 +558,8 @@ def main() -> None:
     args.cam_height = args.cam_height if args.cam_height > 0 else int(prof.get("cam_height") or 760)
     args.hook_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(args.hook_font or "")).strip() or "Poppins"
     args.cap_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(args.cap_font or "")).strip() or "Poppins"
-    if Path(args.out).resolve() == Path(args.src).resolve():
+    out_p, src_p = Path(args.out), Path(args.src)
+    if out_p.resolve() == src_p.resolve() or (out_p.exists() and src_p.exists() and os.path.samefile(out_p, src_p)):
         raise ValueError("--out path must not be the same file as --src (would overwrite input)")
     args.crop = validate_crop_filter(args.crop or prof.get("crop") or "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03", "--crop")
     raw_cam_crop = args.cam_crop or prof.get("cam_crop") or ""

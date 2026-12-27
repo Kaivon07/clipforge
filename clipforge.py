@@ -203,7 +203,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     yt_privacy = (getattr(args, "youtube_privacy", "") or "").strip().lower()
     if not args.non_interactive and not yt_privacy:
         while yt_privacy not in ("public", "private"):
-            ans_priv = input("YouTube upload visibility [public/private] (default: public; choose 'private' for hidden test uploads): ").strip().lower()
+            try:
+                ans_priv = input("YouTube upload visibility [public/private] (default: public; choose 'private' for hidden test uploads): ").strip().lower()
+            except EOFError:
+                ans_priv = ""
             if not ans_priv:
                 yt_privacy = "public"
             elif ans_priv in ("public", "private"):
@@ -217,10 +220,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     req_perm = (getattr(args, "require_permission", "") or "").strip().lower()
     if not args.non_interactive and not req_perm:
         while req_perm not in ("true", "false"):
-            ans_perm = input(
-                "Require explicit creator permission flag before publishing? [true/false] "
-                "(default: false; choose 'true' to block official_feed clips until creator_approved): "
-            ).strip().lower()
+            try:
+                ans_perm = input(
+                    "Require explicit creator permission flag before publishing? [true/false] "
+                    "(default: false; choose 'true' to block official_feed clips until creator_approved): "
+                ).strip().lower()
+            except EOFError:
+                ans_perm = ""
             if not ans_perm:
                 req_perm = "false"
             elif ans_perm in ("true", "yes", "1", "y"):
