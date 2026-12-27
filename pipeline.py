@@ -82,23 +82,15 @@ def _pick_source_candidate(
     core_set = {c.strip().lower() for c in os.getenv("CLIPFORGE_CORE_CREATORS", "").split(",") if c.strip()}
     pref = preferred_creator.strip().lower()
 
-    # Check verified Twitch Helix clips sorted by views_per_hour (gaming/multi-signal discovery)
+    # Check Twitch Helix viewer-created clips ONLY when allow_unverified=True (never mark third-party clips as official VODs)
     tw_clips = (disc_res.get("twitch") or {}).get("trending_clips") or []
-    if tw_clips and (not preset or preset.get("niche") != "podcast"):
-        official_names = {
-            (ch.get("creator") or "").strip().lower()
-            for ch in ((preset or {}).get("official_channels") or [])
-            if ch.get("creator")
-        }
+    if allow_unverified and tw_clips and (not preset or preset.get("niche") != "podcast"):
         valid_tw = []
         for cl in tw_clips:
             cr = (cl.get("creator") or "").strip()
             cr_low = cr.lower()
             cl_url = str(cl.get("url") or "").strip()
             if not cl_url:
-                continue
-            is_off = cr_low in official_names
-            if not is_off and not allow_unverified:
                 continue
             if pref and pref not in cr_low:
                 continue
@@ -112,6 +104,7 @@ def _pick_source_candidate(
             cl = valid_tw[0][2]
             return {
                 "platform": "twitch",
+                "source_kind": "twitch_clip_third_party",
                 "creator": (cl.get("creator") or "").strip() or "TwitchCreator",
                 "title": cl.get("title", ""),
                 "url": cl.get("url", ""),
@@ -121,7 +114,7 @@ def _pick_source_candidate(
                 "view_count": int(cl.get("view_count") or 0),
                 "views_per_hour": float(cl.get("views_per_hour") or 0.0),
                 "channel_id": "",
-                "is_verified_official": (cl.get("creator") or "").strip().lower() in official_names,
+                "is_verified_official": False,
             }
 
     # Check YouTube discovery candidates first: require verified official channel unless allow_unverified=True

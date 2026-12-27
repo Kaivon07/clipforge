@@ -202,21 +202,35 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     yt_privacy = (getattr(args, "youtube_privacy", "") or "").strip().lower()
     if not args.non_interactive and not yt_privacy:
-        ans_priv = input("YouTube upload visibility [public/private] (default: public; choose 'private' for hidden test uploads): ").strip().lower()
-        if ans_priv in ("public", "private"):
-            yt_privacy = ans_priv
-    yt_privacy = yt_privacy if yt_privacy in ("public", "private") else "public"
+        while yt_privacy not in ("public", "private"):
+            ans_priv = input("YouTube upload visibility [public/private] (default: public; choose 'private' for hidden test uploads): ").strip().lower()
+            if not ans_priv:
+                yt_privacy = "public"
+            elif ans_priv in ("public", "private"):
+                yt_privacy = ans_priv
+            else:
+                print("Please enter 'public' or 'private'.")
+    elif yt_privacy and yt_privacy not in ("public", "private"):
+        raise ValueError(f"Invalid --youtube-privacy: {yt_privacy!r}")
+    yt_privacy = yt_privacy or "public"
 
     req_perm = (getattr(args, "require_permission", "") or "").strip().lower()
     if not args.non_interactive and not req_perm:
-        ans_perm = input(
-            "Require explicit creator permission flag before publishing? [true/false] "
-            "(default: false; choose 'true' to block official_feed clips until creator_approved): "
-        ).strip().lower()
-        if ans_perm in ("true", "yes", "1", "y"):
-            req_perm = "true"
-        elif ans_perm in ("false", "no", "0", "n"):
-            req_perm = "false"
+        while req_perm not in ("true", "false"):
+            ans_perm = input(
+                "Require explicit creator permission flag before publishing? [true/false] "
+                "(default: false; choose 'true' to block official_feed clips until creator_approved): "
+            ).strip().lower()
+            if not ans_perm:
+                req_perm = "false"
+            elif ans_perm in ("true", "yes", "1", "y"):
+                req_perm = "true"
+            elif ans_perm in ("false", "no", "0", "n"):
+                req_perm = "false"
+            else:
+                print("Please enter 'true' or 'false'.")
+    elif req_perm and req_perm not in ("true", "yes", "1", "y", "false", "no", "0", "n"):
+        raise ValueError(f"Invalid --require-permission: {req_perm!r}")
     req_perm = "true" if req_perm in ("true", "yes", "1", "y") else "false"
 
     llm_provider, llm_base_url, llm_model = _prompt_llm_config(args)

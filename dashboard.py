@@ -615,12 +615,13 @@ HTML_PAGE = r"""<!doctype html>
             el("div", { class: "muted", text: "Schedule: " + (item.scheduled_date || "immediate") + " · Platforms: " + (item.target_platforms || ["youtube","instagram"]).join(", ") }),
           ]);
           if (item.last_error) card.appendChild(el("div", { class: "muted", style: "color:var(--err);", text: "Error: " + item.last_error }));
-          const ytUrl = item.results && item.results.youtube && item.results.youtube.url;
-          const igUrl = item.results && item.results.instagram && item.results.instagram.permalink;
+          const safeHref = (u) => /^https?:\/\//i.test(String(u || "")) ? String(u) : "";
+          const ytUrl = safeHref(item.results && item.results.youtube && item.results.youtube.url);
+          const igUrl = safeHref(item.results && item.results.instagram && item.results.instagram.permalink);
           if (ytUrl || igUrl) {
             const links = el("div", { class: "row" });
-            if (ytUrl) links.appendChild(el("a", { href: ytUrl, target: "_blank", text: "Open YouTube Short ↗" }));
-            if (igUrl) links.appendChild(el("a", { href: igUrl, target: "_blank", text: "Open Instagram Reel ↗" }));
+            if (ytUrl) links.appendChild(el("a", { href: ytUrl, target: "_blank", rel: "noopener noreferrer", text: "Open YouTube Short ↗" }));
+            if (igUrl) links.appendChild(el("a", { href: igUrl, target: "_blank", rel: "noopener noreferrer", text: "Open Instagram Reel ↗" }));
             card.appendChild(links);
           }
           if (st === "pending") {

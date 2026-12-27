@@ -1083,6 +1083,10 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             "duration_sec": dur,
             "hook1": h.get("hook1") or qi.get("hook1") or "",
             "youtube_title": h.get("youtube_title") or qi.get("youtube_title") or "",
+            "appeal_score": h.get("appeal_score") if h.get("appeal_score") is not None else qi.get("appeal_score"),
+            "retention_score": h.get("retention_score") if h.get("retention_score") is not None else qi.get("retention_score"),
+            "sharing_score": h.get("sharing_score") if h.get("sharing_score") is not None else qi.get("sharing_score"),
+            "semantic_score": h.get("semantic_score") if h.get("semantic_score") is not None else qi.get("semantic_score"),
             "youtube": h.get("youtube") or {},
             "instagram": h.get("instagram") or {},
         }
@@ -1565,13 +1569,14 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     if duration_perf:
         best_dur = duration_perf[0]
         binfo = bucket_meta.get(best_dur["duration_bucket"], {})
-        target_duration = binfo.get("target_range", target_duration)
+        if best_dur["clips"] >= 3:
+            target_duration = binfo.get("target_range", target_duration)
         lift_note = f", lift={best_dur['avg_retention_lift_pct']:+.1f}% vs median" if best_dur.get("avg_retention_lift_pct") is not None else ""
         trends_detected.append(
             f"Duration '{best_dur['duration_bucket']}' leads composite score ({best_dur['weighted_composite_score']}; "
             f"n={best_dur['clips']}, confidence={best_dur['confidence']}{lift_note})."
         )
-        if binfo.get("rule"):
+        if best_dur["clips"] >= 3 and binfo.get("rule"):
             adaptations.append(binfo["rule"])
 
     if mode_perf:
@@ -1580,7 +1585,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             f"Framing '{best_mode['render_mode']}' (n={best_mode['clips']}, confidence={best_mode['confidence']}) "
             f"leads composite score ({best_mode['weighted_composite_score']}, avg YT={best_mode['avg_yt_views']}, avg IG={best_mode['avg_ig_views']})."
         )
-        adaptations.append(f"Favor --mode {best_mode['render_mode']} when source framing supports it cleanly.")
+        if best_mode["clips"] >= 3:
+            adaptations.append(f"Favor --mode {best_mode['render_mode']} when source framing supports it cleanly.")
 
     matched_with_ret = [m for m in matched_clips if m.get("yt_avg_view_pct") is not None]
     if matched_with_ret and median_yt_ret is not None:
@@ -1594,7 +1600,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             adaptations.append("Tighten the 0.0-3.5s curiosity hook and trim any slow setup before speech/action starts.")
 
     st_s, lt_s = pattern_correlations["title_length"]["short_<=45"], pattern_correlations["title_length"]["long_>45"]
-    if st_s["clips"] >= 1 and lt_s["clips"] >= 1 and st_s["avg_yt_views"] is not None and lt_s["avg_yt_views"] is not None:
+    if st_s["clips"] >= 3 and lt_s["clips"] >= 3 and st_s["avg_yt_views"] is not None and lt_s["avg_yt_views"] is not None:
         winner = "<=45 char" if st_s["avg_yt_views"] >= lt_s["avg_yt_views"] else ">45 char"
         trends_detected.append(
             f"Title length split: <=45 chars avg {st_s['avg_yt_views']} YT views (n={st_s['clips']}) vs >45 chars avg {lt_s['avg_yt_views']} (n={lt_s['clips']})."

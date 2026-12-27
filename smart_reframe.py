@@ -31,16 +31,30 @@ import subprocess
 import sys
 from pathlib import Path
 
-_SAFE_CROP_RE = re.compile(r"^crop=[A-Za-z0-9_.*+/() -]+:[A-Za-z0-9_.*+/() -]+(?::[A-Za-z0-9_.*+/() -]+:[A-Za-z0-9_.*+/() -]+)?$")
+_SAFE_CROP_CHARS_RE = re.compile(r"^[0-9A-Za-z_.*+/() -]+$")
+_SAFE_CROP_ATOM_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+|iw|ih|w|h|in_w|in_h)$")
 
 
 def _is_safe_crop_expr(expr: str) -> bool:
     s = str(expr or "").strip()
     if not s:
         return True
-    if s.count("=") != 1 or any(ch in s for ch in (",", ";", "[", "]", "'", '"', "`", "\n", "\r", "\\")):
+    if not s.startswith("crop=") or s.count("=") != 1:
         return False
-    return bool(_SAFE_CROP_RE.match(s))
+    body = s[len("crop="):]
+    if any(ch in body for ch in (",", ";", "[", "]", "'", '"', "`", "\n", "\r", "\\", "$")):
+        return False
+    parts = body.split(":")
+    if len(parts) not in (2, 4):
+        return False
+    for part in parts:
+        compact = re.sub(r"\s+", "", part)
+        if not compact or not _SAFE_CROP_CHARS_RE.match(compact):
+            return False
+        atoms = [tok for tok in re.split(r"[+\-*/()]+", compact) if tok]
+        if not atoms or not all(_SAFE_CROP_ATOM_RE.match(tok) for tok in atoms):
+            return False
+    return True
 
 
 def _delegate_python_candidates() -> list[str]:

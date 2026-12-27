@@ -554,6 +554,10 @@ def main() -> None:
     explicit_cam_crop = bool((args.cam_crop or "").strip())
     args.mode = args.mode or prof.get("mode") or "blur_card"
     args.cam_height = args.cam_height if args.cam_height > 0 else int(prof.get("cam_height") or 760)
+    args.hook_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(args.hook_font or "")).strip() or "Poppins"
+    args.cap_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(args.cap_font or "")).strip() or "Poppins"
+    if Path(args.out).resolve() == Path(args.src).resolve():
+        raise ValueError("--out path must not be the same file as --src (would overwrite input)")
     args.crop = validate_crop_filter(args.crop or prof.get("crop") or "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03", "--crop")
     raw_cam_crop = args.cam_crop or prof.get("cam_crop") or ""
     args.cam_crop = validate_crop_filter(raw_cam_crop, "--cam-crop") if raw_cam_crop else ""

@@ -1127,7 +1127,7 @@ class ClipForgeTests(unittest.TestCase):
                      patch.object(reranker, "sample_candidate_keyframes", return_value={0: ["f0.jpg"]}), \
                      patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": [{"avg_lift_vs_median_db": 7.1, "peak_spike_vs_median_db": 13.0}]}), \
                      patch.object(reranker, "rerank_highlights", side_effect=fake_rr):
-                    plan = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+                    plan = pipeline.run_pipeline(execute_render=False, probe_multimodal=True, allow_unverified=True)
                 self.assertTrue(plan["ok"])
                 self.assertEqual(seen_rr_kwargs.get("candidate_frames"), {0: ["f0.jpg"]})
                 self.assertTrue(plan["rerank"].get("multimodal_probe_attempted"))
@@ -2538,11 +2538,14 @@ class ClipForgeTests(unittest.TestCase):
             },
         }
         fake_scout = type("S", (), {"load_used_segments_and_history": staticmethod(lambda: ({}, [])), "run_ytdlp_flat": staticmethod(lambda _f, limit=3: {"entries": []})})()
-        picked = pipeline._pick_source_candidate(disc, {}, fake_scout, preset=preset, allow_unverified=False)
+        # Twitch viewer-created clips are NOT treated as verified official VODs without allow_unverified=True
+        self.assertIsNone(pipeline._pick_source_candidate(disc, {}, fake_scout, preset=preset, allow_unverified=False))
+        picked = pipeline._pick_source_candidate(disc, {}, fake_scout, preset=preset, allow_unverified=True, preferred_creator="CaseOh")
         self.assertEqual(picked["platform"], "twitch")
+        self.assertFalse(picked["is_verified_official"])
         self.assertEqual(picked["video_id"], "c_fast")
         self.assertEqual(picked["twitch_vod_offset"], 300)
-        self.assertIsNone(pipeline._pick_source_candidate(disc, {}, fake_scout, preset={"niche": "podcast", "official_channels": preset["official_channels"]}))
+        self.assertIsNone(pipeline._pick_source_candidate(disc, {}, fake_scout, preset={"niche": "podcast", "official_channels": preset["official_channels"]}, allow_unverified=True))
 
         # 2. Docker worker mode runs candidate keyframe probing and cleans up /tmp/cf_probe_*
         calls = []
@@ -2567,7 +2570,7 @@ class ClipForgeTests(unittest.TestCase):
                  patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
                  patch.object(reranker, "rerank_highlights", side_effect=fake_rerank), \
                  patch.object(pipeline.subprocess, "run", side_effect=fake_run):
-                plan = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+                plan = pipeline.run_pipeline(execute_render=False, probe_multimodal=True, allow_unverified=True)
             self.assertTrue(plan["ok"])
             self.assertTrue(plan["rerank"]["multimodal_probe_attempted"])
             self.assertEqual(plan["rerank"]["multimodal_probe_candidates"], 1)
@@ -2583,7 +2586,7 @@ class ClipForgeTests(unittest.TestCase):
              patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
              patch.object(reranker, "rerank_highlights", return_value={"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": {"start_sec": 0, "end_sec": 22, "duration_sec": 22, "score": 80, "snippet": "t"}}), \
              patch.object(pipeline.subprocess, "run", side_effect=AssertionError("probe must not run when skipped")):
-            plan2 = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+            plan2 = pipeline.run_pipeline(execute_render=False, probe_multimodal=True, allow_unverified=True)
             self.assertTrue(plan2["ok"])
 
         # 4. On needs_agent_rerank, extracted preview frames persist under clips/_verify/probe_frames
@@ -2595,13 +2598,74 @@ class ClipForgeTests(unittest.TestCase):
                  patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
                  patch.object(reranker, "rerank_highlights", return_value={"reranked": False, "needs_agent_rerank": True, "reason": "timeout", "agent_prompt": "p"}), \
                  patch.object(pipeline.subprocess, "run", side_effect=fake_run):
-                handoff = pipeline.run_pipeline(execute_render=False, probe_multimodal=True)
+                handoff = pipeline.run_pipeline(execute_render=False, probe_multimodal=True, allow_unverified=True)
             self.assertTrue(handoff["needs_agent_rerank"])
             self.assertEqual(len(handoff["candidate_frame_paths"][0]), 2)
             self.assertTrue(all(Path(p).is_file() for p in handoff["candidate_frame_paths"][0]))
         rr_src = (ROOT / "reranker.py").read_text(encoding="utf-8")
         self.assertIn('"num_predict": 650', rr_src)
         self.assertIn("max(_ollama_timeout(), 120) if images_b64", rr_src)
+
+    def test_dec27_complete_audit_fixes(self) -> None:
+        import smart_reframe
+
+        # 1. smart_reframe rejects FFmpeg function injection like sin(t)*iw / random(0)
+        self.assertTrue(smart_reframe._is_safe_crop_expr("crop=iw*0.5:ih:iw*0.25:0"))
+        self.assertFalse(smart_reframe._is_safe_crop_expr("crop=sin(t)*iw:ih:0:0"))
+        self.assertFalse(smart_reframe._is_safe_crop_expr("crop=random(0)*100:ih:0:0"))
+
+        # 2. Unknown CLIPFORGE_LLM_PRIVACY fails closed to local_only; local_only suppresses agent_prompt
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PRIVACY": "typo_mode"}, clear=False):
+            self.assertEqual(reranker._llm_privacy_mode(), "local_only")
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PROVIDER": "agent", "CLIPFORGE_LLM_PRIVACY": "local_only"}, clear=False):
+            rr_blk = reranker.rerank_highlights([{"start_sec": 0, "end_sec": 20, "duration_sec": 20, "score": 80, "snippet": "SECRET_QUOTE"}])
+            self.assertEqual(rr_blk["agent_prompt"], "")
+            self.assertIsNone(rr_blk["selected"])
+
+        # 3. dashboard.py sanitizes href URLs against javascript: XSS
+        dash_src = (ROOT / "dashboard.py").read_text(encoding="utf-8")
+        self.assertIn("const safeHref = (u) => /^https?:\\/\\//i", dash_src)
+
+        # 4. autopost.py checks upload dict IDs (not bare key presence) and fails closed on corrupt IG journal
+        ap_src = (ROOT / "autopost.py").read_text(encoding="utf-8")
+        self.assertIn("def _plat_done(p_name: str)", ap_src)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "build").mkdir(parents=True, exist_ok=True)
+            (base / "build" / "ig_pending_publishes.json").write_text("{corrupt", encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost, "maybe_exchange_meta_long_lived_token", lambda _c: None), \
+                 patch.object(autopost.requests, "post", return_value=type("R", (), {"ok": True, "status_code": 200, "json": lambda _s: {"id": "c1"}, "text": "{}"})()), \
+                 patch.object(autopost.requests, "get", return_value=type("R", (), {"ok": True, "status_code": 200, "raise_for_status": lambda _s: None, "json": lambda _s: {"status_code": "FINISHED"}})()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    autopost.upload_instagram_reel({"ig_user_id": "u1", "ig_token": "tok", "ig_ver": "v27.0"}, "https://x.netlify.app/a.mp4", "cap")
+                self.assertIn("fail-closed", str(ctx.exception))
+
+        # 5. scout_trends copies predicted reranker scores into enriched_hist (fixes dead reranker_calibration)
+        st_src = (ROOT / "scout_trends.py").read_text(encoding="utf-8")
+        self.assertIn('"appeal_score": h.get("appeal_score")', st_src)
+        self.assertIn('if st_s["clips"] >= 3 and lt_s["clips"] >= 3', st_src)
+
+        # 6. highlights live chat caps single-author spammer credit
+        spam_chat = "\n".join(
+            json.dumps({
+                "replayChatItemAction": {
+                    "videoOffsetTimeMsec": str((10 + i) * 1000),
+                    "actions": [{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {
+                        "authorExternalChannelId": "UC_SPAMMER",
+                        "message": {"runs": [{"text": "POG POG POG POG POG"}]},
+                    }}}}],
+                }
+            })
+            for i in range(10)
+        )
+        bursts = highlights.score_live_chat_bursts(spam_chat, window_sec=20.0)
+        self.assertTrue(all(b["reaction_hits"] <= 6 for b in bursts))
+
+        # 7. render_clip guards font injection and --out == --src
+        rc_src = (ROOT / "render_clip.py").read_text(encoding="utf-8")
+        self.assertIn('args.hook_font = re.sub(r"[^A-Za-z0-9 _-]"', rc_src)
+        self.assertIn("must not be the same file as --src", rc_src)
 
 
 if __name__ == "__main__":

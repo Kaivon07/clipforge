@@ -568,10 +568,11 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
     if pending_path.exists():
         try:
             loaded = json.loads(pending_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                pending_records = loaded
-        except Exception:
-            pending_records = {}
+        except Exception as exc:
+            raise RuntimeError(f"Malformed {pending_path.name} prevents safe Instagram retry (fail-closed): {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Malformed {pending_path.name}: expected JSON object (fail-closed)")
+        pending_records = loaded
     cap_prefix = str(caption or "")[:80]
     url_hint = str(public_video_url)[:120]
     allow_ambig = os.getenv("CLIPFORGE_ALLOW_AMBIGUOUS_RETRY", "").strip().lower() in ("1", "true", "yes")
@@ -1100,7 +1101,11 @@ def main() -> int:
 
             results["timestamp"] = datetime.now().isoformat()
             required_done = run_platforms if args.mark_posted else target_platforms
-            if not errors and all(p in results for p in required_done):
+            def _plat_done(p_name: str) -> bool:
+                val = results.get(p_name)
+                return isinstance(val, dict) and bool(val.get("video_id") or val.get("media_id") or val.get("url") or val.get("permalink"))
+
+            if not errors and all(_plat_done(p) for p in required_done):
                 item.pop("last_error", None)
                 item.pop("next_retry_at", None)
                 item["status"] = "posted"

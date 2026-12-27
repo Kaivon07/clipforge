@@ -143,6 +143,7 @@ def score_live_chat_bursts(
     bins: dict[int, int] = defaultdict(int)
     emote_bins: dict[int, int] = defaultdict(int)
     noise_bins: dict[int, int] = defaultdict(int)
+    author_emote_counts: dict[tuple[int, str], int] = defaultdict(int)
     max_sec = 0
 
     for line in raw_chat_text.splitlines():
@@ -165,8 +166,15 @@ def score_live_chat_bursts(
         bins[sec] += 1
 
         msg_text = ""
+        author_id = ""
         for sub in action.get("actions") or []:
             renderer = ((sub.get("addChatItemAction") or {}).get("item") or {}).get("liveChatTextMessageRenderer") or {}
+            if not author_id:
+                author_id = str(
+                    renderer.get("authorExternalChannelId")
+                    or ((renderer.get("authorName") or {}).get("simpleText"))
+                    or ""
+                ).strip()
             runs = (renderer.get("message") or {}).get("runs") or []
             if runs:
                 parts_msg = []
@@ -181,7 +189,16 @@ def score_live_chat_bursts(
             if CHAT_NOISE_RE.search(clean_msg):
                 noise_bins[sec] += 1
             elif CHAT_REACTION_RE.search(clean_msg):
-                emote_bins[sec] += len(CHAT_REACTION_RE.findall(clean_msg))
+                # Cap per-author reaction credit inside a 10s bucket so one spammer can't manufacture a 100 peak.
+                hits = min(2, len(CHAT_REACTION_RE.findall(clean_msg)))
+                if author_id:
+                    ak = (sec // 10, author_id)
+                    rem = max(0, 3 - author_emote_counts[ak])
+                    take = min(hits, rem)
+                    author_emote_counts[ak] += take
+                    emote_bins[sec] += take
+                else:
+                    emote_bins[sec] += hits
 
     if max_sec < 10 or not bins:
         return []
