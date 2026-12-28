@@ -374,7 +374,7 @@ def _snap_window_to_pauses(words: list[tuple[float, str]], win_start: float, win
     max_allowed = min(60.0, max(target_dur * 1.75, target_dur + 12.0))
     if not (max(8.0, target_dur * 0.65) <= (snapped_e - snapped_s) <= max_allowed):
         return win_start, win_end, False
-    return round(snapped_s, 1), round(snapped_e, 1), bool(start_candidates or end_candidates)
+    return int(max(0.0, snapped_s) * 100.0 + 1e-6) / 100.0, round(snapped_e, 1), bool(start_candidates or end_candidates)
 
 
 def score_transcript_windows(

@@ -1152,7 +1152,7 @@ def run_pipeline(
                 "permission_verified": False,  # Requires explicit creator approval or campaign_asset sourcing for strict publishing
                 "source_video_id": vid_id,
                 "start_sec": clip_start,
-                "end_sec": clip_start + int(round(clip_dur)),
+                "end_sec": round(clip_start + clip_dur, 2),
                 "duration_sec": plan["render_result"].get("final_duration_sec", clip_dur),
                 "render_mode": plan["render_result"].get("mode", ""),
                 "hook1": hook1,

@@ -2742,7 +2742,7 @@ class ClipForgeTests(unittest.TestCase):
         # 1. score_transcript_windows keeps 0.1s decimals and _snap_window_to_pauses measures t_end, not cur_t
         words = [
             (3560.16, "five."),
-            (3564.80, "Prepare"), (3565.04, "the"), (3565.28, "boat,"), (3565.60, "bro."),
+            (3564.799, "Prepare"), (3565.04, "the"), (3565.28, "boat,"), (3565.60, "bro."),
             (3565.92, "It's"), (3566.16, "just"), (3566.48, "cooked."),
             (3572.00, "You"), (3572.24, "have"), (3572.40, "to"), (3572.56, "get"), (3572.72, "lucky"),
             (3573.04, "for"), (3573.28, "so"), (3573.52, "long"), (3573.68, "in"), (3573.92, "this"), (3574.08, "game."),
@@ -2753,7 +2753,8 @@ class ClipForgeTests(unittest.TestCase):
         ]
         snapped_s, snapped_e, ok = scout_trends._snap_window_to_pauses(words, 3562.0, 3582.0)
         self.assertTrue(ok)
-        self.assertEqual(snapped_s, 3564.8)
+        self.assertLessEqual(snapped_s, 3564.799)
+        self.assertEqual(snapped_s, 3564.79)
         self.assertGreaterEqual(snapped_e, 3579.9)
         self.assertLessEqual(snapped_e, 3580.3)
 
@@ -2762,26 +2763,27 @@ class ClipForgeTests(unittest.TestCase):
         self.assertTrue(cands)
         self.assertIsInstance(cands[0]["start_sec"], float)
         self.assertIsInstance(cands[0]["end_sec"], float)
-        self.assertAlmostEqual(cands[0]["start_sec"], 3564.8, delta=0.15)
+        self.assertAlmostEqual(cands[0]["start_sec"], 3564.79, delta=0.01)
+        self.assertTrue(cands[0]["snippet"].startswith("Prepare "))
 
         # 2. autopost.py no longer returns early on --cleanup-unused before publishing
         ap_src = (ROOT / "autopost.py").read_text(encoding="utf-8")
         self.assertEqual(ap_src.count("if args.cleanup_unused:"), 1)
 
-        # 3. Degenerate descending Ollama scores escalate to host AI agent (unless local_only)
+        # 3. Degenerate descending Ollama scores (including 23pt cliff & partial 1/5 scoring) escalate to host AI agent (unless local_only)
         shortlist = [
             {"start_sec": float(i * 100), "end_sec": float(i * 100 + 18), "duration_sec": 18.0, "signals_matched": ["transcript"], "score": 80.0 - i, "snippet": f"cand {i}"}
             for i in range(5)
         ]
         fake_degen = {
             "best_idx": 0, "verdict": "approve", "reason": "ok",
-            "appeal_score": 85, "retention_score": 90, "sharing_score": 75,
+            "appeal_score": 88, "retention_score": 92, "sharing_score": 75,
             "candidate_scores": [
-                {"idx": 0, "appeal_score": 85, "retention_score": 90, "sharing_score": 75},
-                {"idx": 1, "appeal_score": 40, "retention_score": 35, "sharing_score": 20},
-                {"idx": 2, "appeal_score": 30, "retention_score": 25, "sharing_score": 15},
-                {"idx": 3, "appeal_score": 25, "retention_score": 20, "sharing_score": 10},
-                {"idx": 4, "appeal_score": 20, "retention_score": 15, "sharing_score": 5},
+                {"idx": 0, "appeal_score": 88, "retention_score": 92, "sharing_score": 75},
+                {"idx": 1, "appeal_score": 65, "retention_score": 70, "sharing_score": 40},
+                {"idx": 2, "appeal_score": 55, "retention_score": 60, "sharing_score": 35},
+                {"idx": 3, "appeal_score": 45, "retention_score": 50, "sharing_score": 30},
+                {"idx": 4, "appeal_score": 35, "retention_score": 40, "sharing_score": 25},
             ],
             "hook1": "TEST HOOK", "youtube_title": "Test Title",
         }
@@ -2791,6 +2793,31 @@ class ClipForgeTests(unittest.TestCase):
         self.assertTrue(res_esc.get("needs_agent_rerank"))
         self.assertFalse(res_esc.get("reranked"))
         self.assertIn("descending", res_esc.get("reason", "").lower())
+
+        # Partial scoring (only 1 of 5 scored, like live Mel Robbins run) also escalates
+        fake_partial = {
+            **fake_degen,
+            "candidate_scores": [{"idx": 0, "appeal_score": 88, "retention_score": 92, "sharing_score": 82}],
+        }
+        with patch.object(reranker, "_call_llm_json", return_value=(fake_partial, fake_meta)):
+            res_part = reranker.rerank_highlights(shortlist, creator="Mel Robbins", niche="podcast")
+        self.assertTrue(res_part.get("needs_agent_rerank"))
+        self.assertIn("1/5", res_part.get("reason", ""))
+
+        # Non-monotonic but extreme >=25pt gap across all 3 objectives (live CaseOh run 3) also escalates
+        fake_gap = {
+            **fake_degen,
+            "candidate_scores": [
+                {"idx": 0, "appeal_score": 88, "retention_score": 92, "sharing_score": 75},
+                {"idx": 1, "appeal_score": 45, "retention_score": 30, "sharing_score": 20},
+                {"idx": 2, "appeal_score": 55, "retention_score": 40, "sharing_score": 35},
+                {"idx": 3, "appeal_score": 38, "retention_score": 25, "sharing_score": 15},
+            ],
+        }
+        with patch.object(reranker, "_call_llm_json", return_value=(fake_gap, fake_meta)):
+            res_gap = reranker.rerank_highlights(shortlist, creator="CaseOh", niche="gaming")
+        self.assertTrue(res_gap.get("needs_agent_rerank"))
+        self.assertIn("gap", res_gap.get("reason", "").lower())
 
         with patch.dict(os.environ, {"CLIPFORGE_LLM_PRIVACY": "local_only"}):
             with patch.object(reranker, "_call_llm_json", return_value=(fake_degen, fake_meta)):

@@ -1119,23 +1119,45 @@ def rerank_highlights(
         and str(meta.get("provider") or "").lower() in ("ollama", "lmstudio", "llamacpp", "jan", "vllm")
     ):
         cs = sorted(
-            [c for c in (result.get("candidate_scores") or []) if isinstance(c, dict) and isinstance(c.get("idx"), int)],
+            [
+                c for c in (result.get("candidate_scores") or [])
+                if isinstance(c, dict)
+                and isinstance(c.get("idx"), int)
+                and c.get("appeal_score") is not None
+                and c.get("retention_score") is not None
+                and c.get("sharing_score") is not None
+            ],
             key=lambda x: x["idx"],
         )
         degen_reason = ""
-        if len(cs) >= 3 and result.get("selected_idx") == 0:
-            a_vals = [float(c.get("appeal_score") or 0.0) for c in cs]
-            r_vals = [float(c.get("retention_score") or 0.0) for c in cs]
-            s_vals = [float(c.get("sharing_score") or 0.0) for c in cs]
-            tail_desc = all(
+        if len(shortlist) >= 3 and len(cs) < 2 and result.get("selected_idx") == 0:
+            degen_reason = (
+                f"Local {meta.get('provider')} only scored {len(cs)}/{len(shortlist)} candidates; "
+                "escalating to host AI agent for real comparison."
+            )
+        elif len(cs) >= 3 and result.get("selected_idx") == 0:
+            a_vals = [float(c["appeal_score"]) for c in cs]
+            r_vals = [float(c["retention_score"]) for c in cs]
+            s_vals = [float(c["sharing_score"]) for c in cs]
+            strict_all_desc = all(
                 vals[i] > vals[i + 1]
                 for vals in (a_vals, r_vals, s_vals)
-                for i in range(1, len(vals) - 1)
+                for i in range(len(vals) - 1)
             )
-            if tail_desc and (a_vals[0] - a_vals[1]) >= 30.0:
+            if strict_all_desc:
                 degen_reason = (
-                    f"Local {meta.get('provider')} produced rubber-stamped descending scores "
-                    f"(gap={a_vals[0] - a_vals[1]:.0f} pts); escalating to host AI agent for real clip judgment."
+                    f"Local {meta.get('provider')} produced rubber-stamped descending scores across all {len(cs)} scored candidates "
+                    f"(idx0-idx1 gap={a_vals[0] - a_vals[1]:.0f} pts); escalating to host AI agent for real clip judgment."
+                )
+            elif (
+                (a_vals[0] - max(a_vals[1:])) >= 25.0
+                and (r_vals[0] - max(r_vals[1:])) >= 25.0
+                and (s_vals[0] - max(s_vals[1:])) >= 25.0
+            ):
+                degen_reason = (
+                    f"Local {meta.get('provider')} gave idx0 an extreme >=25 pt gap over every runner-up on all 3 objectives "
+                    f"(+{a_vals[0] - max(a_vals[1:]):.0f}/+{r_vals[0] - max(r_vals[1:]):.0f}/+{s_vals[0] - max(s_vals[1:]):.0f}); "
+                    "escalating to host AI agent for real clip judgment."
                 )
         sel = result.get("selected") or {}
         if not degen_reason and sel.get("signals_matched") == ["transcript"]:
