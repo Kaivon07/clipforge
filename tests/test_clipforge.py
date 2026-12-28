@@ -2710,6 +2710,34 @@ class ClipForgeTests(unittest.TestCase):
             self.assertNotIn("Dialogue:Evil", ass_txt)
             self.assertNotIn("{Font}", ass_txt)
 
+        # 10. cleanup_unused_media keeps pending items, removes rejected clips, and fails closed on corrupt queue.json
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            clips = base / "clips"
+            vdir = clips / "_verify"
+            vdir.mkdir(parents=True)
+            keep_mp4 = clips / "pending1.mp4"
+            drop_mp4 = clips / "rejected1.mp4"
+            drop_dir = vdir / "rejected1_frames"
+            keep_dir = vdir / "pending1_frames"
+            keep_mp4.write_bytes(b"keep")
+            drop_mp4.write_bytes(b"drop")
+            drop_dir.mkdir()
+            keep_dir.mkdir()
+            qp = base / "queue.json"
+            qp.write_text(json.dumps([{"id": "p1", "status": "pending", "video_path": str(keep_mp4)}]), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                res_cl = autopost.cleanup_unused_media(qp, include_worker=False)
+            self.assertTrue(keep_mp4.exists())
+            self.assertTrue(keep_dir.exists())
+            self.assertFalse(drop_mp4.exists())
+            self.assertFalse(drop_dir.exists())
+            self.assertIn("rejected1.mp4", res_cl["removed_local"])
+            qp.write_text("{corrupt", encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                with self.assertRaises(ValueError):
+                    autopost.cleanup_unused_media(qp, include_worker=False)
+
 
 if __name__ == "__main__":
     unittest.main()

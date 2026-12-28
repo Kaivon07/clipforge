@@ -927,6 +927,84 @@ def cleanup_posted_media(item: dict, video_path: Path) -> list[str]:
     return removed
 
 
+def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True) -> dict:
+    """Safely remove unused/rejected media inside clips/ (and optional worker temp assets).
+
+    Fail-closed if queue.json exists and cannot be parsed. Never deletes files referenced
+    by a pending queue item, and never touches anything outside clips/ or the known worker dir.
+    """
+    import shutil
+    import subprocess
+    keep_names: set[str] = set()
+    keep_stems: set[str] = set()
+    if queue_path.exists():
+        items = json.loads(queue_path.read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            raise RuntimeError(f"Malformed {queue_path.name}: expected JSON list (refusing cleanup)")
+        for it in items:
+            if not isinstance(it, dict) or it.get("status", "pending") != "pending":
+                continue
+            for key in ("video_path", "thumbnail_path"):
+                raw = str(it.get(key) or "").strip()
+                if raw:
+                    p = Path(raw)
+                    keep_names.add(p.name)
+                    if key == "video_path" and p.stem:
+                        keep_stems.add(p.stem)
+
+    removed: list[str] = []
+    clips_root = (BASE_DIR / "clips").resolve()
+    vdir = clips_root / "_verify"
+    media_exts = {".mp4", ".mov", ".mkv", ".jpg", ".jpeg", ".png", ".json3"}
+    if clips_root.is_dir():
+        for entry in list(clips_root.iterdir()):
+            if entry == vdir or not entry.resolve().is_relative_to(clips_root):
+                continue
+            if entry.is_file() and entry.suffix.lower() in media_exts and entry.name not in keep_names:
+                if not any(entry.stem == st or entry.stem == f"{st}_thumb" for st in keep_stems):
+                    entry.unlink()
+                    removed.append(entry.name)
+    if vdir.is_dir():
+        for entry in list(vdir.iterdir()):
+            if not entry.resolve().is_relative_to(vdir):
+                continue
+            if any(entry.name == st or entry.name.startswith(f"{st}_") for st in keep_stems):
+                continue
+            if entry.is_file():
+                entry.unlink()
+                removed.append(f"_verify/{entry.name}")
+            elif entry.is_dir():
+                shutil.rmtree(entry)
+                removed.append(f"_verify/{entry.name}/")
+
+    worker_removed = 0
+    if include_worker and shutil.which("docker"):
+        container = (
+            os.getenv("CLIPFORGE_DOCKER_CONTAINER", "").strip()
+            or os.getenv("CLIPFORGE_WORKER_CONTAINER", "").strip()
+            or "clipforge-worker"
+        )
+        asset_dir = os.getenv("CLIPFORGE_WORKER_ASSETS_DIR", "/app/uploads/clipforge_assets").strip()
+        if asset_dir.startswith("/app/uploads/"):
+            clean_py = (
+                "import pathlib, sys; d=pathlib.Path(sys.argv[1]); n=0\n"
+                "if d.is_dir():\n"
+                "  for p in d.iterdir():\n"
+                "    if p.is_file() and p.suffix.lower() in ('.mp4','.jpg','.jpeg','.json3'): p.unlink(); n+=1\n"
+                "print(n)"
+            )
+            try:
+                proc = subprocess.run(
+                    ["docker", "exec", container, "python3", "-c", clean_py, asset_dir],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if proc.returncode == 0 and proc.stdout.strip().isdigit():
+                    worker_removed = int(proc.stdout.strip())
+            except Exception:
+                pass
+    return {"removed_local": removed, "removed_worker_files": worker_removed}
+
+
 def check_min_hours_since_last_post(min_hours: float, run_platforms: set[str] | None = None) -> tuple[bool, str]:
     """Return (blocked, reason) if a completed post happened within the last `min_hours`."""
     if min_hours <= 0:
@@ -966,6 +1044,7 @@ def main() -> int:
     ap.add_argument("--stats", action="store_true", help="Fetch live YouTube Data+Analytics & IG Insights stats")
     ap.add_argument("--dry-run", action="store_true", help="Simulate next upload without calling upload APIs")
     ap.add_argument("--cleanup-deploy-id", default="", help="Delete a specific Netlify draft preview deploy ID")
+    ap.add_argument("--cleanup-unused", action="store_true", help="Safely remove unused/rejected media in clips/ (keeps pending queue items)")
     ap.add_argument("--queue", default="queue.json", help="Queue JSON path relative to project")
     ap.add_argument("--platforms", default="youtube,instagram", help="Comma-separated: youtube,instagram")
     ap.add_argument("--min-hours-since-last", type=float, default=float(os.getenv("CLIPFORGE_MIN_HOURS_BETWEEN_POSTS", "0") or "0"), help="Skip posting if a completed post occurred within this many hours (0 = disabled)")
@@ -985,6 +1064,10 @@ def main() -> int:
 
     if args.cleanup_deploy_id:
         cleanup_netlify_media(cfg, args.cleanup_deploy_id)
+        return 0
+    if args.cleanup_unused:
+        res_cl = cleanup_unused_media(BASE_DIR / args.queue)
+        print(json.dumps(res_cl, indent=2))
         return 0
     if args.stats:
         from scout_trends import fetch_own_performance_feedback, load_used_segments_and_history
@@ -1124,6 +1207,10 @@ def main() -> int:
                 removed = cleanup_posted_media(item, video_path)
                 if removed:
                     print(f"[Cleanup] Removed posted local artifacts: {', '.join(removed)}")
+                if args.cleanup_unused:
+                    res_cl = cleanup_unused_media(queue_path)
+                    if res_cl["removed_local"] or res_cl["removed_worker_files"]:
+                        print(f"[Cleanup] Removed unused artifacts: {len(res_cl['removed_local'])} local, {res_cl['removed_worker_files']} worker")
                 return 0
 
             if errors:
