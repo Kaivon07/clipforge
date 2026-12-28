@@ -360,11 +360,11 @@ def _snap_window_to_pauses(words: list[tuple[float, str]], win_start: float, win
             t_end = _tail_end_time(prev_t, cur_t, gap)
             if is_sent:
                 if _end_looks_incomplete(prev_txt, cur_txt, gap):
-                    end_cont.append((abs(cur_t - win_end), t_end))
+                    end_cont.append((abs(t_end - win_end), t_end))
                 else:
-                    end_clean.append((abs(cur_t - win_end), t_end))
+                    end_clean.append((abs(t_end - win_end), t_end))
             elif is_pause:
-                end_pause.append((abs(cur_t - win_end), t_end))
+                end_pause.append((abs(t_end - win_end), t_end))
 
     start_candidates = start_clean or start_weak or start_pause
     # Prefer a complete ending after win_end - 4.0 (skipping setup questions/continuations) before falling back
@@ -481,8 +481,8 @@ def score_transcript_windows(
             ctx_words = [w[1] for w in words if max(0.0, snapped_s - 10.0) <= w[0] <= (snapped_e + 10.0)]
             context_snippet = " ".join(ctx_words)[:1200]
             scored.append({
-                "start_sec": int(round(snapped_s)),
-                "end_sec": int(round(snapped_e)),
+                "start_sec": round(float(snapped_s), 2),
+                "end_sec": round(float(snapped_e), 2),
                 "duration_sec": round(dur, 1),
                 "score": composite,
                 "opening_hook_score": round(opening_hook_score, 1),

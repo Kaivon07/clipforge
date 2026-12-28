@@ -1065,10 +1065,6 @@ def main() -> int:
     if args.cleanup_deploy_id:
         cleanup_netlify_media(cfg, args.cleanup_deploy_id)
         return 0
-    if args.cleanup_unused:
-        res_cl = cleanup_unused_media(BASE_DIR / args.queue)
-        print(json.dumps(res_cl, indent=2))
-        return 0
     if args.stats:
         from scout_trends import fetch_own_performance_feedback, load_used_segments_and_history
         _, hist = load_used_segments_and_history()

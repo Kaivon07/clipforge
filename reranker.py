@@ -1112,6 +1112,48 @@ def rerank_highlights(
         }
 
     result = _finalize_rerank_decision(parsed, meta, shortlist)
+    if (
+        not is_local_only
+        and not result.get("needs_agent_rerank")
+        and result.get("verdict") == "approve"
+        and str(meta.get("provider") or "").lower() in ("ollama", "lmstudio", "llamacpp", "jan", "vllm")
+    ):
+        cs = sorted(
+            [c for c in (result.get("candidate_scores") or []) if isinstance(c, dict) and isinstance(c.get("idx"), int)],
+            key=lambda x: x["idx"],
+        )
+        degen_reason = ""
+        if len(cs) >= 3 and result.get("selected_idx") == 0:
+            a_vals = [float(c.get("appeal_score") or 0.0) for c in cs]
+            r_vals = [float(c.get("retention_score") or 0.0) for c in cs]
+            s_vals = [float(c.get("sharing_score") or 0.0) for c in cs]
+            tail_desc = all(
+                vals[i] > vals[i + 1]
+                for vals in (a_vals, r_vals, s_vals)
+                for i in range(1, len(vals) - 1)
+            )
+            if tail_desc and (a_vals[0] - a_vals[1]) >= 30.0:
+                degen_reason = (
+                    f"Local {meta.get('provider')} produced rubber-stamped descending scores "
+                    f"(gap={a_vals[0] - a_vals[1]:.0f} pts); escalating to host AI agent for real clip judgment."
+                )
+        sel = result.get("selected") or {}
+        if not degen_reason and sel.get("signals_matched") == ["transcript"]:
+            try:
+                sel_dur = float(sel.get("duration_sec") or (float(sel.get("end_sec") or 0.0) - float(sel.get("start_sec") or 0.0)))
+            except (TypeError, ValueError):
+                sel_dur = 0.0
+            if 0.0 < sel_dur < 15.0:
+                degen_reason = (
+                    f"Local {meta.get('provider')} picked a short ({sel_dur:.1f}s) single-signal transcript-only window; "
+                    "escalating to host AI agent to verify hook/payoff."
+                )
+        if degen_reason:
+            result["reranked"] = False
+            result["needs_agent_rerank"] = True
+            result["status"] = "awaiting_agent_rerank"
+            result["reason"] = degen_reason
+            result["selected"] = None
     if result.get("needs_agent_rerank"):
         result["candidate_frame_paths"] = {} if is_local_only else resolved_frames
         if "agent_prompt" not in result:

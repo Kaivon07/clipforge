@@ -2738,6 +2738,80 @@ class ClipForgeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     autopost.cleanup_unused_media(qp, include_worker=False)
 
+    def test_dec28_boundary_decimals_cleanup_and_degenerate_ollama_guard(self) -> None:
+        # 1. score_transcript_windows keeps 0.1s decimals and _snap_window_to_pauses measures t_end, not cur_t
+        words = [
+            (3560.16, "five."),
+            (3564.80, "Prepare"), (3565.04, "the"), (3565.28, "boat,"), (3565.60, "bro."),
+            (3565.92, "It's"), (3566.16, "just"), (3566.48, "cooked."),
+            (3572.00, "You"), (3572.24, "have"), (3572.40, "to"), (3572.56, "get"), (3572.72, "lucky"),
+            (3573.04, "for"), (3573.28, "so"), (3573.52, "long"), (3573.68, "in"), (3573.92, "this"), (3574.08, "game."),
+            (3574.32, "It's"), (3574.56, "insane"), (3574.88, "how"), (3575.12, "lucky"), (3575.36, "you"),
+            (3575.52, "get."), (3577.36, "Had"), (3577.60, "the"), (3577.84, "best"), (3578.00, "start"), (3578.32, "ever."),
+            (3578.64, "Now"), (3578.80, "it"), (3578.96, "just"), (3579.12, "won't"), (3579.28, "give"), (3579.44, "me"), (3579.60, "anything."),
+            (3586.96, "Well,"), (3587.28, "goodbye"), (3587.60, "again."),
+        ]
+        snapped_s, snapped_e, ok = scout_trends._snap_window_to_pauses(words, 3562.0, 3582.0)
+        self.assertTrue(ok)
+        self.assertEqual(snapped_s, 3564.8)
+        self.assertGreaterEqual(snapped_e, 3579.9)
+        self.assertLessEqual(snapped_e, 3580.3)
+
+        preset = {"hook_keywords": ["bro", "insane"], "transcript_min_words": 15}
+        cands = scout_trends.score_transcript_windows(words, [], preset, window_sec=20.0)
+        self.assertTrue(cands)
+        self.assertIsInstance(cands[0]["start_sec"], float)
+        self.assertIsInstance(cands[0]["end_sec"], float)
+        self.assertAlmostEqual(cands[0]["start_sec"], 3564.8, delta=0.15)
+
+        # 2. autopost.py no longer returns early on --cleanup-unused before publishing
+        ap_src = (ROOT / "autopost.py").read_text(encoding="utf-8")
+        self.assertEqual(ap_src.count("if args.cleanup_unused:"), 1)
+
+        # 3. Degenerate descending Ollama scores escalate to host AI agent (unless local_only)
+        shortlist = [
+            {"start_sec": float(i * 100), "end_sec": float(i * 100 + 18), "duration_sec": 18.0, "signals_matched": ["transcript"], "score": 80.0 - i, "snippet": f"cand {i}"}
+            for i in range(5)
+        ]
+        fake_degen = {
+            "best_idx": 0, "verdict": "approve", "reason": "ok",
+            "appeal_score": 85, "retention_score": 90, "sharing_score": 75,
+            "candidate_scores": [
+                {"idx": 0, "appeal_score": 85, "retention_score": 90, "sharing_score": 75},
+                {"idx": 1, "appeal_score": 40, "retention_score": 35, "sharing_score": 20},
+                {"idx": 2, "appeal_score": 30, "retention_score": 25, "sharing_score": 15},
+                {"idx": 3, "appeal_score": 25, "retention_score": 20, "sharing_score": 10},
+                {"idx": 4, "appeal_score": 20, "retention_score": 15, "sharing_score": 5},
+            ],
+            "hook1": "TEST HOOK", "youtube_title": "Test Title",
+        }
+        fake_meta = {"enabled": True, "provider": "ollama", "model": "qwen3.5:4b"}
+        with patch.object(reranker, "_call_llm_json", return_value=(fake_degen, fake_meta)):
+            res_esc = reranker.rerank_highlights(shortlist, creator="CaseOh", niche="gaming")
+        self.assertTrue(res_esc.get("needs_agent_rerank"))
+        self.assertFalse(res_esc.get("reranked"))
+        self.assertIn("descending", res_esc.get("reason", "").lower())
+
+        with patch.dict(os.environ, {"CLIPFORGE_LLM_PRIVACY": "local_only"}):
+            with patch.object(reranker, "_call_llm_json", return_value=(fake_degen, fake_meta)):
+                res_priv = reranker.rerank_highlights(shortlist, creator="CaseOh", niche="gaming")
+        self.assertFalse(res_priv.get("needs_agent_rerank"))
+
+        # Normal non-monotonic scores keep local decision (no wasted Gemini tokens)
+        fake_ok = {
+            **fake_degen,
+            "candidate_scores": [
+                {"idx": 0, "appeal_score": 84, "retention_score": 82, "sharing_score": 74},
+                {"idx": 1, "appeal_score": 65, "retention_score": 60, "sharing_score": 55},
+                {"idx": 2, "appeal_score": 62, "retention_score": 58, "sharing_score": 50},
+                {"idx": 3, "appeal_score": 75, "retention_score": 72, "sharing_score": 66},
+            ],
+        }
+        with patch.object(reranker, "_call_llm_json", return_value=(fake_ok, fake_meta)):
+            res_ok = reranker.rerank_highlights(shortlist, creator="Jynxzi", niche="gaming")
+        self.assertFalse(res_ok.get("needs_agent_rerank"))
+        self.assertTrue(res_ok.get("reranked"))
+
 
 if __name__ == "__main__":
     unittest.main()
