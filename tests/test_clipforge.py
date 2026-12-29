@@ -2973,6 +2973,27 @@ class ClipForgeTests(unittest.TestCase):
             self.assertIn("WHY THIS MATTERS BAD", txt)
             self.assertNotIn("{BAD}", txt)
         self.assertIn("--voiceover-audio", (ROOT / "render_clip.py").read_text(encoding="utf-8"))
+        self.assertIn("--voiceover-text", (ROOT / "render_clip.py").read_text(encoding="utf-8"))
+
+        # 5. Built-in Kokoro-82M FP32 tts.py verifies SHA-256 and rejects tampered files
+        import tts
+        self.assertEqual(tts.clean_voiceover_text("Check https://evil.com now!\nTest"), "Check now! Test")
+        self.assertEqual(len(tts.KOKORO_MODEL_SHA256), 64)
+        self.assertEqual(len(tts.KOKORO_VOICES_SHA256), 64)
+        self.assertIn("kokoro-onnx", (ROOT / "requirements.txt").read_text(encoding="utf-8"))
+        self.assertIn("kokoro-onnx", (ROOT / "requirements.lock.txt").read_text(encoding="utf-8"))
+        self.assertIn("COPY tts.py", (ROOT / "Dockerfile").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "bad.onnx"
+            class _FakeStream:
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def raise_for_status(self): pass
+                def iter_content(self, chunk_size=1024): yield b"tampered"
+            with patch.object(tts.requests, "get", return_value=_FakeStream()):
+                with self.assertRaises(ValueError):
+                    tts._download_verified("https://example.com/bad.onnx", dest, "0" * 64)
+            self.assertFalse(dest.exists())
 
 
 if __name__ == "__main__":

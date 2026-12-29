@@ -37,6 +37,7 @@ RUN pip install --no-cache-dir -r /app/requirements.lock.txt "opencv-python-head
 
 COPY render_clip.py /app/render_clip.py
 COPY smart_reframe.py /app/smart_reframe.py
+COPY tts.py /app/tts.py
 COPY crop_profiles.json /app/crop_profiles.json
 
 ARG UID=1000

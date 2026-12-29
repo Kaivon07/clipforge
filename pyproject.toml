@@ -18,6 +18,7 @@ dependencies = [
     "requests>=2.33.0",
     "python-dotenv>=1.0.1",
     "yt-dlp[default]>=2026.1.1",
+    "kokoro-onnx>=0.7.0",
 ]
 
 [project.optional-dependencies]
@@ -27,7 +28,7 @@ reframe = ["opencv-python-headless>=4.8,<5"]
 clipforge = "clipforge:main"
 
 [tool.setuptools]
-py-modules = ["clipforge", "auth_youtube", "discovery", "highlights", "reranker", "pipeline", "scout_trends", "render_clip", "smart_reframe", "autopost", "dashboard"]
+py-modules = ["clipforge", "auth_youtube", "discovery", "highlights", "reranker", "pipeline", "scout_trends", "render_clip", "smart_reframe", "tts", "autopost", "dashboard"]
 include-package-data = true
 
 [tool.setuptools.data-files]

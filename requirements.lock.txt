@@ -8,3 +8,4 @@ oauthlib==4.0.1
 requests==2.34.2
 python-dotenv==1.2.4
 yt-dlp[default]==2026.11.23
+kokoro-onnx==0.7.0

@@ -556,6 +556,8 @@ def main() -> None:
     ap.add_argument("--cta", default="", help="Optional closing prompt (leave empty to avoid static CTA bars)")
     ap.add_argument("--context-card", default="", help="Optional 1-line commentary/context badge shown during the opening ~4.2s")
     ap.add_argument("--voiceover-audio", default="", help="Optional local WAV/MP3 AI voiceover mixed at 0s (ducks source audio while playing)")
+    ap.add_argument("--voiceover-text", default="", help="Optional short commentary text synthesized locally via built-in Kokoro-82M FP32")
+    ap.add_argument("--voice", default="", help="Optional Kokoro voice ID (default: af_heart; e.g. am_adam, af_bella, bm_george)")
     ap.add_argument("--subs-json", default="", help="Optional YouTube .en.json3 path for dynamic spoken captions")
     ap.add_argument("--subs-offset", type=float, default=0.0, help="Original start second if trimmed with --download-sections")
     ap.add_argument("--fonts-dir", default=os.getenv("CLIPFORGE_FONTS_DIR", ""), help="Directory containing fonts")
@@ -643,6 +645,9 @@ def main() -> None:
         esc_ass = _escape_ffmpeg_filter_path(ass)
         ass_expr = f"ass={esc_ass}:fontsdir={_escape_ffmpeg_filter_path(fonts_dir)}" if fonts_dir else f"ass={esc_ass}"
         vo_path = Path(args.voiceover_audio) if (args.voiceover_audio or "").strip() else None
+        if vo_path is None and (args.voiceover_text or "").strip():
+            import tts as _tts
+            vo_path = _tts.synthesize_voiceover(args.voiceover_text, Path(work_tmp) / "vo.wav", voice=args.voice)
         use_vo = bool(vo_path and vo_path.is_file())
         if vo_path and not vo_path.is_file():
             raise FileNotFoundError(f"--voiceover-audio not found: {vo_path}")

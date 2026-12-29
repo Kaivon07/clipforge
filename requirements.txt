@@ -6,3 +6,4 @@ oauthlib>=4.0.0
 requests>=2.33.0
 python-dotenv>=1.0.1
 yt-dlp[default]>=2026.1.1
+kokoro-onnx>=0.7.0
