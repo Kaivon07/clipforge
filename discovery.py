@@ -394,6 +394,8 @@ def discover_twitch_rising_and_clips(base_dir: Path, db: dict, limit_games: int 
                     views_per_hour = round(views / age_hours, 2)
                     out["trending_clips"].append({
                         "clip_id": cl.get("id"),
+                        "broadcaster_id": str(cl.get("broadcaster_id") or "").strip(),
+                        "broadcaster_login": "",
                         "creator": bname,
                         "game": gname,
                         "title": cl.get("title", ""),
@@ -406,6 +408,30 @@ def discover_twitch_rising_and_clips(base_dir: Path, db: dict, limit_games: int 
                         "created_at": created_at_s,
                         "language": cl.get("language", ""),
                     })
+
+        # Resolve broadcaster_login via batched /helix/users lookups so callers get official channel logins.
+        bids = sorted({str(c.get("broadcaster_id") or "").strip() for c in out["trending_clips"] if c.get("broadcaster_id")})
+        id_to_login: dict[str, str] = {}
+        for i in range(0, len(bids), 100):
+            try:
+                u_resp = requests.get(
+                    "https://api.twitch.tv/helix/users",
+                    headers=hdrs,
+                    params=[("id", bid) for bid in bids[i : i + 100]],
+                    timeout=15,
+                )
+                if u_resp.ok:
+                    for u in u_resp.json().get("data", []):
+                        uid = str(u.get("id") or "").strip()
+                        ulogin = str(u.get("login") or "").strip().lower()
+                        if uid and ulogin:
+                            id_to_login[uid] = ulogin
+            except Exception:
+                pass
+        for c in out["trending_clips"]:
+            bid = str(c.get("broadcaster_id") or "").strip()
+            if bid in id_to_login:
+                c["broadcaster_login"] = id_to_login[bid]
 
         out["rising_streams"].sort(key=lambda x: x["discovery_score"], reverse=True)
         out["trending_clips"].sort(key=lambda x: (x.get("views_per_hour", 0.0), x["view_count"]), reverse=True)

@@ -11,6 +11,7 @@ Includes:
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -297,9 +298,43 @@ def upload_youtube(
     made_for_kids: bool | None = None,
     paid_product_placement: bool | None = None,
     thumbnail_path: Path | None = None,
+    on_uploaded=None,
 ) -> dict:
     if not cfg["yt_token"].exists():
         raise RuntimeError(f"Missing YouTube token at {cfg['yt_token']}. Run auth_youtube.py first.")
+
+    # Fail closed on corrupt pending ledger and block ambiguous retries BEFORE starting a new upload.
+    pending_path = BASE_DIR / "build" / "yt_pending_uploads.json"
+    pending_records: dict = {}
+    if pending_path.exists():
+        try:
+            loaded = json.loads(pending_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Malformed {pending_path.name} prevents safe YouTube retry (fail-closed): {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Malformed {pending_path.name}: expected JSON object (fail-closed)")
+        pending_records = loaded
+
+    h = hashlib.sha256()
+    if video_path.is_file():
+        with video_path.open("rb") as vf:
+            for chunk in iter(lambda: vf.read(1024 * 1024), b""):
+                h.update(chunk)
+    else:
+        h.update(f"{video_path}|{title}".encode("utf-8"))
+    upload_key = h.hexdigest()[:24]
+    allow_ambig = os.getenv("CLIPFORGE_ALLOW_AMBIGUOUS_RETRY", "").strip().lower() in ("1", "true", "yes")
+    if not allow_ambig:
+        prev = pending_records.get(upload_key)
+        if prev is not None:
+            if not isinstance(prev, dict):
+                raise RuntimeError(f"Malformed entry {upload_key!r} in {pending_path.name} (fail-closed)")
+            if prev.get("status") in ("uploading", "ambiguous"):
+                raise RuntimeError(
+                    f"Blocking YouTube retry: prior upload {upload_key} has status '{prev.get('status')}' "
+                    f"in {pending_path.name}. Verify in YouTube Studio whether the Short went live, remove that "
+                    "entry if it did not, or set CLIPFORGE_ALLOW_AMBIGUOUS_RETRY=1 to force."
+                )
 
     tok_scopes = json.loads(cfg["yt_token"].read_text(encoding="utf-8")).get("scopes") or YT_SCOPES
     creds = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
@@ -330,26 +365,52 @@ def upload_youtube(
     media = MediaFileUpload(str(video_path), mimetype=video_mime, chunksize=4 * 1024 * 1024, resumable=True)
     req = yt.videos().insert(part="snippet,status,paidProductPlacementDetails", body=body, media_body=media)
 
+    pending_records[upload_key] = {
+        "title_prefix": str(title or "")[:80],
+        "video_name": video_path.name,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "status": "uploading",
+    }
+    _atomic_write_json(pending_path, pending_records)
+
     response = None
     retries = 0
-    while response is None:
-        try:
-            status, response = req.next_chunk()
-            if status:
-                print(f"[YouTube] Upload progress: {int(status.progress() * 100)}%")
-        except HttpError as err:
-            if err.resp.status in (500, 502, 503, 504) and retries < 4:
-                retries += 1
-                time.sleep(2 ** retries)
-                continue
-            raise
+    try:
+        while response is None:
+            try:
+                status, response = req.next_chunk()
+                if status:
+                    print(f"[YouTube] Upload progress: {int(status.progress() * 100)}%")
+            except HttpError as err:
+                if err.resp.status in (500, 502, 503, 504) and retries < 4:
+                    retries += 1
+                    time.sleep(2 ** retries)
+                    continue
+                if 400 <= int(err.resp.status) < 500:
+                    pending_records.pop(upload_key, None)
+                    _atomic_write_json(pending_path, pending_records)
+                raise
+    except Exception as exc:
+        if upload_key in pending_records:
+            pending_records[upload_key]["status"] = "ambiguous"
+            pending_records[upload_key]["error"] = _redact(cfg, str(exc))[:240]
+            _atomic_write_json(pending_path, pending_records)
+        raise
 
     vid = response["id"]
+    pending_records.pop(upload_key, None)
+    try:
+        _atomic_write_json(pending_path, pending_records)
+    except Exception:
+        pass
+
     actual_privacy = response.get("status", {}).get("privacyStatus", cfg["yt_privacy"])
     out = {"video_id": vid, "privacy": actual_privacy, "url": f"https://www.youtube.com/shorts/{vid}"}
     if actual_privacy != cfg["yt_privacy"]:
         out["privacy_mismatch"] = f"requested={cfg['yt_privacy']} actual={actual_privacy}"
         print(f"[YouTube] WARNING: {out['privacy_mismatch']}")
+    if on_uploaded is not None:
+        on_uploaded(out)
     if thumbnail_path is not None and thumbnail_path.is_file() and _parse_bool_flag(os.getenv("CLIPFORGE_UPLOAD_THUMBNAIL", "true"), default=True):
         mime = "image/png" if thumbnail_path.suffix.lower() == ".png" else "image/jpeg"
         try:
@@ -1048,13 +1109,13 @@ def check_min_hours_since_last_post(min_hours: float, run_platforms: set[str] | 
         for q in (q_items if isinstance(q_items, list) else []):
             if not isinstance(q, dict):
                 continue
-            pr = q.get("partial_results") or {}
+            pr = q.get("results") if isinstance(q.get("results"), dict) else (q.get("partial_results") or {})
             if not isinstance(pr, dict):
                 continue
             done_plats = {p for p in ("youtube", "instagram") if _platform_upload_succeeded(pr, p)}
             if not done_plats or (run_platforms and not (run_platforms & done_plats)):
                 continue
-            age_hr = _age_if_recent(str(q.get("last_attempt_at") or pr.get("timestamp") or "").strip())
+            age_hr = _age_if_recent(str(q.get("posted_at") or q.get("last_attempt_at") or pr.get("timestamp") or "").strip())
             if age_hr is not None:
                 return True, f"Cooldown active: partial upload [{q.get('id', '?')}] succeeded on {sorted(done_plats)} {age_hr:.1f}h ago (< {min_hours:g}h); skipping."
     return False, ""
@@ -1170,6 +1231,11 @@ def main() -> int:
                         tp_res = (BASE_DIR / tp).resolve() if not tp.is_absolute() else tp.resolve()
                         if tp_res.is_file() and tp_res.is_relative_to(BASE_DIR.resolve()):
                             thumb_cand = tp_res
+                    def _persist_yt(yt_partial: dict) -> None:
+                        results["youtube"] = yt_partial
+                        item["last_attempt_at"] = datetime.now().isoformat()
+                        _atomic_write_json(queue_path, items)
+
                     yt_res = upload_youtube(
                         cfg,
                         video_path,
@@ -1180,6 +1246,7 @@ def main() -> int:
                         made_for_kids=item_mfk,
                         paid_product_placement=item_ppp,
                         thumbnail_path=thumb_cand,
+                        on_uploaded=_persist_yt,
                     )
                     results["youtube"] = yt_res
                     print(f"[YouTube] Done: {results['youtube']}")

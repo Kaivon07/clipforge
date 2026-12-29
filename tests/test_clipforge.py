@@ -2999,6 +2999,136 @@ class ClipForgeTests(unittest.TestCase):
                     tts._download_verified("https://example.com/bad.onnx", dest, "0" * 64)
             self.assertFalse(dest.exists())
 
+    def test_dec29_backlog_and_security_fixes(self):
+        from datetime import datetime as _dt
+        from types import SimpleNamespace
+        from googleapiclient.errors import HttpError
+        import discovery
+
+        # 1. check_min_hours_since_last_post catches partial upload stored under queue item["results"]
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "post_history.json").write_text("[]", encoding="utf-8")
+            (base / "queue.json").write_text(json.dumps([{
+                "id": "p_res",
+                "status": "pending",
+                "last_attempt_at": _dt.now().isoformat(),
+                "results": {"youtube": {"video_id": "yt999", "url": "https://youtu.be/yt999"}},
+            }]), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                blk, rsn = autopost.check_min_hours_since_last_post(12.0, {"youtube", "instagram"})
+                blk_ig, _ = autopost.check_min_hours_since_last_post(12.0, {"instagram"})
+            self.assertTrue(blk)
+            self.assertIn("partial upload", rsn.lower())
+            self.assertFalse(blk_ig)
+
+        # 2. YouTube pending-upload journal: fail-closed, ambiguous block, 4xx clear, on_uploaded before thumbnail
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            vid_p = base / "clip.mp4"
+            vid_p.write_bytes(b"fake-mp4-bytes")
+            thumb_p = base / "thumb.jpg"
+            thumb_p.write_bytes(b"\xff\xd8\xff")
+            tok_p = base / "yt_token.json"
+            tok_p.write_text(json.dumps({"scopes": []}), encoding="utf-8")
+            cfg = {"yt_token": tok_p, "yt_privacy": "private", "yt_made_for_kids": False, "ig_token": "", "netlify_token": ""}
+            pending_p = base / "build" / "yt_pending_uploads.json"
+            pending_p.parent.mkdir(parents=True, exist_ok=True)
+            pending_p.write_text("{bad json", encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                with self.assertRaises(RuntimeError):
+                    autopost.upload_youtube(cfg, vid_p, "T", "D", ["s"])
+
+            pending_p.unlink()
+            events = []
+            def _make_yt(next_chunk_fn):
+                class _Req:
+                    def next_chunk(self): return next_chunk_fn()
+                class _Thumbs:
+                    def set(self, **kw):
+                        events.append("thumbnail")
+                        return SimpleNamespace(execute=lambda: {})
+                class _Videos:
+                    def insert(self, **kw): return _Req()
+                return SimpleNamespace(videos=lambda: _Videos(), thumbnails=lambda: _Thumbs())
+
+            fake_creds = SimpleNamespace(expired=False, refresh_token=None)
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost.Credentials, "from_authorized_user_file", return_value=fake_creds), \
+                 patch.object(autopost, "MediaFileUpload", side_effect=lambda *a, **kw: object()), \
+                 patch.object(autopost, "build", return_value=_make_yt(lambda: (_ for _ in ()).throw(TimeoutError("drop")))):
+                with self.assertRaises(TimeoutError):
+                    autopost.upload_youtube(cfg, vid_p, "T", "D", ["s"])
+            rec = json.loads(pending_p.read_text(encoding="utf-8"))
+            self.assertEqual(len(rec), 1)
+            self.assertEqual(next(iter(rec.values()))["status"], "ambiguous")
+
+            # Subsequent retry blocked while ambiguous
+            with patch.object(autopost, "BASE_DIR", base):
+                with self.assertRaises(RuntimeError) as ctx:
+                    autopost.upload_youtube(cfg, vid_p, "T", "D", ["s"])
+                self.assertIn("ambiguous", str(ctx.exception).lower())
+
+            # Definitive 4xx clears journal entry
+            pending_p.unlink()
+            err_400 = HttpError(SimpleNamespace(status=400, reason="Bad Request"), b"bad")
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost.Credentials, "from_authorized_user_file", return_value=fake_creds), \
+                 patch.object(autopost, "MediaFileUpload", side_effect=lambda *a, **kw: object()), \
+                 patch.object(autopost, "build", return_value=_make_yt(lambda: (_ for _ in ()).throw(err_400))):
+                with self.assertRaises(HttpError):
+                    autopost.upload_youtube(cfg, vid_p, "T", "D", ["s"])
+            self.assertEqual(json.loads(pending_p.read_text(encoding="utf-8")), {})
+
+            # Success clears journal and calls on_uploaded before thumbnails().set
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost.Credentials, "from_authorized_user_file", return_value=fake_creds), \
+                 patch.object(autopost, "MediaFileUpload", side_effect=lambda *a, **kw: object()), \
+                 patch.object(autopost, "build", return_value=_make_yt(lambda: (None, {"id": "vid1", "status": {"privacyStatus": "private"}}))):
+                out = autopost.upload_youtube(
+                    cfg, vid_p, "T", "D", ["s"],
+                    thumbnail_path=thumb_p,
+                    on_uploaded=lambda r: events.append(("uploaded", r["video_id"])),
+                )
+            self.assertEqual(events, [("uploaded", "vid1"), "thumbnail"])
+            self.assertTrue(out.get("thumbnail_uploaded"))
+            self.assertEqual(json.loads(pending_p.read_text(encoding="utf-8")), {})
+
+        # 3. _require_trusted_host blocks spoofed loopback Host (incl. IPv6) from remote peer
+        for spoof_host in ("127.0.0.1:8765", "[::1]:8765"):
+            sent = []
+            fake_h = SimpleNamespace(
+                headers={"Host": spoof_host},
+                server=SimpleNamespace(server_address=("0.0.0.0", 8765)),
+                client_address=("203.0.113.5", 50000),
+                _allowed_origins=lambda: ({"127.0.0.1:8765", "localhost:8765", "[::1]:8765"}, set()),
+                _send_json=lambda code, payload: sent.append((code, payload)),
+            )
+            ok = dashboard.DashboardHandler._require_trusted_host(fake_h)
+            self.assertFalse(ok)
+            self.assertEqual(sent[0][0], 403)
+
+        # 4. Twitch discovery enriches trending_clips with broadcaster_login via /helix/users
+        class _FakeResp:
+            def __init__(self, data): self.ok = True; self._data = data
+            def raise_for_status(self): pass
+            def json(self): return {"data": self._data}
+        def _fake_get(url, headers=None, params=None, timeout=15):
+            if url.endswith("/games/top"):
+                return _FakeResp([{"id": "1", "name": "TestGame"}])
+            if url.endswith("/streams"):
+                return _FakeResp([])
+            if url.endswith("/clips"):
+                return _FakeResp([{"id": "c1", "broadcaster_id": "42", "broadcaster_name": "CoolStream", "duration": 20.0, "view_count": 500, "title": "pog", "url": "https://clips.twitch.tv/c1"}])
+            if url.endswith("/users"):
+                return _FakeResp([{"id": "42", "login": "coolstream_login"}])
+            return _FakeResp([])
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(discovery, "_get_twitch_token", return_value=("cid", "tok", None)), \
+             patch.object(discovery.requests, "get", side_effect=_fake_get):
+            res = discovery.discover_twitch_rising_and_clips(Path(td), {"creators": {}}, limit_games=1)
+        self.assertEqual(res["trending_clips"][0]["broadcaster_login"], "coolstream_login")
+
 
 if __name__ == "__main__":
     unittest.main()
