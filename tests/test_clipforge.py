@@ -2842,17 +2842,21 @@ class ClipForgeTests(unittest.TestCase):
     def test_dec29_four_audit_fixes(self) -> None:
         from datetime import datetime as _dt
 
-        # 1. Caption gap splitting (>0.8s) + ASS newline escape removal
+        # 1. Caption gap splitting (>0.8s) end-to-end through extract_json3_words + ASS newline escape removal
         self.assertNotIn("\\N", render_clip.clean_subtitle_text("HELLO\\NWORLD\\nTEST"))
-        cap_words = [
-            {"word": "wait", "start": 0.5, "end": 0.8},
-            {"word": "what", "start": 0.85, "end": 1.1},
-            {"word": "no", "start": 9.0, "end": 9.4},
-        ]
+        with tempfile.TemporaryDirectory() as td_sub:
+            sub_p = Path(td_sub) / "gap.json3"
+            sub_p.write_text(json.dumps({"events": [
+                {"tStartMs": 500, "dDurationMs": 800, "segs": [{"utf8": "wait", "tOffsetMs": 0}, {"utf8": "what", "tOffsetMs": 300}]},
+                {"tStartMs": 5000, "dDurationMs": 1200, "segs": [{"utf8": "no", "tOffsetMs": 0}, {"utf8": "way", "tOffsetMs": 350}]},
+            ]}), encoding="utf-8")
+            cap_words = render_clip.extract_json3_words(sub_p, 0.0, 7.0)
         ev_lines = render_clip.build_word_caption_events(cap_words)
-        self.assertEqual(len(ev_lines), 3)
+        self.assertEqual(len(ev_lines), 4)
         self.assertNotIn("NO", ev_lines[0])
         self.assertNotIn("NO", ev_lines[1])
+        self.assertNotIn("WAIT", ev_lines[2])
+        self.assertNotIn("WAIT", ev_lines[3])
 
         # 2. Heatmap end clamping + float precision
         hm = [{"start_time": 55.0, "end_time": 60.0, "value": 0.9}]

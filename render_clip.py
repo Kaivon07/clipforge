@@ -376,7 +376,7 @@ def extract_json3_words(json3_path: Path, clip_start: float, clip_dur: float, su
     raw_words.sort(key=lambda w: w["start"])
     for i, w in enumerate(raw_words):
         nxt = raw_words[i + 1]["start"] if i + 1 < len(raw_words) else min(clip_dur, w["start"] + 0.45)
-        w["end"] = max(w["start"] + 0.14, min(clip_dur, nxt))
+        w["end"] = max(w["start"] + 0.14, min(clip_dur, nxt, w["start"] + 0.75))
     return raw_words
 
 
