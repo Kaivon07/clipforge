@@ -2839,6 +2839,101 @@ class ClipForgeTests(unittest.TestCase):
         self.assertFalse(res_ok.get("needs_agent_rerank"))
         self.assertTrue(res_ok.get("reranked"))
 
+    def test_dec29_four_audit_fixes(self) -> None:
+        from datetime import datetime as _dt
+
+        # 1. Caption gap splitting (>0.8s) + ASS newline escape removal
+        self.assertNotIn("\\N", render_clip.clean_subtitle_text("HELLO\\NWORLD\\nTEST"))
+        cap_words = [
+            {"word": "wait", "start": 0.5, "end": 0.8},
+            {"word": "what", "start": 0.85, "end": 1.1},
+            {"word": "no", "start": 9.0, "end": 9.4},
+        ]
+        ev_lines = render_clip.build_word_caption_events(cap_words)
+        self.assertEqual(len(ev_lines), 3)
+        self.assertNotIn("NO", ev_lines[0])
+        self.assertNotIn("NO", ev_lines[1])
+
+        # 2. Heatmap end clamping + float precision
+        hm = [{"start_time": 55.0, "end_time": 60.0, "value": 0.9}]
+        peaks = highlights.extract_heatmap_peaks(hm, window_sec=20.0, video_duration_sec=62.5)
+        self.assertEqual(len(peaks), 1)
+        self.assertLessEqual(peaks[0]["end_sec"], 62.5)
+        self.assertIsInstance(peaks[0]["end_sec"], float)
+
+        # 3. Ollama num_ctx + Anthropic max_tokens=1500
+        rer_src = (ROOT / "reranker.py").read_text(encoding="utf-8")
+        self.assertIn('"num_ctx":', rer_src)
+        self.assertIn('"max_tokens": 1500', rer_src)
+
+        # 4. Vision QA fails closed when privacy strips images
+        with tempfile.NamedTemporaryFile(suffix=".jpg") as tf:
+            tf.write(b"\xff\xd8\xff")
+            tf.flush()
+            with patch.dict(os.environ, {"CLIPFORGE_VISION_MODEL": "test-vis"}), \
+                 patch.object(reranker, "_call_llm_json", return_value=({"qa_pass": True, "issue": "none"}, {"enabled": True, "images_stripped_by_privacy": True})):
+                vqa = reranker.check_rendered_keyframes_vision([tf.name])
+            self.assertFalse(vqa["qa_pass"])
+            self.assertIn("stripped", vqa["issue"].lower())
+
+        # 5. Discovery stats sync adds unknown creators as unverified_discovery (not official_feed)
+        disc_src = (ROOT / "discovery.py").read_text(encoding="utf-8")
+        self.assertIn('"permission_status": "unverified_discovery"', disc_src)
+
+        # 6. Audio peak score capped at 100
+        self.assertIn("min(100.0, max(0.0, lift_db", (ROOT / "scout_trends.py").read_text(encoding="utf-8"))
+
+        # 7. Partial upload inside queue.json blocks duplicate platform run within 12h
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "post_history.json").write_text("[]", encoding="utf-8")
+            (base / "queue.json").write_text(json.dumps([{
+                "id": "p_yt",
+                "status": "pending",
+                "last_attempt_at": _dt.now().isoformat(),
+                "partial_results": {"youtube": {"video_id": "yt123", "url": "https://youtu.be/yt123"}},
+            }]), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base):
+                blk, rsn = autopost.check_min_hours_since_last_post(12.0, {"youtube", "instagram"})
+                blk_ig, _ = autopost.check_min_hours_since_last_post(12.0, {"instagram"})
+            self.assertTrue(blk)
+            self.assertIn("partial upload", rsn.lower())
+            self.assertFalse(blk_ig)
+
+        # 8. Strict permission_verified=True cannot bypass expired permission_evidence
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "creators_db.json").write_text(json.dumps({
+                "creators": {
+                    "alice": {
+                        "permission_status": "creator_approved",
+                        "permission_evidence": {"granted_by": "Alice", "expires_at": "2020-01-01T00:00:00+00:00"},
+                    }
+                }
+            }), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base), patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "true"}):
+                with self.assertRaises(PermissionError):
+                    autopost.check_creator_and_campaign_guardrails(
+                        {"id": "x", "creator": "Alice", "permission_verified": True}, {"youtube"}
+                    )
+
+        # 9. _pick_source_candidate skips blocked creators and sorts same-priority tier by view_velocity_per_hr
+        disc = {
+            "creator_db": {"creators": {"bad": {"permission_status": "blocked"}}},
+            "youtube": {"candidates": [
+                {"channel": "Bad", "is_verified_official": True, "url": "u0", "video_id": "v0", "view_velocity_per_hr": 9999},
+                {"channel": "CaseOh", "is_verified_official": True, "url": "u1", "video_id": "v1", "view_velocity_per_hr": 100},
+                {"channel": "CaseOh", "is_verified_official": True, "url": "u2", "video_id": "v2", "view_velocity_per_hr": 5000},
+            ]},
+        }
+        picked = pipeline._pick_source_candidate(disc, {"adaptation_playbook": {"recommended_creators_priority": ["CaseOh"]}}, scout_trends, None)
+        self.assertEqual(picked["video_id"], "v2")
+
+        # 10. Docker keyframe probe uses sh yt-dlp fallback and opening 0.4s frame
+        pip_src = (ROOT / "pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("command -v yt-dlp", pip_src)
+        self.assertIn("min(0.4, span * 0.05)", pip_src)
+
 
 if __name__ == "__main__":
     unittest.main()

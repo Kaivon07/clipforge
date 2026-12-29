@@ -240,7 +240,11 @@ def _call_ollama(base_url: str, model: str, prompt: str, images_b64: list[str] |
         "stream": False,
         "format": "json",
         "keep_alive": _ollama_keep_alive(),  # stay warm between rerank/QA/copy; override with 0 on tight RAM
-        "options": {"temperature": 0.2, "num_predict": 650},
+        "options": {
+            "temperature": 0.2,
+            "num_predict": 650,
+            "num_ctx": max(4096, min(65536, int(os.getenv("CLIPFORGE_OLLAMA_NUM_CTX", "16384") or "16384"))),
+        },
     }
     if "qwen3" in model.lower():
         payload["think"] = False
@@ -319,7 +323,7 @@ def _call_anthropic(api_key: str, model: str, prompt: str, images_b64: list[str]
         },
         json={
             "model": model,
-            "max_tokens": 500,
+            "max_tokens": 1500,
             "temperature": 0.2,
             "messages": [{"role": "user", "content": content}],
         },
@@ -1130,34 +1134,42 @@ def rerank_highlights(
             key=lambda x: x["idx"],
         )
         degen_reason = ""
-        if len(shortlist) >= 3 and len(cs) < 2 and result.get("selected_idx") == 0:
+        sel_idx = result.get("selected_idx")
+        if len(shortlist) >= 3 and len(cs) < 2:
             degen_reason = (
                 f"Local {meta.get('provider')} only scored {len(cs)}/{len(shortlist)} candidates; "
                 "escalating to host AI agent for real comparison."
             )
-        elif len(cs) >= 3 and result.get("selected_idx") == 0:
+        elif len(cs) >= 3 and isinstance(sel_idx, int):
             a_vals = [float(c["appeal_score"]) for c in cs]
             r_vals = [float(c["retention_score"]) for c in cs]
             s_vals = [float(c["sharing_score"]) for c in cs]
-            strict_all_desc = all(
+            strict_all_desc = sel_idx == 0 and all(
                 vals[i] > vals[i + 1]
                 for vals in (a_vals, r_vals, s_vals)
                 for i in range(len(vals) - 1)
+            )
+            win_entry = next((c for c in cs if c["idx"] == sel_idx), None)
+            others = [c for c in cs if c["idx"] != sel_idx]
+            runaway_gap = bool(
+                win_entry
+                and others
+                and (float(win_entry["appeal_score"]) - max(float(c["appeal_score"]) for c in others)) >= 25.0
+                and (float(win_entry["retention_score"]) - max(float(c["retention_score"]) for c in others)) >= 25.0
+                and (float(win_entry["sharing_score"]) - max(float(c["sharing_score"]) for c in others)) >= 25.0
             )
             if strict_all_desc:
                 degen_reason = (
                     f"Local {meta.get('provider')} produced rubber-stamped descending scores across all {len(cs)} scored candidates "
                     f"(idx0-idx1 gap={a_vals[0] - a_vals[1]:.0f} pts); escalating to host AI agent for real clip judgment."
                 )
-            elif (
-                (a_vals[0] - max(a_vals[1:])) >= 25.0
-                and (r_vals[0] - max(r_vals[1:])) >= 25.0
-                and (s_vals[0] - max(s_vals[1:])) >= 25.0
-            ):
+            elif runaway_gap and win_entry is not None:
+                da = float(win_entry["appeal_score"]) - max(float(c["appeal_score"]) for c in others)
+                dr = float(win_entry["retention_score"]) - max(float(c["retention_score"]) for c in others)
+                ds = float(win_entry["sharing_score"]) - max(float(c["sharing_score"]) for c in others)
                 degen_reason = (
-                    f"Local {meta.get('provider')} gave idx0 an extreme >=25 pt gap over every runner-up on all 3 objectives "
-                    f"(+{a_vals[0] - max(a_vals[1:]):.0f}/+{r_vals[0] - max(r_vals[1:]):.0f}/+{s_vals[0] - max(s_vals[1:]):.0f}); "
-                    "escalating to host AI agent for real clip judgment."
+                    f"Local {meta.get('provider')} gave idx{sel_idx} an extreme >=25 pt gap over every runner-up on all 3 objectives "
+                    f"(+{da:.0f}/+{dr:.0f}/+{ds:.0f}); escalating to host AI agent for real clip judgment."
                 )
         sel = result.get("selected") or {}
         if not degen_reason and sel.get("signals_matched") == ["transcript"]:
@@ -1354,6 +1366,8 @@ def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:
     )
     try:
         parsed, meta = _call_llm_json(prompt, images_b64=encoded, model_override=vmodel)
+        if meta.get("images_stripped_by_privacy"):
+            return {"checked": True, "meta": meta, "qa_pass": False, "issue": "vision QA images stripped by CLIPFORGE_LLM_PRIVACY"}
         if not parsed or "qa_pass" not in parsed:
             return {"checked": True, "meta": meta, "qa_pass": False, "issue": str((parsed or {}).get("issue") or meta.get("reason") or "invalid/missing qa_pass field")}
         qa_pass = _strict_bool_qa(parsed.get("qa_pass"))

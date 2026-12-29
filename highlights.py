@@ -109,14 +109,18 @@ def extract_heatmap_peaks(
             continue
         mid = (seg_s + seg_e) / 2.0
         # Center clip window slightly earlier so viewer gets setup before peak
-        clip_s = max(0.0, round(mid - win * 0.6, 1))
-        clip_e = round(clip_s + win, 1)
+        clip_s = max(0.0, round(mid - win * 0.6, 2))
+        clip_e = round(clip_s + win, 2)
+        if total_dur > 0.0:
+            clip_e = min(round(total_dur, 2), clip_e)
+        if (clip_e - clip_s) < 8.0:
+            continue
         if _overlaps_used(clip_s, clip_e, used_segments):
             continue
         scored.append({
-            "start_sec": int(round(clip_s)),
-            "end_sec": int(round(clip_e)),
-            "duration_sec": round(win, 1),
+            "start_sec": clip_s,
+            "end_sec": clip_e,
+            "duration_sec": round(clip_e - clip_s, 1),
             "replay_value": round(val, 3),
             "score": round(min(100.0, val * 100.0), 1),
         })

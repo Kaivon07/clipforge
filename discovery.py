@@ -247,7 +247,7 @@ def sync_creator_performance(db: dict, perf_feedback: dict, hist: list[dict]) ->
                 "channel_id": "",
                 "twitch_login": "",
                 "feeds": [],
-                "permission_status": "official_feed",
+                "permission_status": "unverified_discovery",
                 "campaign_tags": [],
                 "games": [],
                 "clips_posted": 0,

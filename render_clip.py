@@ -310,6 +310,7 @@ def clean_subtitle_text(text: str) -> str:
     for k, v in replacements.items():
         text = text.replace(k, v)
     text = re.sub(r"[{}]", "", text)
+    text = re.sub(r"\\[NnHh]", " ", text)
     return "".join(ch for ch in text if ord(ch) >= 32 and ch != "\x7f").strip()
 
 
@@ -380,18 +381,24 @@ def extract_json3_words(json3_path: Path, clip_start: float, clip_dur: float, su
 
 
 def build_word_caption_events(words: list[dict], y_pos: int = 1480) -> list[str]:
-    """Group into 2-3 word chunks and highlight the active spoken word in bright yellow."""
+    """Group into 2-3 word chunks (breaking on >0.8s pauses) and highlight the active spoken word in bright yellow."""
     events = []
     i = 0
     while i < len(words):
-        chunk = words[i : i + 3]
+        chunk = [words[i]]
+        for nxt_w in words[i + 1 : i + 3]:
+            if float(nxt_w["start"]) - float(chunk[-1]["end"]) > 0.8:
+                break
+            chunk.append(nxt_w)
         if sum(len(x["word"]) for x in chunk) > 16 and len(chunk) > 2:
             chunk = chunk[:2]
         i += len(chunk)
 
         for active_idx, active_word in enumerate(chunk):
-            st = ass_time(active_word["start"])
-            en = ass_time(active_word["end"])
+            st_t = float(active_word["start"])
+            en_t = min(float(active_word["end"]), st_t + 0.9)
+            st = ass_time(st_t)
+            en = ass_time(en_t)
             if st == en:
                 continue
             rendered_tokens = []

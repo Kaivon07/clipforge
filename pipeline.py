@@ -81,6 +81,23 @@ def _pick_source_candidate(
     priority_rank = {name: i for i, name in enumerate(priority_list)}
     core_set = {c.strip().lower() for c in os.getenv("CLIPFORGE_CORE_CREATORS", "").split(",") if c.strip()}
     pref = preferred_creator.strip().lower()
+    blocked_creators = {
+        str(k).strip().lower()
+        for k, v in (((disc_res.get("creator_db") or {}).get("creators")) or {}).items()
+        if isinstance(v, dict) and str(v.get("permission_status") or "").strip().lower() == "blocked"
+    }
+    if not blocked_creators:
+        try:
+            _db_p = BASE_DIR / "creators_db.json"
+            if _db_p.is_file():
+                _raw_db = json.loads(_db_p.read_text(encoding="utf-8"))
+                blocked_creators = {
+                    str(k).strip().lower()
+                    for k, v in (_raw_db.get("creators") or {}).items()
+                    if isinstance(v, dict) and str(v.get("permission_status") or "").strip().lower() == "blocked"
+                }
+        except Exception:
+            pass
 
     # Check Twitch Helix viewer-created clips ONLY when allow_unverified=True (never mark third-party clips as official VODs)
     tw_clips = (disc_res.get("twitch") or {}).get("trending_clips") or []
@@ -131,10 +148,12 @@ def _pick_source_candidate(
             continue
         if not pref and eligible and cr and cr_low not in eligible:
             continue
-        valid_yt.append((priority_rank.get(cr_low, 999), c))
+        if cr_low in blocked_creators:
+            continue
+        valid_yt.append((priority_rank.get(cr_low, 999), -float(c.get("view_velocity_per_hr") or 0.0), c))
     if valid_yt:
-        valid_yt.sort(key=lambda pair: pair[0])
-        c = valid_yt[0][1]
+        valid_yt.sort(key=lambda t: (t[0], t[1]))
+        c = valid_yt[0][2]
         cr = (c.get("channel") or "").strip()
         return {
             "platform": "youtube",
@@ -166,6 +185,8 @@ def _pick_source_candidate(
             continue
         if not pref and eligible and cname_low not in eligible:
             continue
+        if cname_low in blocked_creators:
+            continue
         feed = (ch.get("feeds") or [""])[0]
         if not feed:
             continue
@@ -182,7 +203,7 @@ def _pick_source_candidate(
                 "video_id": vid,
                 "channel_id": ch.get("channel_id", ""),
                 "view_count": e.get("view_count", 0),
-                "is_verified_official": True,
+                "is_verified_official": bool(ch.get("channel_id") and (not e.get("channel_id") or e.get("channel_id") == ch.get("channel_id"))),
             }
             if vid in used_vids:
                 if fallback_pick is None:
@@ -532,7 +553,11 @@ def run_pipeline(
                             [
                                 "docker", "exec", worker_container,
                                 "env", "PATH=/root/.deno/bin:/usr/local/bin:/usr/bin:/bin", "PYTHONPATH=/tmp/ytpkg",
-                                ".venv/bin/yt-dlp",
+                                "sh", "-c",
+                                'if command -v yt-dlp >/dev/null 2>&1; then exec yt-dlp "$@"; '
+                                'elif [ -x .venv/bin/yt-dlp ]; then exec .venv/bin/yt-dlp "$@"; '
+                                'else exec python3 -m yt_dlp "$@"; fi',
+                                "--",
                                 "--no-playlist",
                                 "--download-sections", f"*{cs}-{ce}",
                                 "-f", "b[height<=360][ext=mp4]/worst[ext=mp4]/b",
@@ -551,8 +576,8 @@ def run_pipeline(
                         fdir = probe_root / f"frames_{idx}"
                         fdir.mkdir(parents=True, exist_ok=True)
                         got_imgs: list[str] = []
-                        for fi, frac in enumerate((0.25, 0.65), 1):
-                            ts_sec = round(span * frac, 2)
+                        for fi, ts_raw in enumerate((min(0.4, span * 0.05), round(span * 0.65, 2)), 1):
+                            ts_sec = round(ts_raw, 2)
                             c_jpg = f"{c_probe_dir}/cand_{idx}_f{fi}.jpg"
                             h_jpg = fdir / f"cand_{idx}_f{fi}.jpg"
                             subprocess.run(

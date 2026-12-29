@@ -298,10 +298,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     out_site_dir = BASE_DIR / "build" / "privacy_site"
     if tpl_dir.exists():
         out_site_dir.mkdir(parents=True, exist_ok=True)
-        for html in tpl_dir.glob("*.html"):
-            txt = html.read_text(encoding="utf-8")
-            txt = txt.replace("{{BRAND_NAME}}", brand).replace("{{CONTACT_EMAIL}}", email)
-            (out_site_dir / html.name).write_text(txt, encoding="utf-8")
+        import html as _html
+        safe_brand = _html.escape(brand, quote=True)
+        safe_email = _html.escape(email, quote=True)
+        for html_f in tpl_dir.glob("*.html"):
+            txt = html_f.read_text(encoding="utf-8")
+            txt = txt.replace("{{BRAND_NAME}}", safe_brand).replace("{{CONTACT_EMAIL}}", safe_email)
+            (out_site_dir / html_f.name).write_text(txt, encoding="utf-8")
         print(f"[init] Built privacy site in build/privacy_site/ for '{brand}' ({email}).")
 
     print("\nNext steps (run `clipforge guide` anytime for click-by-click instructions):")

@@ -736,12 +736,12 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
                 perm_expired = exp_dt < datetime.now(timezone.utc)
             except ValueError:
                 perm_expired = True
-        if perm_expired and item.get("permission_verified") is not True:
+        if perm_expired:
             raise PermissionError(
                 f"REQUIRE_PERMISSION_FLAG enabled: stored permission for '{item.get('creator')}' expired ({exp_raw})"
             )
         ev_plats_raw = ev.get("platforms")
-        if ev_plats_raw and item.get("permission_verified") is not True:
+        if ev_plats_raw:
             if isinstance(ev_plats_raw, str):
                 ev_plats = {p.strip().lower() for p in ev_plats_raw.split(",") if p.strip()}
             elif isinstance(ev_plats_raw, (list, tuple, set)):
@@ -1006,34 +1006,57 @@ def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True) -> di
 
 
 def check_min_hours_since_last_post(min_hours: float, run_platforms: set[str] | None = None) -> tuple[bool, str]:
-    """Return (blocked, reason) if a completed post happened within the last `min_hours`."""
+    """Return (blocked, reason) if a completed post (or partial platform upload) happened within the last `min_hours`."""
     if min_hours <= 0:
         return False, ""
-    hist_path = BASE_DIR / "post_history.json"
-    if not hist_path.exists():
-        return False, ""
-    try:
-        hist = json.loads(hist_path.read_text(encoding="utf-8"))
-    except Exception:
-        return False, ""
     now = datetime.now()
-    for h in reversed(hist):
-        if run_platforms and h.get("partial_failure"):
-            done_plats = {p for p in ("youtube", "instagram") if h.get(p)}
-            if done_plats and not (run_platforms & done_plats):
-                continue
-        ts_raw = str(h.get("timestamp") or h.get("posted_at") or "").strip()
+
+    def _age_if_recent(ts_raw: str) -> float | None:
         if not ts_raw:
-            continue
+            return None
         try:
             ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
             if ts.tzinfo is not None:
                 ts = ts.astimezone().replace(tzinfo=None)
         except ValueError:
-            continue
+            return None
         age_hr = (now - ts).total_seconds() / 3600.0
-        if 0 <= age_hr < min_hours:
-            return True, f"Cooldown active: last post [{h.get('id', '?')}] was {age_hr:.1f}h ago (< {min_hours:g}h); skipping."
+        return age_hr if (0 <= age_hr < min_hours) else None
+
+    hist_path = BASE_DIR / "post_history.json"
+    if hist_path.exists():
+        try:
+            hist = json.loads(hist_path.read_text(encoding="utf-8"))
+        except Exception:
+            hist = []
+        for h in reversed(hist):
+            if run_platforms and h.get("partial_failure"):
+                done_plats = {p for p in ("youtube", "instagram") if h.get(p)}
+                if done_plats and not (run_platforms & done_plats):
+                    continue
+            age_hr = _age_if_recent(str(h.get("timestamp") or h.get("posted_at") or "").strip())
+            if age_hr is not None:
+                return True, f"Cooldown active: last post [{h.get('id', '?')}] was {age_hr:.1f}h ago (< {min_hours:g}h); skipping."
+
+    # Also block re-uploads within `min_hours` when an earlier queue item partially succeeded (e.g. YT live, IG failed).
+    queue_path = BASE_DIR / "queue.json"
+    if queue_path.exists():
+        try:
+            q_items = json.loads(queue_path.read_text(encoding="utf-8"))
+        except Exception:
+            q_items = []
+        for q in (q_items if isinstance(q_items, list) else []):
+            if not isinstance(q, dict):
+                continue
+            pr = q.get("partial_results") or {}
+            if not isinstance(pr, dict):
+                continue
+            done_plats = {p for p in ("youtube", "instagram") if _platform_upload_succeeded(pr, p)}
+            if not done_plats or (run_platforms and not (run_platforms & done_plats)):
+                continue
+            age_hr = _age_if_recent(str(q.get("last_attempt_at") or pr.get("timestamp") or "").strip())
+            if age_hr is not None:
+                return True, f"Cooldown active: partial upload [{q.get('id', '?')}] succeeded on {sorted(done_plats)} {age_hr:.1f}h ago (< {min_hours:g}h); skipping."
     return False, ""
 
 

@@ -1022,6 +1022,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if req_path == "/":
+            bind_host = str((self.server.server_address or ("127.0.0.1", 0))[0] or "")
+            peer_ip = str((self.client_address or ("", 0))[0] or "")
+            host_hdr = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
+            if bind_host not in ("127.0.0.1", "::1", "localhost") and host_hdr in ("127.0.0.1", "::1", "localhost") and peer_ip not in ("127.0.0.1", "::1"):
+                self.send_error(HTTPStatus.FORBIDDEN, "Untrusted Host header for remote peer")
+                return
             token = getattr(self.server, "csrf_token", "") or ""
             body = HTML_PAGE.replace("__CF_CSRF_TOKEN__", token).encode("utf-8")
             self.send_response(HTTPStatus.OK)

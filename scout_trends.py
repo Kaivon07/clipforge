@@ -566,7 +566,7 @@ def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = N
         lift_db = round(avg_db - med_db, 2)
         spike_db = round(peak_db - med_db, 2)
         dyn_range = round(peak_db - min(seg), 2)
-        score = round(max(0.0, lift_db * 4.0 + spike_db * 3.0 + min(25.0, dyn_range) * 1.2), 1)
+        score = round(min(100.0, max(0.0, lift_db * 4.0 + spike_db * 3.0 + min(25.0, dyn_range) * 1.2)), 1)
         scored.append({
             "start_sec": s,
             "end_sec": s + w_len,
