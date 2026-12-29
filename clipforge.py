@@ -204,18 +204,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     if not args.non_interactive and not yt_privacy:
         while yt_privacy not in ("public", "private"):
             try:
-                ans_priv = input("YouTube upload visibility [public/private] (default: public; choose 'private' for hidden test uploads): ").strip().lower()
+                ans_priv = input("YouTube upload visibility [private/public] (default: private for safe review; choose 'public' to publish immediately): ").strip().lower()
             except EOFError:
                 ans_priv = ""
             if not ans_priv:
-                yt_privacy = "public"
+                yt_privacy = "private"
             elif ans_priv in ("public", "private"):
                 yt_privacy = ans_priv
             else:
                 print("Please enter 'public' or 'private'.")
     elif yt_privacy and yt_privacy not in ("public", "private"):
         raise ValueError(f"Invalid --youtube-privacy: {yt_privacy!r}")
-    yt_privacy = yt_privacy or "public"
+    yt_privacy = yt_privacy or "private"
 
     req_perm = (getattr(args, "require_permission", "") or "").strip().lower()
     if not args.non_interactive and not req_perm:
@@ -223,12 +223,12 @@ def cmd_init(args: argparse.Namespace) -> int:
             try:
                 ans_perm = input(
                     "Require explicit creator permission flag before publishing? [true/false] "
-                    "(default: false; choose 'true' to block official_feed clips until creator_approved): "
+                    "(default: true to block clips without documented reuse permission): "
                 ).strip().lower()
             except EOFError:
                 ans_perm = ""
             if not ans_perm:
-                req_perm = "false"
+                req_perm = "true"
             elif ans_perm in ("true", "yes", "1", "y"):
                 req_perm = "true"
             elif ans_perm in ("false", "no", "0", "n"):
@@ -237,7 +237,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 print("Please enter 'true' or 'false'.")
     elif req_perm and req_perm not in ("true", "yes", "1", "y", "false", "no", "0", "n"):
         raise ValueError(f"Invalid --require-permission: {req_perm!r}")
-    req_perm = "true" if req_perm in ("true", "yes", "1", "y") else "false"
+    req_perm = "false" if req_perm in ("false", "no", "0", "n") else "true"
 
     llm_provider, llm_base_url, llm_model = _prompt_llm_config(args)
 
@@ -528,10 +528,27 @@ def cmd_render(extra_args: list[str]) -> int:
     out_requested: Path | None = None
     thumb_requested: Path | None = None
     has_verify_dir = False
+    path_flags = ("--src", "--subs-json", "--voiceover-audio", "--crop-profiles-file", "--fonts-dir")
     while i < len(extra_args):
         tok = extra_args[i]
+        if "=" in tok and tok.startswith("--"):
+            eq_k, eq_v = tok.split("=", 1)
+            if eq_k in path_flags:
+                mapped.extend([eq_k, _map_container_path(eq_v, container, mkdir_parent=False)])
+                i += 1
+                continue
+            if eq_k in ("--out", "--thumb-out", "--verify-dir"):
+                if eq_k == "--out":
+                    out_requested = Path(eq_v)
+                elif eq_k == "--thumb-out":
+                    thumb_requested = Path(eq_v)
+                else:
+                    has_verify_dir = True
+                mapped.extend([eq_k, _map_container_path(eq_v, container, mkdir_parent=True)])
+                i += 1
+                continue
         val = extra_args[i + 1] if i + 1 < len(extra_args) else None
-        if tok in ("--src", "--subs-json") and val is not None:
+        if tok in path_flags and val is not None:
             mapped.extend([tok, _map_container_path(val, container, mkdir_parent=False)])
             i += 2
         elif tok == "--out" and val is not None:

@@ -1213,7 +1213,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                     meta = meta_by_yt.get(vid, {})
                     title = v["snippet"]["title"]
                     ana = analytics_by_vid.get(vid, {})
-                    eff_views = max(views, int(ana.get("views", 0) or 0))
+                    views_30d = int(ana.get("views", 0) or 0) if ana else None
                     iso_dur = (v.get("contentDetails") or {}).get("duration", "")
                     yt_dur_sec = _parse_iso_duration_sec(iso_dur)
                     # Shorts support up to 180s since Oct 2024; treat unknown duration (e.g. legacy mocks) as comparable.
@@ -1229,7 +1229,9 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                         "is_short": is_short,
                         "render_mode": meta.get("render_mode") or "",
                         "hook1": meta.get("hook1") or "",
-                        "views": eff_views,
+                        "views": views,
+                        "lifetime_views": views,
+                        "views_30d": views_30d,
                         "engaged_views": int(ana.get("engagedViews", 0) or 0) if (ana and "engagedViews" in ana) else None,
                         "likes": likes,
                         "comments": comments,

@@ -7,8 +7,7 @@ Features:
     games, permission/campaign eligibility status, and rolling YT/IG performance.
   - Optional Twitch Helix API discovery (/helix/games/top, /helix/streams,
     /helix/clips) using client-credentials OAuth (zero polling daemon needed).
-  - YouTube Gaming velocity discovery (Data API v3 read-only when authorized,
-    falling back seamlessly to yt-dlp metadata search).
+  - YouTube creator discovery (uses yt-dlp metadata search; no YouTube Data API calls here).
 """
 
 from __future__ import annotations
@@ -268,7 +267,7 @@ def sync_creator_performance(db: dict, perf_feedback: dict, hist: list[dict]) ->
                 "last_posted_at": None,
             },
         )
-        rec["clips_posted"] = row.get("clips_count", rec.get("clips_posted", 0))
+        rec["clips_posted"] = int(row.get("clips") or row.get("clips_count") or rec.get("clips_posted", 0))
         rec["avg_yt_views"] = row.get("avg_yt_views", 0.0)
         rec["avg_ig_views"] = row.get("avg_ig_views", 0.0)
         if row.get("avg_yt_retention_pct") is not None:
@@ -282,7 +281,7 @@ def sync_creator_performance(db: dict, perf_feedback: dict, hist: list[dict]) ->
             continue
         db["games"][gname.lower()] = {
             "game": gname,
-            "clips_count": g.get("clips_count", 0),
+            "clips_count": int(g.get("clips") or g.get("clips_count") or 0),
             "avg_yt_views": g.get("avg_yt_views", 0.0),
             "avg_ig_views": g.get("avg_ig_views", 0.0),
             "avg_yt_retention_pct": g.get("avg_yt_retention_pct"),
@@ -326,7 +325,7 @@ def discover_twitch_rising_and_clips(base_dir: Path, db: dict, limit_games: int 
         return {"enabled": False, "note": err or "Twitch discovery disabled", "top_games": [], "rising_streams": [], "trending_clips": []}
 
     hdrs = {"Client-Id": cid, "Authorization": f"Bearer {tok}"}
-    out: dict = {"enabled": True, "top_games": [], "rising_streams": [], "trending_clips": []}
+    out: dict = {"enabled": True, "discovery_basis": "mid_tier_concurrent_viewers_not_growth", "top_games": [], "rising_streams": [], "trending_clips": []}
     try:
         g_resp = requests.get("https://api.twitch.tv/helix/games/top", headers=hdrs, params={"first": limit_games + 3}, timeout=15)
         g_resp.raise_for_status()

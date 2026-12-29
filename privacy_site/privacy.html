@@ -41,9 +41,10 @@
     <h2>2. Authorized Data &amp; API Scopes Accessed</h2>
     <ul>
       <li><code>https://www.googleapis.com/auth/youtube.readonly</code>: Reads the operator's channel ID and uploaded video metrics.</li>
-      <li><code>https://www.googleapis.com/auth/youtube.upload</code>: Uploads creator-owned short-form video files and metadata.</li>
+      <li><code>https://www.googleapis.com/auth/youtube.upload</code>: Uploads operator-approved short-form video files and metadata.</li>
       <li><code>https://www.googleapis.com/auth/yt-analytics.readonly</code>: Reads first-party retention, watch time, and share analytics for the operator's channel.</li>
-      <li>Meta / Instagram Graph API (<code>instagram_content_publish</code>, <code>instagram_basic</code>, <code>instagram_manage_insights</code>): Publishes Reels and reads Insights for the operator's connected Instagram account.</li>
+      <li>Meta / Instagram Graph API (<code>instagram_content_publish</code>, <code>instagram_basic</code>, <code>instagram_manage_insights</code>, <code>pages_show_list</code>, <code>instagram_manage_comments</code>, <code>business_management</code>, <code>pages_read_engagement</code>): Publishes Reels, reads Insights, and manages optional comments for the operator's connected Instagram account.</li>
+      <li>Optional Twitch Helix API (client-credentials OAuth): Reads public top games, stream viewer counts, and clip metadata when configured for gaming discovery.</li>
     </ul>
 
     <h2>3. Data Storage, Temporary Media Staging &amp; Optional AI Processing</h2>
@@ -58,7 +59,7 @@
 
     <h2>4. Retention, Deletion &amp; Revocation</h2>
     <ul>
-      <li><strong>Deletion:</strong> Remove <code>secrets/youtube_token.json</code>, <code>post_history.json</code>, <code>queue.json</code>, <code>creators_db.json</code>, <code>clip_feedback.json</code>, <code>build/stats_cache.json</code>, <code>build/ig_pending_publishes.json</code>, <code>.sub_cache/</code>, and local media under <code>clips/</code> and <code>assets/</code> from your workstation, or contact <code>{{CONTACT_EMAIL}}</code>.</li>
+      <li><strong>Deletion:</strong> Remove <code>secrets/youtube_token.json</code>, <code>post_history.json</code>, <code>queue.json</code>, <code>creators_db.json</code>, <code>clip_feedback.json</code>, <code>build/stats_cache.json</code>, <code>build/ig_pending_publishes.json</code>, <code>build/yt_pending_uploads.json</code>, <code>.sub_cache/</code>, and local media under <code>clips/</code>, <code>assets/</code>, and Docker worker <code>/tmp/clipforge_assets/</code> from your workstation, or contact <code>{{CONTACT_EMAIL}}</code>.</li>
       <li><strong>Revocation:</strong> Revoke Google access anytime via <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener">Google Security Settings</a>, then delete the local files above.</li>
     </ul>
   </main>

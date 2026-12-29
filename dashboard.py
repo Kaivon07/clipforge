@@ -24,7 +24,7 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from dotenv import load_dotenv
 
@@ -740,7 +740,7 @@ HTML_PAGE = r"""<!doctype html>
         for (const c of STATE.creators_db) {
           const rightSide = [el("span", { text: "perm: " + (c.permission_status || "official_feed") + " · score " + (c.discovery_score ?? "-") })];
           if (c.permission_status === "unverified_discovery") {
-            const apBtn = el("button", { class: "ghost", type: "button", style: "padding:.22rem .55rem;font-size:.74rem;", text: "Verify Official" });
+            const apBtn = el("button", { class: "ghost", type: "button", style: "padding:.22rem .55rem;font-size:.74rem;", text: "Mark Discovery Only (No Reuse Rights)" });
             apBtn.addEventListener("click", async () => {
               await api("/api/creator/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ creator: c.creator, status: "official_feed" }) });
               await refresh();
@@ -992,9 +992,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _require_dashboard_auth(self) -> bool:
+        """If CLIPFORGE_DASHBOARD_TOKEN is set, require constant-time bearer/header/query token on requests."""
+        auth_tok = os.getenv("CLIPFORGE_DASHBOARD_TOKEN", "").strip()
+        if not auth_tok:
+            return True
+        provided = (
+            self.headers.get("X-ClipForge-Auth")
+            or (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
+            or ""
+        )
+        if not provided:
+            qp = parse_qs(urlparse(self.path).query)
+            provided = (qp.get("token") or [""])[0]
+        if not provided:
+            ck = self.headers.get("Cookie") or ""
+            for part in ck.split(";"):
+                if part.strip().startswith("cf_auth="):
+                    provided = part.strip().split("=", 1)[1]
+                    break
+        if provided and hmac.compare_digest(auth_tok, provided):
+            return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Dashboard authentication required (set X-ClipForge-Auth or ?token=...)"})
+        return False
+
     def _require_trusted_request(self) -> bool:
-        """Enforce localhost Host, same-origin checks, and per-run X-ClipForge-Token."""
+        """Enforce localhost Host, optional dashboard token, same-origin checks, and per-run X-ClipForge-Token."""
         if not self._require_same_origin():
+            return False
+        if not self._require_dashboard_auth():
             return False
         expected = getattr(self.server, "csrf_token", "") or ""
         provided = self.headers.get("X-ClipForge-Token") or ""
@@ -1028,11 +1054,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if req_path == "/":
+            if not self._require_dashboard_auth():
+                return
             token = getattr(self.server, "csrf_token", "") or ""
             body = HTML_PAGE.replace("__CF_CSRF_TOKEN__", token).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            auth_tok = os.getenv("CLIPFORGE_DASHBOARD_TOKEN", "").strip()
+            if auth_tok:
+                self.send_header("Set-Cookie", f"cf_auth={auth_tok}; HttpOnly; SameSite=Strict; Path=/")
             self._send_security_headers(is_html=True)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1046,7 +1077,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if req_path.startswith("/media/"):
-            if not self._require_same_origin():
+            if not self._require_same_origin() or not self._require_dashboard_auth():
                 return
             target = _safe_child(base_dir / "clips", req_path[len("/media/"):])
             if target:
@@ -1056,7 +1087,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if req_path.startswith("/verify/"):
-            if not self._require_same_origin():
+            if not self._require_same_origin() or not self._require_dashboard_auth():
                 return
             target = _safe_child(base_dir / "clips" / "_verify", req_path[len("/verify/"):])
             if target:

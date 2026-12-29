@@ -14,6 +14,7 @@ Features:
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -588,6 +589,16 @@ def main() -> None:
     args.crop = validate_crop_filter(args.crop or prof.get("crop") or "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03", "--crop")
     raw_cam_crop = args.cam_crop or prof.get("cam_crop") or ""
     args.cam_crop = validate_crop_filter(raw_cam_crop, "--cam-crop") if raw_cam_crop else ""
+
+    for _fname, _fval in (("--start", args.start), ("--dur", args.dur), ("--subs-offset", args.subs_offset), ("--thumb-at", args.thumb_at)):
+        if not math.isfinite(float(_fval)):
+            raise ValueError(f"{_fname} must be a finite number (got {_fval!r})")
+    if args.start < 0:
+        raise ValueError(f"--start must be >= 0 (got {args.start})")
+    if args.dur <= 0 or args.dur > 180.0:
+        raise ValueError(f"--dur must be in (0, 180] seconds (got {args.dur})")
+    if args.fps != 0 and (args.fps < 1 or args.fps > 60):
+        raise ValueError(f"--fps must be 0 (auto) or in 1..60 (got {args.fps})")
 
     src_path = Path(args.src)
     target_fps = args.fps if args.fps > 0 else detect_source_fps(src_path)

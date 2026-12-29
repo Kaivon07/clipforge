@@ -1,5 +1,9 @@
 .venv/
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 secrets/
 creators.json
 creators_db.json

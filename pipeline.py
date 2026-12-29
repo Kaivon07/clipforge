@@ -1068,7 +1068,9 @@ def run_pipeline(
                 host_vo_tmp = (BASE_DIR / "assets" / f"vo_{slug}_{stamp}.wav")
                 host_vo_tmp.parent.mkdir(parents=True, exist_ok=True)
                 src_vo = _tts.synthesize_voiceover(voiceover_text, host_vo_tmp, voice=voice.strip())
-            if src_vo is not None and src_vo.is_file():
+            if src_vo is not None and not src_vo.is_file():
+                raise FileNotFoundError(f"--voiceover-audio not found: {src_vo}")
+            if src_vo is not None:
                 c_vo = f"{worker_assets_dir}/vo_{slug}_{stamp}{src_vo.suffix.lower() or '.wav'}"
                 subprocess.run(["docker", "cp", str(src_vo), f"{worker_container}:{c_vo}"], check=True, timeout=30)
                 render_cmd.extend(["--voiceover-audio", c_vo])
@@ -1218,6 +1220,8 @@ def run_pipeline(
                 "render_mode": plan["render_result"].get("mode", ""),
                 "hook1": hook1,
                 "hook_style": highlights.classify_hook_style(hook1) if hasattr(highlights, "classify_hook_style") else "",
+                "has_voiceover": bool(voiceover_audio.strip() or voiceover_text.strip()),
+                "has_context_card": bool(context_card.strip()),
                 "signals_matched": list(best.get("signals_matched") or []),
                 "appeal_score": rerank_res.get("appeal_score"),
                 "retention_score": rerank_res.get("retention_score"),

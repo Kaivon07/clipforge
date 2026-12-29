@@ -428,27 +428,31 @@ def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool =
 
     built_site = BASE_DIR / "build" / "privacy_site"
     site_dir = built_site if built_site.exists() else (BASE_DIR / "privacy_site")
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        if site_dir.exists():
-            for f in site_dir.iterdir():
-                if f.is_file():
-                    zf.write(f, arcname=f.name)
-        if video_path is not None:
-            zf.write(video_path, arcname=f"media/{video_path.name}", compress_type=zipfile.ZIP_STORED)
-
     headers = {
         "Authorization": f"Bearer {cfg['netlify_token']}",
         "Content-Type": "application/zip",
     }
     params = {"draft": "true"} if draft else {}
-    resp = requests.post(
-        f"https://api.netlify.com/api/v1/sites/{cfg['netlify_site_id']}/deploys",
-        params=params,
-        headers=headers,
-        data=buf.getvalue(),
-        timeout=120,
-    )
+    with tempfile.NamedTemporaryFile(prefix="cf_netlify_", suffix=".zip", delete=False) as tf:
+        tmp_zip = Path(tf.name)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if site_dir.exists():
+                for f in site_dir.iterdir():
+                    if f.is_file() and not f.is_symlink():
+                        zf.write(f, arcname=f.name)
+            if video_path is not None:
+                zf.write(video_path, arcname=f"media/{video_path.name}", compress_type=zipfile.ZIP_STORED)
+        with tmp_zip.open("rb") as zfh:
+            resp = requests.post(
+                f"https://api.netlify.com/api/v1/sites/{cfg['netlify_site_id']}/deploys",
+                params=params,
+                headers=headers,
+                data=zfh,
+                timeout=120,
+            )
+    finally:
+        tmp_zip.unlink(missing_ok=True)
     resp.raise_for_status()
     deploy_id = resp.json()["id"]
     if draft:

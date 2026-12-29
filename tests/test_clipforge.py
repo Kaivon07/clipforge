@@ -429,7 +429,7 @@ class ClipForgeTests(unittest.TestCase):
         env_clean = {k: "" for k in ("CLIPFORGE_LLM_PROVIDER", "CLIPFORGE_LLM_BASE_URL", "CLIPFORGE_LLM_MODEL", "CLIPFORGE_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLIPFORGE_AGENT_CLI")}
         with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto"}, clear=False), \
              patch.object(reranker, "discover_local_models", return_value=[{"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "models": ["qwen2.5-7b-instruct"]}]), \
-             patch.object(reranker, "_call_openai_compatible", return_value=({"best_idx": 1, "verdict": "approve", "reason": "clutch"}, {"enabled": True, "provider": "lmstudio", "model": "qwen2.5-7b-instruct"})) as mock_oai:
+             patch.object(reranker, "_call_openai_compatible", return_value=({"best_idx": 1, "verdict": "approve", "retention_score": 80, "reason": "clutch"}, {"enabled": True, "provider": "lmstudio", "model": "qwen2.5-7b-instruct"})) as mock_oai:
             rr_local = reranker.rerank_highlights(cands, creator="CaseOh")
             mock_oai.assert_called_once()
             self.assertTrue(rr_local["reranked"])
@@ -475,7 +475,7 @@ class ClipForgeTests(unittest.TestCase):
                 self.assertIn("agent_prompt", p_wait)
 
                 # Supplying host AI agent decision resumes cleanly
-                dec = json.dumps({"best_idx": 1, "verdict": "approve", "reason": "host picked clutch", "hook1": "WAIT FOR IT", "youtube_title": "Wild Clutch"})
+                dec = json.dumps({"best_idx": 1, "verdict": "approve", "retention_score": 80, "reason": "host picked clutch", "hook1": "WAIT FOR IT", "youtube_title": "Wild Clutch"})
                 p_ok = pipeline.run_pipeline(execute_render=False, rerank_decision=dec)
                 self.assertTrue(p_ok["ok"])
                 self.assertEqual(p_ok["selected_highlight"]["start_sec"], 60.0)
@@ -549,7 +549,7 @@ class ClipForgeTests(unittest.TestCase):
             mock_cloud.assert_called_once()
             self.assertEqual(vmeta["provider"], "openai")
 
-        long_dec = json.dumps({"best_idx": 1, "verdict": "approve", "reason": "x" * 300, "hook1": "WAIT FOR IT", "youtube_title": "Clutch"})
+        long_dec = json.dumps({"best_idx": 1, "verdict": "approve", "retention_score": 80, "reason": "x" * 300, "hook1": "WAIT FOR IT", "youtube_title": "Clutch"})
         self.assertGreater(len(long_dec), 260)
         with patch.object(discovery, "run_discovery_cycle", return_value={"youtube": {"candidates": [{"channel": "CaseOh", "channel_id": "UC1", "url": "https://youtu.be/abc", "title": "t", "video_id": "abc", "is_verified_official": True}]}, "twitch": {}}), \
              patch.object(discovery, "load_creator_db", return_value={"creators": {"caseoh": {"creator": "CaseOh", "channel_id": "UC1", "permission_status": "official_feed", "tier": "watchlist"}}}), \
@@ -780,10 +780,12 @@ class ClipForgeTests(unittest.TestCase):
         import argparse
         import clipforge
 
-        # 1. .env.example keeps defaults untouched while clipforge init lets users pick REQUIRE_PERMISSION_FLAG
+        # 1. .env.example defaults to safe private + strict permission + retain media + local_only
         env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
-        self.assertIn("REQUIRE_PERMISSION_FLAG=false", env_ex)
-        self.assertIn("YOUTUBE_PRIVACY=public", env_ex)
+        self.assertIn("REQUIRE_PERMISSION_FLAG=true", env_ex)
+        self.assertIn("YOUTUBE_PRIVACY=private", env_ex)
+        self.assertIn("CLIPFORGE_CLEANUP_POSTED_MEDIA=false", env_ex)
+        self.assertIn("CLIPFORGE_LLM_PRIVACY=local_only", env_ex)
         with tempfile.TemporaryDirectory() as tmp:
             child = Path(tmp)
             orig_base = clipforge.BASE_DIR
@@ -1471,7 +1473,7 @@ class ClipForgeTests(unittest.TestCase):
         self.assertEqual(matched["selected"]["end_sec"], 442.0)
 
         pinned = reranker.apply_external_rerank_decision(
-            {"verdict": "approve", "best_idx": 0, "start_sec": 900.0, "end_sec": 930.0, "reason": "pinned moment"},
+            {"verdict": "approve", "best_idx": 0, "start_sec": 900.0, "end_sec": 930.0, "retention_score": 80, "reason": "pinned moment"},
             cands,
         )
         self.assertTrue(pinned["reranked"])
@@ -3417,6 +3419,115 @@ class ClipForgeTests(unittest.TestCase):
             self.assertIn("--voiceover-audio", render_cmds[0])
             self.assertTrue(any(c[:2] == ["docker", "cp"] and "vo_" in str(c[2]) for c in seen_cmds))
             self.assertEqual(list((td / "assets").glob("vo_*.wav")), [])
+
+    def test_dec29_final_audit_batch_fixes(self):
+        import clipforge
+        import discovery
+        import pipeline
+        from types import SimpleNamespace
+
+        # 1. Retention gate fails closed when approve omits all scores
+        rr = reranker._finalize_rerank_decision(
+            {"verdict": "approve", "best_idx": 0, "reason": "looks fun"},
+            {"enabled": True, "provider": "test", "model": "m"},
+            [{"start_sec": 0, "end_sec": 20, "duration_sec": 20, "snippet": "hi"}],
+        )
+        self.assertEqual(rr["verdict"], "reject_all")
+        self.assertIn("missing retention_score", rr["reason"].lower())
+
+        # 2. LLM calls use system-role separation and allow_redirects=False
+        seen_post = []
+        class _OkResp:
+            status_code = 200
+            def raise_for_status(self): pass
+            def json(self):
+                return {"message": {"content": '{"verdict":"reject_all"}'}, "choices": [{"message": {"content": '{"verdict":"reject_all"}'}}], "content": [{"text": '{"verdict":"reject_all"}'}], "candidates": [{"content": {"parts": [{"text": '{"verdict":"reject_all"}'}]}}]}
+        def _fake_post(url, **kw):
+            seen_post.append((url, kw))
+            return _OkResp()
+        with patch.object(reranker.requests, "post", side_effect=_fake_post):
+            reranker._call_ollama("http://127.0.0.1:11434", "m", "p")
+            reranker._call_openai_compatible("https://api.openai.com/v1", "gpt-4o-mini", "p", api_key="sk")
+            _, am = reranker._call_anthropic("ant-k", "claude", "p")
+            _, gm = reranker._call_gemini("gem-k", "gemini", "p")
+        self.assertEqual(len(seen_post), 4)
+        for url, kw in seen_post:
+            self.assertIs(kw.get("allow_redirects"), False, url)
+        self.assertEqual(seen_post[0][1]["json"]["messages"][0]["role"], "system")
+        self.assertEqual(seen_post[1][1]["json"]["messages"][0]["role"], "system")
+        self.assertIn("system", seen_post[2][1]["json"])
+        self.assertIn("systemInstruction", seen_post[3][1]["json"])
+        self.assertTrue(am.get("cloud_data_sent"))
+        self.assertTrue(gm.get("cloud_data_sent"))
+
+        # 3. discovery sync_creator_performance updates clips_posted from row["clips"]
+        db = {"creators": {"alice": {"creator": "Alice", "clips_posted": 0}}, "games": {}}
+        discovery.sync_creator_performance(db, {"top_creators_ranked": [{"creator": "Alice", "clips": 7, "avg_yt_views": 100}]}, [])
+        self.assertEqual(db["creators"]["alice"]["clips_posted"], 7)
+
+        # 4. Dashboard optional token auth blocks missing/wrong token and allows match
+        sent = []
+        with patch.dict(os.environ, {"CLIPFORGE_DASHBOARD_TOKEN": "topsecret"}):
+            h_bad = SimpleNamespace(headers={}, path="/api/state", _send_json=lambda c, p: sent.append(c))
+            h_ok = SimpleNamespace(headers={"X-ClipForge-Auth": "topsecret"}, path="/api/state", _send_json=lambda c, p: sent.append(c))
+            self.assertFalse(dashboard.DashboardHandler._require_dashboard_auth(h_bad))
+            self.assertTrue(dashboard.DashboardHandler._require_dashboard_auth(h_ok))
+        self.assertEqual(sent, [401])
+
+        # 5. .gitignore matches .dockerignore secret patterns
+        gi = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        for pat in (".env.*", "!.env.example", "*.pem", "*.key"):
+            self.assertIn(pat, gi)
+
+        # 6. clipforge cmd_render maps --voiceover-audio, --crop-profiles-file, --fonts-dir and --flag=value
+        mapped_cmd = []
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            (td / "assets").mkdir()
+            (td / "clips").mkdir()
+            vo = td / "assets" / "v.wav"
+            vo.write_bytes(b"RIFF")
+            cp = td / "assets" / "cp.json"
+            cp.write_text("{}", encoding="utf-8")
+            with patch.object(clipforge, "BASE_DIR", td), \
+                 patch.object(clipforge, "_resolve_worker", return_value=("docker", "clipforge-worker")), \
+                 patch.object(clipforge.subprocess, "run", side_effect=lambda cmd, **kw: (mapped_cmd.append(cmd), SimpleNamespace(returncode=0))[1]):
+                rc = clipforge.cmd_render([
+                    "--src=assets/s.mp4", f"--voiceover-audio={vo}", "--crop-profiles-file", str(cp),
+                    "--hook1", "H", "--out", "clips/o.mp4",
+                ])
+        self.assertEqual(rc, 0)
+        flat = " ".join(str(x) for x in mapped_cmd[0])
+        self.assertIn("/app/assets/v.wav", flat)
+        self.assertIn("/app/assets/cp.json", flat)
+        self.assertIn("/app/assets/s.mp4", flat)
+
+        # 7. Netlify staging skips symlinks and streams from temp file (not BytesIO)
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            ps = td / "privacy_site"
+            ps.mkdir()
+            (ps / "index.html").write_text("ok", encoding="utf-8")
+            posted_data_types = []
+            class _NR:
+                status_code = 200
+                def raise_for_status(self): pass
+                def json(self): return {"id": "d_s1", "state": "ready", "deploy_ssl_url": "https://d.netlify.app"}
+            def _np(url, **kw):
+                posted_data_types.append(type(kw.get("data")).__name__)
+                return _NR()
+            cfg = {"netlify_token": "t", "netlify_site_id": "s", "netlify_base_url": "https://s.netlify.app"}
+            with patch.object(autopost, "BASE_DIR", td), \
+                 patch.object(autopost.requests, "post", side_effect=_np), \
+                 patch.object(autopost.requests, "get", return_value=_NR()):
+                did, url = autopost._deploy_netlify_zip(cfg, None, draft=True)
+            self.assertEqual(did, "d_s1")
+            self.assertNotIn("bytes", posted_data_types)
+
+        # 8. privacy_site/privacy.html lists all 7 IG scopes and Twitch discovery
+        ph = (ROOT / "privacy_site" / "privacy.html").read_text(encoding="utf-8")
+        for sc in ("instagram_content_publish", "instagram_basic", "instagram_manage_insights", "pages_show_list", "instagram_manage_comments", "business_management", "pages_read_engagement", "Twitch Helix"):
+            self.assertIn(sc, ph)
 
 
 if __name__ == "__main__":
