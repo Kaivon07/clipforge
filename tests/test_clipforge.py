@@ -2867,12 +2867,12 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn('"max_tokens": 1500', rer_src)
 
         # 4. Vision QA fails closed when privacy strips images
-        with tempfile.NamedTemporaryFile(suffix=".jpg") as tf:
-            tf.write(b"\xff\xd8\xff")
-            tf.flush()
+        with tempfile.TemporaryDirectory() as td_img:
+            jpg_p = Path(td_img) / "frame.jpg"
+            jpg_p.write_bytes(b"\xff\xd8\xff")
             with patch.dict(os.environ, {"CLIPFORGE_VISION_MODEL": "test-vis"}), \
                  patch.object(reranker, "_call_llm_json", return_value=({"qa_pass": True, "issue": "none"}, {"enabled": True, "images_stripped_by_privacy": True})):
-                vqa = reranker.check_rendered_keyframes_vision([tf.name])
+                vqa = reranker.check_rendered_keyframes_vision([str(jpg_p)])
             self.assertFalse(vqa["qa_pass"])
             self.assertIn("stripped", vqa["issue"].lower())
 
