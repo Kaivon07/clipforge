@@ -9,9 +9,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pinned Deno JS runtime required by modern yt-dlp for YouTube extraction
+# Install pinned Deno JS runtime with SHA-256 verification (no curl | sh)
 ARG DENO_VERSION=v2.1.4
-RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s "${DENO_VERSION}" \
+RUN arch="$(uname -m)" && case "$arch" in \
+        x86_64)  deno_arch="x86_64-unknown-linux-gnu";  deno_sha="54a81939cccb2af114c4d0a68a554cf4a04b1f08728e70f663f83781de19d785" ;; \
+        aarch64|arm64) deno_arch="aarch64-unknown-linux-gnu"; deno_sha="93ad8efe6f60da8566652dfd39cf2a23cb0e35d8c6d6faac7392a917d2b50039" ;; \
+        *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/denoland/deno/releases/download/${DENO_VERSION}/deno-${deno_arch}.zip" -o /tmp/deno.zip \
+    && echo "${deno_sha}  /tmp/deno.zip" | sha256sum -c - \
+    && unzip -o /tmp/deno.zip -d /usr/local/bin \
+    && chmod 0755 /usr/local/bin/deno \
+    && rm -f /tmp/deno.zip \
     && /usr/local/bin/deno --version
 
 # Install open-source Poppins ExtraBold for crisp Shorts/Reels captions (falls back cleanly to DejaVu Sans if offline)
@@ -23,7 +32,8 @@ RUN mkdir -p /app/fonts \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt "opencv-python-headless>=4.8,<5"
+COPY requirements.lock.txt /app/requirements.lock.txt
+RUN pip install --no-cache-dir -r /app/requirements.lock.txt "opencv-python-headless>=4.8,<5"
 
 COPY render_clip.py /app/render_clip.py
 COPY smart_reframe.py /app/smart_reframe.py

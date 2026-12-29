@@ -2934,6 +2934,46 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("command -v yt-dlp", pip_src)
         self.assertIn("min(0.4, span * 0.05)", pip_src)
 
+    def test_dec29_ssrf_allowlist_redirects_lockfile_and_context_card(self) -> None:
+        # 1. Host allowlist + backslash + userinfo bypass blocked
+        for bad in (
+            "https://youtube.com\\@127.0.0.1/watch",
+            "https://user:pass@www.youtube.com/watch?v=abc",
+            "https://evil.example.com/video.mp4",
+            "https://93.184.216.34/video.mp4",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                scout_trends.validate_media_url(bad)
+
+        # 2. Redirect to private IP or untrusted host blocked before yt-dlp
+        class _Resp:
+            status_code = 302
+            headers = {"Location": "http://127.0.0.1/secret"}
+        with patch.object(scout_trends.requests, "head", return_value=_Resp()), \
+             patch.object(scout_trends.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]):
+            with self.assertRaises(ValueError):
+                scout_trends.resolve_and_verify_media_redirects("https://youtu.be/abc123def45")
+
+        # 3. Dockerfile uses SHA256-verified Deno zip (no curl | sh) and requirements.lock.txt
+        df = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertNotIn("install.sh", df)
+        self.assertIn("sha256sum -c", df)
+        self.assertIn("requirements.lock.txt", df)
+        self.assertTrue((ROOT / "requirements.lock.txt").is_file())
+
+        # 4. render_clip write_ass renders ContextCard cleanly (cleaned of ASS braces & \N)
+        with tempfile.TemporaryDirectory() as td:
+            ass_p = Path(td) / "t.ass"
+            render_clip.write_ass(
+                ass_p, "HOOK", "", "", 12.0, [], "blur_card",
+                context_card="WHY THIS MATTERS\\N{BAD}",
+            )
+            txt = ass_p.read_text(encoding="utf-8")
+            self.assertIn("Style: ContextCard,", txt)
+            self.assertIn("WHY THIS MATTERS BAD", txt)
+            self.assertNotIn("{BAD}", txt)
+        self.assertIn("--voiceover-audio", (ROOT / "render_clip.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -820,6 +820,8 @@ def run_pipeline(
     sec_e = int(clip_start) + int(round(clip_dur)) + 10
 
     video_url = scout_trends.validate_media_url(video_url)
+    if "youtube.com/watch" not in video_url and hasattr(scout_trends, "resolve_and_verify_media_redirects"):
+        video_url = scout_trends.resolve_and_verify_media_redirects(video_url)
     cached_sub_raw = str(ms.get("cached_sub_path") or "").strip()
     cached_sub = Path(cached_sub_raw) if cached_sub_raw else None
     if (cached_sub is None or not cached_sub.is_file()) and hasattr(scout_trends, "_sub_cache_path"):

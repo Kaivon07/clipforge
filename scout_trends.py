@@ -61,12 +61,21 @@ def _check_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, host
             raise ValueError(f"Private/local IP media host blocked: {host!r}")
 
 
+_ALLOWED_MEDIA_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
+    "twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv",
+    "instagram.com", "www.instagram.com",
+}
+
+
 def validate_media_url(url: str) -> str:
-    """Restrict media/feed URLs passed to yt-dlp to public http(s) hosts and reject SSRF/option strings."""
+    """Restrict media/feed URLs passed to yt-dlp to public https/http official hosts and reject SSRF/redirect/option tricks."""
     s = str(url or "").strip()
-    if not s or s.startswith("-") or any(ord(ch) < 32 for ch in s):
+    if not s or s.startswith("-") or "\\" in s or any(ord(ch) < 32 for ch in s):
         raise ValueError(f"Invalid media URL: {s!r}")
     p = urlparse(s)
+    if p.username is not None or p.password is not None or "@" in (p.netloc or ""):
+        raise ValueError(f"URL userinfo/authority confusion blocked: {s!r}")
     host = (p.hostname or "").strip().rstrip(".").lower()
     if p.scheme.lower() not in ("http", "https") or not host:
         raise ValueError(f"Only http/https media URLs are allowed (got {s!r})")
@@ -87,7 +96,15 @@ def validate_media_url(url: str) -> str:
             ip_obj = None
     if ip_obj is not None:
         _check_public_ip(ip_obj, host)
+        if os.getenv("CLIPFORGE_ALLOW_ANY_MEDIA_HOST", "").strip().lower() not in ("1", "true", "yes"):
+            raise ValueError(f"Raw IP media host blocked (set CLIPFORGE_ALLOW_ANY_MEDIA_HOST=1 to override): {host!r}")
         return s
+    allow_any = os.getenv("CLIPFORGE_ALLOW_ANY_MEDIA_HOST", "").strip().lower() in ("1", "true", "yes")
+    if not allow_any and host not in _ALLOWED_MEDIA_HOSTS:
+        raise ValueError(
+            f"Media host {host!r} is not in the official allowlist "
+            f"(YouTube/Twitch/Instagram; set CLIPFORGE_ALLOW_ANY_MEDIA_HOST=1 to override)"
+        )
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -108,6 +125,26 @@ def validate_media_url(url: str) -> str:
     if checked == 0:
         raise ValueError(f"Media host resolved to no valid addresses: {host!r}")
     return s
+
+
+def resolve_and_verify_media_redirects(url: str, max_hops: int = 4) -> str:
+    """Follow HTTP redirects manually and validate every hop with validate_media_url before passing to yt-dlp."""
+    from urllib.parse import urljoin
+
+    cur = validate_media_url(url)
+    for _ in range(max_hops):
+        try:
+            resp = requests.head(cur, allow_redirects=False, timeout=8)
+        except requests.RequestException:
+            return cur
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return cur
+        loc = (resp.headers.get("Location") or "").strip()
+        if not loc:
+            return cur
+        nxt = urljoin(cur, loc)
+        cur = validate_media_url(nxt)
+    raise ValueError(f"Too many redirects while validating media URL: {url!r}")
 
 
 def load_preset(preset_arg: str = "") -> dict:

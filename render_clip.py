@@ -424,11 +424,13 @@ def write_ass(
     hook_font: str = "Poppins",
     cap_font: str = "Poppins",
     platform_preset: str = "universal",
+    context_card: str = "",
 ) -> None:
     ev = []
     h1 = clean_subtitle_text(hook1)
     h2 = clean_subtitle_text(hook2)
     bottom = clean_subtitle_text(cta)
+    ctx_txt = clean_subtitle_text(context_card)[:110]
 
     hook_y = 220 if mode == "blur_card" else 170
     if h1 and h2 and h1.lower() != h2.lower():
@@ -451,6 +453,10 @@ def write_ass(
         en = ass_time(dur)
         ev.append(f"Dialogue: 2,{st},{en},SubHint,,0,0,0,,{{\\an5\\pos(540,1610)}}{bottom}")
 
+    if ctx_txt:
+        ctx_y = 330 if mode == "blur_card" else 270
+        ev.append(f"Dialogue: 2,0:00:00.00,{ass_time(min(dur, 4.2))},ContextCard,,0,0,0,,{{\\an5\\pos(540,{ctx_y})\\fad(120,240)}}{ctx_txt}")
+
     safe_hook_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(hook_font or "")).strip()[:48] or "Poppins"
     safe_cap_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(cap_font or "")).strip()[:48] or "Poppins"
     header = f"""[Script Info]
@@ -462,6 +468,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: HookText,{safe_hook_font},54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,3,5,40,40,0,1
+Style: ContextCard,{safe_cap_font},34,&H0000EAFF,&H000000FF,&H00121212,&HB0121212,1,0,0,0,100,100,0,0,3,12,0,5,70,70,0,1
 Style: WordCap,{safe_cap_font},64,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,1,0,0,0,100,100,0,0,1,7,3,5,40,40,0,1
 Style: SubHint,{safe_hook_font},38,&H00E8E8E8,&H000000FF,&H00000000,&H90000000,1,0,0,0,100,100,0,0,1,4,2,5,40,40,0,1
 
@@ -547,6 +554,8 @@ def main() -> None:
     ap.add_argument("--hook1", required=True, help="Pure ASCII 0-1.7s hook headline")
     ap.add_argument("--hook2", default="", help="Optional second beat 1.7-3.6s hook headline")
     ap.add_argument("--cta", default="", help="Optional closing prompt (leave empty to avoid static CTA bars)")
+    ap.add_argument("--context-card", default="", help="Optional 1-line commentary/context badge shown during the opening ~4.2s")
+    ap.add_argument("--voiceover-audio", default="", help="Optional local WAV/MP3 AI voiceover mixed at 0s (ducks source audio while playing)")
     ap.add_argument("--subs-json", default="", help="Optional YouTube .en.json3 path for dynamic spoken captions")
     ap.add_argument("--subs-offset", type=float, default=0.0, help="Original start second if trimmed with --download-sections")
     ap.add_argument("--fonts-dir", default=os.getenv("CLIPFORGE_FONTS_DIR", ""), help="Directory containing fonts")
@@ -628,19 +637,42 @@ def main() -> None:
             hook_font=args.hook_font,
             cap_font=args.cap_font,
             platform_preset=args.platform_preset,
+            context_card=args.context_card,
         )
 
         esc_ass = _escape_ffmpeg_filter_path(ass)
         ass_expr = f"ass={esc_ass}:fontsdir={_escape_ffmpeg_filter_path(fonts_dir)}" if fonts_dir else f"ass={esc_ass}"
+        vo_path = Path(args.voiceover_audio) if (args.voiceover_audio or "").strip() else None
+        use_vo = bool(vo_path and vo_path.is_file())
+        if vo_path and not vo_path.is_file():
+            raise FileNotFoundError(f"--voiceover-audio not found: {vo_path}")
         trim_pre, v_lbl, a_lbl = build_trim_preamble(keep_segments, target_fps, has_audio=source_has_audio)
         fade_out_st = max(0.1, final_dur - 0.22)
-        audio_tail = (
-            f"{a_lbl}aresample=async=1:first_pts=0,"
-            f"afade=t=in:st=0:d=0.05,afade=t=out:st={fade_out_st:.3f}:d=0.22,"
-            f"dynaudnorm=f=150:g=15[a]"
-            if source_has_audio
-            else f"{a_lbl}aresample=async=1:first_pts=0[a]"
-        )
+        if use_vo:
+            vo_dur = 4.5
+            try:
+                vo_probe = json.loads(subprocess.check_output([
+                    "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(vo_path),
+                ], text=True, timeout=15))
+                vo_dur = max(0.5, min(final_dur, float((vo_probe.get("format") or {}).get("duration") or 4.5)))
+            except Exception:
+                pass
+            audio_tail = (
+                f"{a_lbl}aresample=async=1:first_pts=0,"
+                f"volume=0.28:enable='lte(t,{vo_dur:.2f})',"
+                f"afade=t=in:st=0:d=0.05,afade=t=out:st={fade_out_st:.3f}:d=0.22,"
+                f"dynaudnorm=f=150:g=15[bed];"
+                f"[1:a]aresample=async=1:first_pts=0,volume=1.25[voa];"
+                f"[bed][voa]amix=inputs=2:duration=first:normalize=0[a]"
+            )
+        else:
+            audio_tail = (
+                f"{a_lbl}aresample=async=1:first_pts=0,"
+                f"afade=t=in:st=0:d=0.05,afade=t=out:st={fade_out_st:.3f}:d=0.22,"
+                f"dynaudnorm=f=150:g=15[a]"
+                if source_has_audio
+                else f"{a_lbl}aresample=async=1:first_pts=0[a]"
+            )
         if args.mode == "blur_card":
             fg_h = 1140
             crop_pre = f"{args.crop}," if explicit_crop else ""
@@ -692,8 +724,9 @@ def main() -> None:
 
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        ff_inputs = ["-i", str(src_path)] + (["-i", str(vo_path)] if use_vo else [])
         run([
-            "ffmpeg", "-y", "-i", str(src_path),
+            "ffmpeg", "-y", *ff_inputs,
             "-filter_complex", fc,
             "-map", "[v]", "-map", "[a]",
             "-fps_mode", "cfr", "-r", str(target_fps),
