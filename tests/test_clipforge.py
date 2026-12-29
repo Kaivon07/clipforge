@@ -3362,6 +3362,62 @@ class ClipForgeTests(unittest.TestCase):
             for (_, en1), (st2, _) in zip(spans, spans[1:]):
                 self.assertLessEqual(en1, st2)
 
+    def test_pipeline_forwards_context_card_and_host_tts_in_docker_mode(self):
+        import pipeline
+        import tts
+
+        seen_cmds = []
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            (td / "assets").mkdir()
+            (td / "clips").mkdir()
+            def _fake_sub(cmd, **kw):
+                seen_cmds.append(cmd)
+                if "python3" in cmd and "-c" in cmd:
+                    return type("P", (), {"returncode": 0, "stdout": json.dumps({"mp4s": ["/tmp/clipforge_assets/src_c_1.mp4"], "subs": []})})()
+                if "CLIPFORGE_FFMPEG_THREADS=" in " ".join(str(x) for x in cmd):
+                    return type("P", (), {"returncode": 0, "stdout": json.dumps({"out": "/tmp/o.mp4", "verify_frames": [], "media_qa": {"ok": True}})})()
+                return type("P", (), {"returncode": 0, "stdout": ""})()
+            def _fake_tts(text, out_wav, voice=""):
+                p = Path(out_wav)
+                p.write_bytes(b"RIFFfake")
+                return p
+            fake_ms = {"channel": "Chris", "channel_id": "UC1", "title": "Ep", "signals_available": ["heatmap"], "fused_highlights": [{"start_sec": 30, "end_sec": 50, "duration_sec": 20, "score": 88, "snippet": "good"}]}
+            fake_rr = {"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": fake_ms["fused_highlights"][0], "appeal_score": 82, "retention_score": 80, "sharing_score": 78, "suggested_hook1": "HOOK", "suggested_title": "Title"}
+            with patch.object(pipeline, "BASE_DIR", td), \
+                 patch.object(scout_trends, "load_preset", return_value={"niche": "podcast", "official_channels": []}), \
+                 patch.object(scout_trends, "validate_media_url", side_effect=lambda u: u), \
+                 patch.object(scout_trends, "resolve_and_verify_media_redirects", side_effect=lambda u: u), \
+                 patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
+                 patch.object(scout_trends, "fetch_own_performance_feedback", return_value={}), \
+                 patch.object(discovery, "run_discovery_cycle", return_value={}), \
+                 patch.object(discovery, "load_creator_db", return_value={"creators": {}}), \
+                 patch.object(scout_trends, "find_multi_signal_highlights", return_value=fake_ms), \
+                 patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
+                 patch.object(pipeline, "_should_use_worker", return_value=(True, "clipforge-worker")), \
+                 patch.object(reranker, "rerank_highlights", return_value=fake_rr), \
+                 patch.object(reranker, "check_rendered_keyframes_vision", return_value={"checked": False}), \
+                 patch.object(tts, "synthesize_voiceover", side_effect=_fake_tts) as mock_tts, \
+                 patch.object(pipeline.subprocess, "run", side_effect=_fake_sub):
+                res = pipeline.run_pipeline(
+                    video_url="https://www.youtube.com/watch?v=abc12345678",
+                    allow_unverified=True,
+                    execute_render=True,
+                    probe_multimodal=False,
+                    context_card="WHY IT MATTERS",
+                    voiceover_text="Watch this moment.",
+                    voice="af_heart",
+                )
+            self.assertTrue(res["ok"])
+            mock_tts.assert_called_once()
+            render_cmds = [c for c in seen_cmds if "CLIPFORGE_FFMPEG_THREADS=" in " ".join(str(x) for x in c)]
+            self.assertEqual(len(render_cmds), 1)
+            self.assertIn("--context-card", render_cmds[0])
+            self.assertIn("WHY IT MATTERS", render_cmds[0])
+            self.assertIn("--voiceover-audio", render_cmds[0])
+            self.assertTrue(any(c[:2] == ["docker", "cp"] and "vo_" in str(c[2]) for c in seen_cmds))
+            self.assertEqual(list((td / "assets").glob("vo_*.wav")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

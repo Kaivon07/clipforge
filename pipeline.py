@@ -404,6 +404,10 @@ def run_pipeline(
     skip_rerank: bool = False,
     rerank_decision: str | dict | None = None,
     probe_multimodal: bool | None = None,
+    context_card: str = "",
+    voiceover_text: str = "",
+    voiceover_audio: str = "",
+    voice: str = "",
 ) -> dict:
     import discovery
     import highlights
@@ -1054,6 +1058,23 @@ def run_pipeline(
             render_cmd.append("--trim-dead-air")
         if worker_subs_json:
             render_cmd.extend(["--subs-json", worker_subs_json, "--subs-offset", str(subs_offset_val)])
+        if context_card.strip():
+            render_cmd.extend(["--context-card", context_card.strip()])
+        host_vo_tmp: Path | None = None
+        try:
+            src_vo = Path(voiceover_audio.strip()) if voiceover_audio.strip() else None
+            if src_vo is None and voiceover_text.strip():
+                import tts as _tts
+                host_vo_tmp = (BASE_DIR / "assets" / f"vo_{slug}_{stamp}.wav")
+                host_vo_tmp.parent.mkdir(parents=True, exist_ok=True)
+                src_vo = _tts.synthesize_voiceover(voiceover_text, host_vo_tmp, voice=voice.strip())
+            if src_vo is not None and src_vo.is_file():
+                c_vo = f"{worker_assets_dir}/vo_{slug}_{stamp}{src_vo.suffix.lower() or '.wav'}"
+                subprocess.run(["docker", "cp", str(src_vo), f"{worker_container}:{c_vo}"], check=True, timeout=30)
+                render_cmd.extend(["--voiceover-audio", c_vo])
+        finally:
+            if host_vo_tmp is not None:
+                host_vo_tmp.unlink(missing_ok=True)
         proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=max(120, min(1800, int(os.getenv("CLIPFORGE_RENDER_TIMEOUT", "600") or "600"))))
         plan["render_result"] = json.loads(proc.stdout or "{}")
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -1091,6 +1112,14 @@ def run_pipeline(
             render_cmd.append("--trim-dead-air")
         if subs_json.exists():
             render_cmd.extend(["--subs-json", str(subs_json), "--subs-offset", str(subs_offset_val)])
+        if context_card.strip():
+            render_cmd.extend(["--context-card", context_card.strip()])
+        if voiceover_audio.strip():
+            render_cmd.extend(["--voiceover-audio", voiceover_audio.strip()])
+        elif voiceover_text.strip():
+            render_cmd.extend(["--voiceover-text", voiceover_text.strip()])
+            if voice.strip():
+                render_cmd.extend(["--voice", voice.strip()])
 
         proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=max(120, min(1800, int(os.getenv("CLIPFORGE_RENDER_TIMEOUT", "600") or "600"))))
         plan["render_result"] = json.loads(proc.stdout or "{}")
@@ -1260,6 +1289,10 @@ def main() -> int:
     ap.add_argument("--no-rerank", action="store_true", help="Skip semantic highlight reranking")
     ap.add_argument("--rerank-decision", default="", help="JSON string or path to host AI agent rerank decision")
     ap.add_argument("--probe-multimodal", action="store_true", help="Force sampling preview candidate frames/audio even in plan-only mode")
+    ap.add_argument("--context-card", default="", help="Optional 1-line context/commentary badge shown during opening ~4.2s")
+    ap.add_argument("--voiceover-text", default="", help="Optional short commentary synthesized locally via Kokoro-82M FP32")
+    ap.add_argument("--voiceover-audio", default="", help="Optional local WAV/MP3 voiceover mixed at 0s (ducks source audio)")
+    ap.add_argument("--voice", default="", help="Optional Kokoro voice ID (default: af_heart)")
     ap.add_argument("--summary", action="store_true", help="Print concise high-signal summary (preserves errors & agent handoff)")
     ap.add_argument("--compact", action="store_true", help="Emit minified single-line JSON output")
     args = ap.parse_args()
@@ -1281,6 +1314,10 @@ def main() -> int:
         skip_rerank=args.no_rerank,
         rerank_decision=args.rerank_decision or None,
         probe_multimodal=True if args.probe_multimodal else None,
+        context_card=args.context_card,
+        voiceover_text=args.voiceover_text,
+        voiceover_audio=args.voiceover_audio,
+        voice=args.voice,
     )
     print(_format_pipeline_output(res, summary=args.summary, compact=args.compact))
     return 0 if res.get("ok") else 1
