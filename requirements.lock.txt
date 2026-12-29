@@ -7,5 +7,6 @@ httplib2==0.32.1
 oauthlib==4.0.1
 requests==2.34.2
 python-dotenv==1.2.4
-yt-dlp[default]==2026.11.23
+yt-dlp[default]==2026.10.21; python_version < "3.11"
+yt-dlp[default]==2026.11.23; python_version >= "3.11"
 kokoro-onnx==0.7.0
