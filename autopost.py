@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -398,12 +399,6 @@ def upload_youtube(
         raise
 
     vid = response["id"]
-    pending_records.pop(upload_key, None)
-    try:
-        _atomic_write_json(pending_path, pending_records)
-    except Exception:
-        pass
-
     actual_privacy = response.get("status", {}).get("privacyStatus", cfg["yt_privacy"])
     out = {"video_id": vid, "privacy": actual_privacy, "url": f"https://www.youtube.com/shorts/{vid}"}
     if actual_privacy != cfg["yt_privacy"]:
@@ -411,6 +406,11 @@ def upload_youtube(
         print(f"[YouTube] WARNING: {out['privacy_mismatch']}")
     if on_uploaded is not None:
         on_uploaded(out)
+    pending_records.pop(upload_key, None)
+    try:
+        _atomic_write_json(pending_path, pending_records)
+    except Exception:
+        pass
     if thumbnail_path is not None and thumbnail_path.is_file() and _parse_bool_flag(os.getenv("CLIPFORGE_UPLOAD_THUMBNAIL", "true"), default=True):
         mime = "image/png" if thumbnail_path.suffix.lower() == ".png" else "image/jpeg"
         try:
@@ -451,6 +451,8 @@ def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool =
     )
     resp.raise_for_status()
     deploy_id = resp.json()["id"]
+    if draft:
+        _record_failed_cleanup(deploy_id)
     try:
         for _ in range(30):
             st = requests.get(
@@ -503,6 +505,23 @@ def _record_failed_cleanup(deploy_id: str) -> None:
         _atomic_write_json(p, items)
 
 
+def _clear_failed_cleanup(deploy_id: str) -> None:
+    p = BASE_DIR / "failed_netlify_cleanups.json"
+    if not p.exists():
+        return
+    try:
+        items = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(items, list) or deploy_id not in items:
+        return
+    remaining = [d for d in items if d != deploy_id]
+    if remaining:
+        _atomic_write_json(p, remaining)
+    else:
+        p.unlink(missing_ok=True)
+
+
 def cleanup_netlify_media(cfg: dict, deploy_id: str | None = None) -> bool:
     """Delete temporary draft preview deploy via API (0 credits used, records any failed deletion for retry)."""
     if not deploy_id:
@@ -514,6 +533,7 @@ def cleanup_netlify_media(cfg: dict, deploy_id: str | None = None) -> bool:
             timeout=20,
         )
         if r.ok or r.status_code in (204, 404):
+            _clear_failed_cleanup(deploy_id)
             print(f"[Netlify] Deleted temporary draft preview deploy {deploy_id} (0 credits used).")
             return True
         print(f"[Netlify] Warning: draft deploy cleanup returned HTTP {r.status_code}")
@@ -594,7 +614,27 @@ def _platform_upload_succeeded(results: object, platform: str) -> bool:
     return bool(str(val.get(req_key) or "").strip())
 
 
-def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_comment: str | None = None) -> dict:
+def _validate_public_video_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw or "\\" in raw:
+        raise ValueError("Invalid --public-video-url")
+    p = urllib.parse.urlparse(raw)
+    if p.scheme.lower() != "https" or not p.hostname or p.username or p.password:
+        raise ValueError("--public-video-url must be a plain https:// URL with no credentials")
+    host = p.hostname.lower().strip("[]")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("--public-video-url must not point to localhost")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_reserved:
+            raise ValueError(f"--public-video-url must not target private/local IP {ip}")
+    except ValueError as exc:
+        if "private/local IP" in str(exc):
+            raise
+    return raw
+
+
+def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_comment: str | None = None, on_published=None) -> dict:
     maybe_exchange_meta_long_lived_token(cfg)
     if not (cfg["ig_user_id"] and cfg["ig_token"]):
         raise RuntimeError("Missing IG_USER_ID or IG_ACCESS_TOKEN in .env")
@@ -693,6 +733,8 @@ def upload_instagram_reel(cfg: dict, public_video_url: str, caption: str, first_
             )
         ) from exc
 
+    if on_published is not None:
+        on_published({"media_id": media_id, "permalink": None, "comment_id": None})
     pending_records.pop(str(container_id), None)
     try:
         _atomic_write_json(pending_path, pending_records)
@@ -1045,7 +1087,7 @@ def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True) -> di
             or os.getenv("CLIPFORGE_WORKER_CONTAINER", "").strip()
             or "clipforge-worker"
         )
-        asset_dir = os.getenv("CLIPFORGE_WORKER_ASSETS_DIR", "/app/uploads/clipforge_assets").strip()
+        asset_dir = os.getenv("CLIPFORGE_WORKER_ASSETS_DIR", "/tmp/clipforge_assets").strip()
         if asset_dir.startswith("/app/uploads/"):
             clean_py = (
                 "import pathlib, sys; d=pathlib.Path(sys.argv[1]); n=0\n"
@@ -1262,14 +1304,21 @@ def main() -> int:
             if "instagram" in run_platforms and not _platform_upload_succeeded(results, "instagram"):
                 staged_deploy_id = None
                 try:
-                    pub_url = args.public_video_url
+                    pub_url = _validate_public_video_url(args.public_video_url) if args.public_video_url else ""
                     if not pub_url:
                         staged_deploy_id, pub_url = stage_public_mp4_netlify(cfg, video_path)
+
+                    def _persist_ig(ig_partial: dict) -> None:
+                        results["instagram"] = ig_partial
+                        item["last_attempt_at"] = datetime.now().isoformat()
+                        _atomic_write_json(queue_path, items)
+
                     results["instagram"] = upload_instagram_reel(
                         cfg,
                         pub_url,
                         item["instagram_caption"],
                         item.get("instagram_first_comment"),
+                        on_published=_persist_ig,
                     )
                     print(f"[Instagram] Done: {results['instagram']}")
                     _atomic_write_json(queue_path, items)

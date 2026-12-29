@@ -3129,6 +3129,129 @@ class ClipForgeTests(unittest.TestCase):
             res = discovery.discover_twitch_rising_and_clips(Path(td), {"creators": {}}, limit_games=1)
         self.assertEqual(res["trending_clips"][0]["broadcaster_login"], "coolstream_login")
 
+    def test_dec29_audit_verified_fixes(self):
+        from types import SimpleNamespace
+        import pipeline
+        import tts
+
+        # 1. Worker asset cleanup path matches pipeline.py (/tmp/clipforge_assets)
+        self.assertIn('"/tmp/clipforge_assets"', (ROOT / "autopost.py").read_text(encoding="utf-8"))
+        # 2. .dockerignore excludes secrets and runtime state
+        di = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+        for pat in (".env", "secrets/", "queue.json", "post_history.json"):
+            self.assertIn(pat, di)
+
+        # 3. Twitch blocked-creator filter blocks by broadcaster_login / broadcaster_id
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "creators_db.json").write_text(json.dumps({
+                "creators": {"badlogin": {"permission_status": "blocked"}}
+            }), encoding="utf-8")
+            disc = {"twitch": {"trending_clips": [{
+                "clip_id": "c1", "broadcaster_id": "99", "broadcaster_login": "badlogin",
+                "creator": "DifferentDisplayName", "url": "https://clips.twitch.tv/c1",
+                "duration": 20.0, "view_count": 9999, "views_per_hour": 500.0,
+            }]}, "youtube": {"candidates": []}}
+            with patch.object(pipeline, "BASE_DIR", base):
+                picked = pipeline._pick_source_candidate(disc, {}, scout_trends, None, allow_unverified=True)
+            self.assertIsNone(picked)
+
+        # 4. Fallback copy uses neutral attribution unless channel_verified=True
+        with patch.object(reranker, "discover_local_models", return_value=[]):
+            c_unv = reranker.generate_post_copy(creator="Bob", niche="gaming", hook1="H", youtube_title="T", snippet="S", source_url="https://example.com", channel_verified=False)
+            c_ver = reranker.generate_post_copy(creator="Bob", niche="gaming", hook1="H", youtube_title="T", snippet="S", source_url="https://example.com", channel_verified=True)
+        self.assertNotIn("official channel", c_unv["youtube_description"].lower())
+        self.assertIn("Source: Bob", c_unv["youtube_description"])
+        self.assertIn("official channel", c_ver["youtube_description"].lower())
+
+        # 5. Do not forward OPENAI_API_KEY to custom non-OpenAI base URL
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-secret", "CLIPFORGE_LLM_API_KEY": "", "CLIPFORGE_LLM_PROVIDER": "openai"}, clear=False):
+            self.assertEqual(reranker._resolve_api_key("openai", "https://evil.example/v1"), "")
+            self.assertEqual(reranker._resolve_api_key("openai", "https://api.openai.com/v1"), "sk-secret")
+
+        # 6. auto_temp_dir cleaned on LLM failure in local_only mode
+        created_dirs = []
+        orig_mkdtemp = tempfile.mkdtemp
+        def _track_mkdtemp(*a, **kw):
+            d = orig_mkdtemp(*a, **kw)
+            created_dirs.append(Path(d))
+            return d
+        with tempfile.TemporaryDirectory() as td_m:
+            fake_media = Path(td_m) / "v.mp4"
+            fake_media.write_bytes(b"mp4")
+            with patch.dict(os.environ, {"CLIPFORGE_LLM_PRIVACY": "local_only"}), \
+                 patch.object(reranker.tempfile, "mkdtemp", side_effect=_track_mkdtemp), \
+                 patch.object(reranker, "sample_candidate_keyframes", return_value={0: []}), \
+                 patch.object(reranker, "_call_llm_json", side_effect=RuntimeError("boom")):
+                res = reranker.rerank_highlights(
+                    [{"start_sec": 0, "end_sec": 15, "duration_sec": 15, "snippet": "hi"}],
+                    media_path=fake_media,
+                )
+        self.assertTrue(res.get("needs_agent_rerank"))
+        self.assertTrue(created_dirs and not created_dirs[0].exists())
+
+        # 7. --public-video-url validation
+        self.assertEqual(autopost._validate_public_video_url("https://cdn.example.com/a.mp4"), "https://cdn.example.com/a.mp4")
+        for bad in ("http://cdn.example.com/a.mp4", "https://user:pass@cdn.example.com/a.mp4", "https://127.0.0.1/a.mp4", "https://10.0.0.1/a.mp4", "https://localhost/a.mp4"):
+            with self.assertRaises(ValueError):
+                autopost._validate_public_video_url(bad)
+
+        # 8. Netlify deploy ID journaled before polling and cleared on delete
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = {"netlify_token": "t", "netlify_site_id": "s", "netlify_base_url": "https://s.netlify.app"}
+            class _R:
+                def __init__(self, sc, body): self.status_code = sc; self.ok = sc < 400; self._b = body
+                def raise_for_status(self): pass
+                def json(self): return self._b
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost.requests, "post", return_value=_R(200, {"id": "dep_j1"})), \
+                 patch.object(autopost.requests, "get", side_effect=RuntimeError("crash mid poll")), \
+                 patch.object(autopost, "cleanup_netlify_media") as mock_cl:
+                with self.assertRaises(RuntimeError):
+                    autopost._deploy_netlify_zip(cfg, None, draft=True)
+                mock_cl.assert_called_once_with(cfg, "dep_j1")
+            self.assertIn("dep_j1", json.loads((base / "failed_netlify_cleanups.json").read_text(encoding="utf-8")))
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost.requests, "delete", return_value=_R(204, {})):
+                self.assertTrue(autopost.cleanup_netlify_media(cfg, "dep_j1"))
+            self.assertFalse((base / "failed_netlify_cleanups.json").exists())
+
+        # 9. upload_instagram_reel invokes on_published BEFORE clearing ig_pending_publishes.json
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = {"ig_user_id": "1", "ig_token": "tok", "ig_ver": "v27.0"}
+            seen_pending_during_cb = []
+            def _cb(payload):
+                p = base / "build" / "ig_pending_publishes.json"
+                seen_pending_during_cb.append((payload["media_id"], p.exists() and "c1" in json.loads(p.read_text(encoding="utf-8"))))
+            class _IgR:
+                def __init__(self, body): self.ok = True; self.status_code = 200; self.text = ""; self._b = body
+                def raise_for_status(self): pass
+                def json(self): return self._b
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost, "maybe_exchange_meta_long_lived_token"), \
+                 patch.object(autopost.requests, "post", side_effect=[_IgR({"id": "c1"}), _IgR({"id": "m1"})]), \
+                 patch.object(autopost.requests, "get", side_effect=[_IgR({"status_code": "FINISHED"}), _IgR({"permalink": "https://ig/p/1"})]):
+                out = autopost.upload_instagram_reel(cfg, "https://cdn.example.com/v.mp4", "cap", on_published=_cb)
+            self.assertEqual(seen_pending_during_cb, [("m1", True)])
+            self.assertEqual(out["media_id"], "m1")
+            self.assertEqual(json.loads((base / "build" / "ig_pending_publishes.json").read_text(encoding="utf-8")), {})
+
+        # 10. tts._download_verified rejects oversized Content-Length
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "big.onnx"
+            class _BigStream:
+                headers = {"Content-Length": str(tts.MAX_MODEL_BYTES + 1)}
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def raise_for_status(self): pass
+                def iter_content(self, chunk_size=1024): yield b"x"
+            with patch.object(tts.requests, "get", return_value=_BigStream()):
+                with self.assertRaises(ValueError):
+                    tts._download_verified("https://example.com/big.onnx", dest, "0" * 64)
+            self.assertFalse(dest.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

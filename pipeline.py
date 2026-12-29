@@ -106,8 +106,12 @@ def _pick_source_candidate(
         for cl in tw_clips:
             cr = (cl.get("creator") or "").strip()
             cr_low = cr.lower()
+            tw_login = str(cl.get("broadcaster_login") or "").strip().lower()
+            tw_bid = str(cl.get("broadcaster_id") or "").strip().lower()
             cl_url = str(cl.get("url") or "").strip()
             if not cl_url:
+                continue
+            if {cr_low, tw_login, tw_bid} & blocked_creators:
                 continue
             if pref and pref not in cr_low:
                 continue
@@ -1140,6 +1144,7 @@ def run_pipeline(
                 snippet=str(best.get("snippet") or ""),
                 source_url=video_url,
                 topic=str(plan.get("topic") or ""),
+                channel_verified=bool(plan.get("channel_verified")),
             )
             plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
             clip_end = round(float(clip_start) + float(clip_dur), 2)

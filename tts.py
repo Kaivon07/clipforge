@@ -23,6 +23,7 @@ KOKORO_VOICES_URL = f"https://github.com/thewh1teagle/kokoro-onnx/releases/downl
 KOKORO_VOICES_SHA256 = "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
 
 DEFAULT_VOICE = "af_heart"
+MAX_MODEL_BYTES = 500 * 1024 * 1024  # Guard against oversized/runaway downloads (Kokoro FP32 is ~310 MB)
 
 
 def _cache_dir(cache_dir: Path | str | None = None) -> Path:
@@ -48,8 +49,15 @@ def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:
     try:
         with os.fdopen(fd, "wb") as out_f, requests.get(url, stream=True, timeout=(15, 180)) as resp:
             resp.raise_for_status()
+            cl = str(resp.headers.get("Content-Length") or "").strip() if hasattr(resp, "headers") else ""
+            if cl.isdigit() and int(cl) > MAX_MODEL_BYTES:
+                raise ValueError(f"{dest.name} Content-Length {cl} exceeds limit {MAX_MODEL_BYTES}")
+            total = 0
             for chunk in resp.iter_content(chunk_size=1024 * 1024):
                 if chunk:
+                    total += len(chunk)
+                    if total > MAX_MODEL_BYTES:
+                        raise ValueError(f"{dest.name} exceeded max download size ({MAX_MODEL_BYTES} bytes)")
                     out_f.write(chunk)
                     h.update(chunk)
         digest = h.hexdigest()

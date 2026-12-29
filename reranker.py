@@ -404,7 +404,7 @@ def _call_agent_cli(prompt: str, preferred_cli: str = "") -> tuple[dict, dict]:
     return {}, {"enabled": False, "reason": "no responsive local agent CLI found"}
 
 
-def _resolve_api_key(provider: str) -> str:
+def _resolve_api_key(provider: str, base_url: str = "") -> str:
     direct = os.getenv("CLIPFORGE_LLM_API_KEY", "").strip()
     if direct:
         explicit_prov = os.getenv("CLIPFORGE_LLM_PROVIDER", "").strip().lower()
@@ -420,6 +420,9 @@ def _resolve_api_key(provider: str) -> str:
             if provider == "openai" and direct.startswith("sk-") and not direct.startswith("sk-ant-"):
                 return direct
     if provider == "openai":
+        host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+        if host and host != "api.openai.com":
+            return ""
         return os.getenv("OPENAI_API_KEY", "").strip()
     if provider == "anthropic":
         return os.getenv("ANTHROPIC_API_KEY", "").strip()
@@ -508,8 +511,8 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
             meta["images_stripped_by_privacy"] = True
         return parsed, meta
     if provider == "openai":
-        key = _resolve_api_key("openai")
         ep = base_url or "https://api.openai.com/v1"
+        key = _resolve_api_key("openai", base_url=ep)
         allowed, use_imgs, stripped = _apply_cloud_privacy(ep, images_b64)
         if not allowed:
             return {}, {"enabled": False, "needs_agent_rerank": True, "reason": "Blocked by CLIPFORGE_LLM_PRIVACY=local_only"}
@@ -1077,6 +1080,8 @@ def rerank_highlights(
         if isinstance(meta, dict):
             meta["has_visual_evidence"] = bool(encoded_images and not meta.get("images_stripped_by_privacy"))
     except Exception as exc:
+        if is_local_only and auto_temp_dir is not None:
+            shutil.rmtree(auto_temp_dir, ignore_errors=True)
         return {
             "reranked": False,
             "needs_agent_rerank": True,
@@ -1103,6 +1108,8 @@ def rerank_highlights(
         }
 
     if not parsed or not meta.get("enabled"):
+        if is_local_only and auto_temp_dir is not None:
+            shutil.rmtree(auto_temp_dir, ignore_errors=True)
         return {
             "reranked": False,
             "needs_agent_rerank": True,
@@ -1210,6 +1217,7 @@ def generate_post_copy(
     source_url: str,
     topic: str = "",
     model_override: str = "",
+    channel_verified: bool | None = None,
 ) -> dict:
     """
     Generate mechanical packaging copy (description, IG caption, first comment, tags)
@@ -1247,8 +1255,13 @@ def generate_post_copy(
             ("relatable", "Zero context needed — wait for the last 3 seconds.", f"Zero context needed for {safe_creator}: {safe_hook.title()}. {ig_fb_tag_str}"),
         )
     caption_style, cta_example, fallback_ig = _ig_styles[_style_idx]
+    source_line = (
+        f"Clip sourced from {safe_creator}'s official channel."
+        if channel_verified is True
+        else f"Source: {safe_creator}"
+    )
     fallback = {
-        "youtube_description": f"Clip sourced from {safe_creator}'s official channel.\n{source_url}\n#{niche_tag} #{creator_tag}",
+        "youtube_description": f"{source_line}\n{source_url}\n#{niche_tag} #{creator_tag}",
         "instagram_caption": fallback_ig,
         "instagram_first_comment": (f"What would you have done here? Credit: {safe_creator}" if allow_ig_fc else ""),
         "youtube_tags": fallback_tags[:8],
