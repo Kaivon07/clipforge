@@ -376,7 +376,7 @@ def extract_json3_words(json3_path: Path, clip_start: float, clip_dur: float, su
     raw_words.sort(key=lambda w: w["start"])
     for i, w in enumerate(raw_words):
         nxt = raw_words[i + 1]["start"] if i + 1 < len(raw_words) else min(clip_dur, w["start"] + 0.45)
-        w["end"] = max(w["start"] + 0.14, min(clip_dur, nxt, w["start"] + 0.75))
+        w["end"] = min(clip_dur, nxt, max(w["start"] + 0.14, min(clip_dur, w["start"] + 0.75)))
     return raw_words
 
 
@@ -385,6 +385,7 @@ def build_word_caption_events(words: list[dict], y_pos: int = 1480) -> list[str]
     events = []
     i = 0
     while i < len(words):
+        chunk_start = i
         chunk = [words[i]]
         for nxt_w in words[i + 1 : i + 3]:
             if float(nxt_w["start"]) - float(chunk[-1]["end"]) > 0.8:
@@ -397,6 +398,11 @@ def build_word_caption_events(words: list[dict], y_pos: int = 1480) -> list[str]
         for active_idx, active_word in enumerate(chunk):
             st_t = float(active_word["start"])
             en_t = min(float(active_word["end"]), st_t + 0.9)
+            g_idx = chunk_start + active_idx
+            if g_idx + 1 < len(words):
+                en_t = min(en_t, float(words[g_idx + 1]["start"]))
+            if en_t <= st_t:
+                continue
             st = ass_time(st_t)
             en = ass_time(en_t)
             if st == en:

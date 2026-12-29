@@ -3343,6 +3343,25 @@ class ClipForgeTests(unittest.TestCase):
         self.assertEqual(tied[0][2], tied[1][2])
         self.assertGreater(tied[0][2], tied[2][2])
 
+        # 9. Rapid/overlapping json3 word timestamps never produce overlapping ASS caption events
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "overlap.en.json3"
+            sub.write_text(json.dumps({"events": [
+                {"tStartMs": 1000, "dDurationMs": 800, "segs": [{"utf8": "CONSTANTINOPLE", "tOffsetMs": 0}, {"utf8": "BY", "tOffsetMs": 60}]},
+                {"tStartMs": 1100, "dDurationMs": 600, "segs": [{"utf8": "THE", "tOffsetMs": 0}, {"utf8": "TURKS", "tOffsetMs": 50}, {"utf8": "IN", "tOffsetMs": 200}]},
+            ]}), encoding="utf-8")
+            words = render_clip.extract_json3_words(sub, 0.0, 5.0)
+            for a, b in zip(words, words[1:]):
+                self.assertLessEqual(a["end"], b["start"])
+            evs = render_clip.build_word_caption_events(words, y_pos=1530)
+            def _parse_cs(ts):
+                h, m, s = ts.split(":")
+                return int(h) * 360000 + int(m) * 6000 + round(float(s) * 100)
+            spans = [(_parse_cs(e.split(",")[1]), _parse_cs(e.split(",")[2])) for e in evs]
+            self.assertTrue(spans)
+            for (_, en1), (st2, _) in zip(spans, spans[1:]):
+                self.assertLessEqual(en1, st2)
+
 
 if __name__ == "__main__":
     unittest.main()
