@@ -135,8 +135,8 @@ def resolve_and_verify_media_redirects(url: str, max_hops: int = 4) -> str:
     for _ in range(max_hops):
         try:
             resp = requests.head(cur, allow_redirects=False, timeout=8)
-        except requests.RequestException:
-            return cur
+        except requests.RequestException as exc:
+            raise ValueError(f"Could not verify media redirects for {cur!r}: {exc}") from exc
         if resp.status_code not in (301, 302, 303, 307, 308):
             return cur
         loc = (resp.headers.get("Location") or "").strip()

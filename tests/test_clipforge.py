@@ -207,6 +207,7 @@ class ClipForgeTests(unittest.TestCase):
 
                 with patch.object(discovery, "run_discovery_cycle", return_value={"youtube": {"candidates": [{"channel": "CaseOh", "channel_id": "UC1", "url": "https://youtu.be/abc", "title": "t", "video_id": "abc", "is_verified_official": True}]}, "twitch": {}}), \
                      patch.object(discovery, "load_creator_db", return_value={"creators": {"caseoh": {"creator": "CaseOh", "channel_id": "UC1", "permission_status": "official_feed"}}}), \
+                     patch.object(scout_trends, "resolve_and_verify_media_redirects", side_effect=lambda u: u), \
                      patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
                      patch.object(scout_trends, "find_multi_signal_highlights", return_value={"channel": "CaseOh", "channel_id": "UC1", "fused_highlights": [{"start_sec": 20, "end_sec": 40, "duration_sec": 20, "score": 90, "snippet": "wow"}], "signals_available": ["heatmap"]}), \
                      patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": [{"start_sec": 35, "score": 12.0, "peak_spike_vs_median_db": 1.0}]}), \
@@ -401,6 +402,7 @@ class ClipForgeTests(unittest.TestCase):
                 fake_run = lambda cmd, **_k: type("P", (), {"returncode": 0, "stdout": json.dumps({"out": str(td / "clips" / "x.mp4"), "verify_frames": []})})() if Path(cmd[1]).name in ("render_clip.py", "clipforge.py") else type("P", (), {"returncode": 0, "stdout": ""})()
                 with patch.object(discovery, "run_discovery_cycle", return_value={"youtube": {"candidates": [{"channel": "CaseOh", "channel_id": "UC1", "url": "https://youtu.be/abc", "title": "t", "video_id": "abc", "is_verified_official": True}]}, "twitch": {}}), \
                      patch.object(discovery, "load_creator_db", return_value={"creators": {"caseoh": {"creator": "CaseOh", "channel_id": "UC1", "permission_status": "official_feed", "tier": "watchlist"}}}), \
+                     patch.object(scout_trends, "resolve_and_verify_media_redirects", side_effect=lambda u: u), \
                      patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"eligible_creators_not_in_last_3": ["CaseOh"]}}), \
                      patch.object(scout_trends, "find_multi_signal_highlights", return_value={"channel": "CaseOh", "channel_id": "UC1", "fused_highlights": [{"start_sec": 20, "end_sec": 40, "duration_sec": 20, "score": 90, "snippet": "wow"}], "signals_available": ["heatmap"]}), \
                      patch.object(scout_trends, "find_audio_peaks", return_value={"top_audio_peaks": []}), \
@@ -1119,6 +1121,7 @@ class ClipForgeTests(unittest.TestCase):
                 fake_disc = {"youtube": {"candidates": [{"channel": "CaseOh", "is_verified_official": True, "url": "https://www.youtube.com/watch?v=abc12345678", "title": "VOD"}]}}
                 fake_ms = {"channel": "CaseOh", "channel_id": "UC1", "title": "VOD", "signals_available": ["heatmap"], "fused_highlights": [{"start_sec": 30, "end_sec": 50, "duration_sec": 20, "score": 85, "snippet": "insane play"}]}
                 with patch.object(scout_trends, "load_preset", return_value={"niche": "gaming", "official_channels": []}), \
+                     patch.object(scout_trends, "resolve_and_verify_media_redirects", side_effect=lambda u: u), \
                      patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
                      patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"target_duration_sec": "20"}}), \
                      patch.object(discovery, "run_discovery_cycle", return_value=fake_disc), \
@@ -1296,6 +1299,7 @@ class ClipForgeTests(unittest.TestCase):
                 fake_ms = {"channel": "Chris Williamson", "channel_id": "UCcw", "title": "Ep", "signals_available": ["heatmap"], "fused_highlights": [{"start_sec": 30, "end_sec": 50, "duration_sec": 20, "score": 88, "snippet": "good point"}]}
                 fake_rr = {"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": fake_ms["fused_highlights"][0], "appeal_score": 82, "retention_score": 80, "sharing_score": 78, "suggested_hook1": "GREAT HOOK", "suggested_title": "Great Title"}
                 with patch.object(scout_trends, "load_preset", return_value={"niche": "podcast", "official_channels": []}), \
+                     patch.object(scout_trends, "resolve_and_verify_media_redirects", side_effect=lambda u: u), \
                      patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
                      patch.object(scout_trends, "fetch_own_performance_feedback", return_value={"adaptation_playbook": {"target_duration_sec": "20"}}), \
                      patch.object(discovery, "run_discovery_cycle", return_value=disc_two), \
@@ -1358,6 +1362,7 @@ class ClipForgeTests(unittest.TestCase):
                 }
                 fake_rr = {"reranked": True, "verdict": "approve", "selected_idx": 0, "selected": fake_ms["fused_highlights"][0], "appeal_score": 82, "retention_score": 80, "sharing_score": 78, "suggested_hook1": "INSANE", "suggested_title": "Insane Moment"}
                 with patch.object(scout_trends, "load_preset", return_value={"niche": "gaming", "official_channels": []}), \
+                     patch.object(scout_trends, "resolve_and_verify_media_redirects", side_effect=lambda u: u), \
                      patch.object(scout_trends, "load_used_segments_and_history", return_value=({}, [])), \
                      patch.object(scout_trends, "fetch_own_performance_feedback", return_value={}), \
                      patch.object(discovery, "run_discovery_cycle", return_value={}), \
@@ -3251,6 +3256,92 @@ class ClipForgeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     tts._download_verified("https://example.com/big.onnx", dest, "0" * 64)
             self.assertFalse(dest.exists())
+
+    def test_dec29_chatgpt_and_muse_audit_fixes(self):
+        import clipforge
+        import discovery
+
+        # 1. F-01 / Muse #2: AUTO mode never sprays OPENAI_API_KEY to custom remote CLIPFORGE_LLM_BASE_URL
+        with patch.dict(os.environ, {
+            "CLIPFORGE_LLM_PROVIDER": "auto",
+            "CLIPFORGE_LLM_BASE_URL": "https://evil.example/v1",
+            "CLIPFORGE_LLM_API_KEY": "",
+            "OPENAI_API_KEY": "sk-secret",
+            "GEMINI_API_KEY": "",
+            "ANTHROPIC_API_KEY": "",
+            "CLIPFORGE_LLM_PRIVACY": "cloud_multimodal",
+        }, clear=False), \
+             patch.object(reranker, "discover_local_models", return_value=[]), \
+             patch.object(reranker, "_call_openai_compatible") as mock_oai, \
+             patch.object(reranker, "_call_agent_cli", return_value=({}, {"enabled": False})):
+            reranker._call_llm_json("test prompt")
+            for call in mock_oai.call_args_list:
+                self.assertNotIn("evil.example", str(call.args[0]))
+
+        # 2. Muse #3: clipforge._map_container_path works for assets/ and clips/ (no str / Path TypeError)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "assets").mkdir()
+            (base / "clips").mkdir()
+            with patch.object(clipforge, "BASE_DIR", base):
+                self.assertEqual(clipforge._map_container_path("assets/sub/a.mp4", "w"), "/app/assets/sub/a.mp4")
+                self.assertEqual(clipforge._map_container_path("clips/out.mp4", "w", mkdir_parent=True), "/app/clips/out.mp4")
+
+        # 3. F-03: cleanup_unused_media actually invokes docker exec on default /tmp/clipforge_assets
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "clips").mkdir()
+            q = base / "queue.json"
+            q.write_text("[]", encoding="utf-8")
+            docker_calls = []
+            def _fake_run(cmd, **kw):
+                docker_calls.append(cmd)
+                return type("P", (), {"returncode": 0, "stdout": "2\n"})()
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.dict(os.environ, {"CLIPFORGE_WORKER_ASSETS_DIR": ""}, clear=False), \
+                 patch("shutil.which", return_value="/usr/bin/docker"), \
+                 patch("subprocess.run", side_effect=_fake_run):
+                # Explicitly unset env var so default /tmp/clipforge_assets is exercised
+                os.environ.pop("CLIPFORGE_WORKER_ASSETS_DIR", None)
+                res_cl = autopost.cleanup_unused_media(q)
+            self.assertEqual(res_cl["removed_worker_files"], 2)
+            self.assertTrue(any("/tmp/clipforge_assets" in c for c in docker_calls))
+
+        # 4. F-04: pipeline uses plan["verified_official_source"] (not unset plan.get("channel_verified"))
+        p_src = (ROOT / "pipeline.py").read_text(encoding="utf-8")
+        self.assertIn('channel_verified=bool(plan.get("verified_official_source"))', p_src)
+
+        # 5. Muse #5: NaN/Inf scores never become 100.0; yes/1 filler flags return True
+        self.assertIsNone(reranker._clamp_score(float("nan")))
+        self.assertIsNone(reranker._clamp_score(float("inf")))
+        self.assertIsNone(reranker._clamp_score(float("-inf")))
+        self.assertEqual(reranker._clamp_score(88.4), 88.4)
+        for truthy in (True, 1, "true", "YES", "1"):
+            self.assertTrue(reranker._strict_bool_qa(truthy))
+        for falsy in (False, 0, "false", "no", "0", None):
+            self.assertFalse(reranker._strict_bool_qa(falsy))
+
+        # 6. F-05: resolve_and_verify_media_redirects fails closed on RequestException
+        with patch.object(scout_trends.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]), \
+             patch.object(scout_trends.requests, "head", side_effect=scout_trends.requests.ConnectionError("boom")):
+            with self.assertRaises(ValueError):
+                scout_trends.resolve_and_verify_media_redirects("https://youtu.be/abc123def45")
+
+        # 7. Discovery: impersonator with different channel_id never merges into existing creator
+        db = {"creators": {}}
+        discovery.upsert_discovered_creator(db, name="CaseOh", platform="youtube", channel_id="UC_REAL", feeds=["https://www.youtube.com/channel/UC_REAL/videos"])
+        discovery.upsert_discovered_creator(db, name="CaseOh", platform="youtube", channel_id="UC_FAKE", feeds=["https://www.youtube.com/channel/UC_FAKE/videos"])
+        self.assertEqual(db["creators"]["caseoh"]["channel_id"], "UC_REAL")
+        self.assertEqual(db["creators"]["caseoh"]["feeds"], ["https://www.youtube.com/channel/UC_REAL/videos"])
+        self.assertIn("caseoh:uc_fake", db["creators"])
+
+        # 8. Highlights calibration: 100 vs 99 no longer crushed to 64.4; ties get equal norm
+        pair = highlights._calibrate_signal_scores([{"score": 100.0}, {"score": 99.0}])
+        self.assertEqual(pair[0][2], 100.0)
+        self.assertGreater(pair[1][2], 80.0)
+        tied = highlights._calibrate_signal_scores([{"score": 90.0}, {"score": 90.0}, {"score": 50.0}])
+        self.assertEqual(tied[0][2], tied[1][2])
+        self.assertGreater(tied[0][2], tied[2][2])
 
 
 if __name__ == "__main__":

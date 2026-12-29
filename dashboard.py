@@ -159,7 +159,7 @@ def _collect_state(base_dir: Path) -> dict:
         "preset_configured": preset_configured,
         "youtube_secret": yt_secret.exists(),
         "youtube_token": yt_token.exists(),
-        "youtube_privacy": os.getenv("YOUTUBE_PRIVACY", "public").strip(),
+        "youtube_privacy": os.getenv("YOUTUBE_PRIVACY", "private").strip(),
         "instagram_ready": bool(os.getenv("IG_USER_ID", "").strip() and os.getenv("IG_ACCESS_TOKEN", "").strip()),
         "ig_graph_version": ig_ver,
         "ig_graph_version_ok": ig_ver_ok,

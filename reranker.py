@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import shutil
@@ -557,7 +558,7 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
     # 1. Explicit remote base URL (with CLIPFORGE_LLM_API_KEY or OPENAI_API_KEY)
     provider_errors: list[str] = []
     llm_key = os.getenv("CLIPFORGE_LLM_API_KEY", "").strip()
-    openai_key = _resolve_api_key("openai")
+    openai_key = _resolve_api_key("openai", base_url=base_url) if base_url else ""
     is_local_url = _is_local_url(base_url)
     if base_url and not is_local_url and (llm_key or openai_key):
         allowed, use_imgs, stripped = _apply_cloud_privacy(base_url, images_b64)
@@ -649,8 +650,10 @@ def _sanitize_text_field(val: object, max_len: int) -> str:
 def _strict_bool_qa(val: object) -> bool:
     if isinstance(val, bool):
         return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return val == 1
     if isinstance(val, str):
-        return val.strip().lower() == "true"
+        return val.strip().lower() in ("true", "yes", "1")
     return False
 
 
@@ -658,7 +661,10 @@ def _clamp_score(val: object) -> float | None:
     if isinstance(val, bool) or val is None:
         return None
     try:
-        return round(max(0.0, min(100.0, float(val))), 1)
+        x = float(val)
+        if not math.isfinite(x):
+            return None
+        return round(max(0.0, min(100.0, x)), 1)
     except (TypeError, ValueError):
         return None
 

@@ -23,7 +23,7 @@ import subprocess
 import sys
 import sysconfig
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from dotenv import load_dotenv
 
@@ -497,11 +497,11 @@ def _map_container_path(host_path_str: str, container: str, mkdir_parent: bool =
     clips_dir = (BASE_DIR / "clips").resolve()
 
     if abs_p == assets_dir or assets_dir in abs_p.parents:
-        return ("/app/assets" / abs_p.relative_to(assets_dir)).as_posix()
+        return (PurePosixPath("/app/assets") / abs_p.relative_to(assets_dir)).as_posix()
     if abs_p == clips_dir or clips_dir in abs_p.parents:
         if mkdir_parent:
             abs_p.parent.mkdir(parents=True, exist_ok=True)
-        return ("/app/clips" / abs_p.relative_to(clips_dir)).as_posix()
+        return (PurePosixPath("/app/clips") / abs_p.relative_to(clips_dir)).as_posix()
 
     if abs_p.exists() and not mkdir_parent:
         staged = f"/app/assets/_staged_{abs_p.name}"

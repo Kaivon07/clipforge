@@ -264,22 +264,29 @@ def score_live_chat_bursts(
 
 
 def _calibrate_signal_scores(items: list[dict]) -> list[tuple[dict, float, float]]:
-    """Return (item, raw_score, norm_score) with within-signal percentile blending when 2+ peaks exist."""
+    """Return (item, raw_score, norm_score) with tie-aware percentile blending when 2+ peaks exist."""
     if not items:
         return []
     raws = [float(it.get("score") or 0.0) for it in items]
     if len(items) == 1:
         return [(items[0], raws[0], raws[0])]
+    # Average ranks for ties and lighter percentile weight (0.15) so 100 vs 99 isn't crushed to 100 vs 64.4.
     order = sorted(range(len(items)), key=lambda i: raws[i])
     ranks = [0.0] * len(items)
     denom = float(len(items) - 1)
-    for pos, idx in enumerate(order):
-        ranks[idx] = (pos / denom) * 100.0
+    pos = 0
+    while pos < len(order):
+        end = pos
+        while end + 1 < len(order) and raws[order[end + 1]] == raws[order[pos]]:
+            end += 1
+        avg_pos = (pos + end) / 2.0
+        for k in range(pos, end + 1):
+            ranks[order[k]] = (avg_pos / denom) * 100.0
+        pos = end + 1
     out: list[tuple[dict, float, float]] = []
     for idx, it in enumerate(items):
         raw = raws[idx]
-        # Blend raw magnitude with within-signal percentile so inflated max-100 curves don't drown strong rivals
-        norm = round(0.65 * raw + 0.35 * ranks[idx], 1)
+        norm = round(0.85 * raw + 0.15 * ranks[idx], 1)
         out.append((it, raw, norm))
     return out
 

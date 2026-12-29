@@ -1144,7 +1144,7 @@ def run_pipeline(
                 snippet=str(best.get("snippet") or ""),
                 source_url=video_url,
                 topic=str(plan.get("topic") or ""),
-                channel_verified=bool(plan.get("channel_verified")),
+                channel_verified=bool(plan.get("verified_official_source")),
             )
             plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
             clip_end = round(float(clip_start) + float(clip_dur), 2)

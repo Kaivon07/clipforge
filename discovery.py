@@ -139,6 +139,15 @@ def upsert_discovered_creator(
     key = name.strip().lower()
     if not key:
         return {}
+    existing = db["creators"].get(key)
+    if (
+        isinstance(existing, dict)
+        and channel_id
+        and existing.get("channel_id")
+        and str(existing["channel_id"]).strip() != str(channel_id).strip()
+    ):
+        # Never merge a different channel_id (e.g., impersonator with same display name) into an existing creator.
+        key = f"{key}:{channel_id.strip().lower()}"
     rec = db["creators"].setdefault(
         key,
         {
@@ -485,10 +494,12 @@ def discover_youtube_creators(
                     continue
                 is_official = cid in (official_ids or set())
                 name_clean = bool(channel and not CLIP_REPOST_PENALTY_RE.search(channel))
-                age_hours = 24.0
                 if e.get("timestamp"):
                     age_hours = max(1.0, (now_ts - float(e["timestamp"])) / 3600.0)
-                velocity = round(views / age_hours, 1)
+                    velocity = round(views / age_hours, 1)
+                else:
+                    age_hours = 0.0
+                    velocity = 0.0
                 if name_clean and channel and cid:
                     upsert_discovered_creator(
                         db,

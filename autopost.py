@@ -1088,7 +1088,7 @@ def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True) -> di
             or "clipforge-worker"
         )
         asset_dir = os.getenv("CLIPFORGE_WORKER_ASSETS_DIR", "/tmp/clipforge_assets").strip()
-        if asset_dir.startswith("/app/uploads/"):
+        if asset_dir == "/tmp/clipforge_assets" or asset_dir.startswith("/app/uploads/"):
             clean_py = (
                 "import pathlib, sys; d=pathlib.Path(sys.argv[1]); n=0\n"
                 "if d.is_dir():\n"
