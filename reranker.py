@@ -1405,7 +1405,7 @@ def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:
         readable = existing[:3]
     encoded: list[str] = [base64.b64encode(fp.read_bytes()).decode("ascii") for fp in readable]
     if not encoded:
-        return {"checked": True, "qa_pass": False, "issue": "no readable QA frames"}
+        return {"checked": True, "qa_pass": False, "failure_kind": "infra_unavailable", "issue": "no readable QA frames"}
 
     intro = (
         "Inspect this 3x3 contact sheet (row 1 = beginning ~1s in, row 2 = middle, row 3 = end; 9 frames total) of a vertical 9:16 video. "
@@ -1421,10 +1421,13 @@ def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:
     try:
         parsed, meta = _call_llm_json(prompt, images_b64=encoded, model_override=vmodel)
         if meta.get("images_stripped_by_privacy"):
-            return {"checked": True, "meta": meta, "qa_pass": False, "issue": "vision QA images stripped by CLIPFORGE_LLM_PRIVACY"}
+            return {"checked": True, "meta": meta, "qa_pass": False, "failure_kind": "privacy_stripped", "issue": "vision QA images stripped by CLIPFORGE_LLM_PRIVACY"}
         if not parsed or "qa_pass" not in parsed:
-            return {"checked": True, "meta": meta, "qa_pass": False, "issue": str((parsed or {}).get("issue") or meta.get("reason") or "invalid/missing qa_pass field")}
+            return {"checked": True, "meta": meta, "qa_pass": False, "failure_kind": "infra_unavailable", "issue": str((parsed or {}).get("issue") or meta.get("reason") or "invalid/missing qa_pass field")}
         qa_pass = _strict_bool_qa(parsed.get("qa_pass"))
-        return {"checked": True, "meta": meta, "qa_pass": qa_pass, "issue": str(parsed.get("issue") or ("failed QA" if not qa_pass else "none"))}
+        out = {"checked": True, "meta": meta, "qa_pass": qa_pass, "issue": str(parsed.get("issue") or ("failed QA" if not qa_pass else "none"))}
+        if not qa_pass:
+            out["failure_kind"] = "visual_qa_failed"
+        return out
     except Exception as exc:
-        return {"checked": True, "qa_pass": False, "issue": f"vision QA error: {exc}"}
+        return {"checked": True, "qa_pass": False, "failure_kind": "infra_unavailable", "issue": f"vision QA error: {exc}"}

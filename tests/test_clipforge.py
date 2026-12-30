@@ -3696,6 +3696,21 @@ class ClipForgeTests(unittest.TestCase):
             )
             self.assertIn("beginning, middle, and end", seen["prompt"])
 
+        # Distinguish infra_unavailable vs visual_qa_failed
+        with tempfile.TemporaryDirectory() as td_raw:
+            sp = Path(td_raw) / "x_sheet.jpg"
+            sp.write_bytes(b"jpg")
+            with patch.dict(os.environ, {"CLIPFORGE_VISION_MODEL": "qwen3.5:4b"}), \
+                 patch.object(reranker, "_call_llm_json", return_value=({}, {"enabled": False, "reason": "connection refused"})):
+                r_infra = reranker.check_rendered_keyframes_vision([sp])
+            self.assertFalse(r_infra["qa_pass"])
+            self.assertEqual(r_infra["failure_kind"], "infra_unavailable")
+            with patch.dict(os.environ, {"CLIPFORGE_VISION_MODEL": "qwen3.5:4b"}), \
+                 patch.object(reranker, "_call_llm_json", return_value=({"qa_pass": False, "issue": "sliced face"}, {"enabled": True})):
+                r_vis = reranker.check_rendered_keyframes_vision([sp])
+            self.assertFalse(r_vis["qa_pass"])
+            self.assertEqual(r_vis["failure_kind"], "visual_qa_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

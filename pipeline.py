@@ -1173,9 +1173,11 @@ def run_pipeline(
 
     vqa = plan.get("vision_qa") or {}
     if vqa.get("checked") and vqa.get("qa_pass") is not True:
+        fk = str(vqa.get("failure_kind") or "visual_qa_failed")
         plan["ok"] = False
         plan["queue_blocked_by_vision_qa"] = True
-        plan["error"] = f"Rendered frames failed Vision QA: {vqa.get('issue', 'visual check failed')}"
+        plan["vision_qa_failure_kind"] = fk
+        plan["error"] = f"Rendered frames failed Vision QA [{fk}]: {vqa.get('issue', 'visual check failed')}"
         return plan
 
     mqa = (plan.get("render_result") or {}).get("media_qa")
@@ -1293,6 +1295,7 @@ def _format_pipeline_output(res: dict, *, summary: bool = False, compact: bool =
             "queued_id": res.get("queued_id", ""),
             "contact_sheet": rd.get("contact_sheet", ""),
             "qa_pass": vqa.get("qa_pass") if vqa.get("checked") else None,
+            "qa_failure_kind": vqa.get("failure_kind", "") if vqa.get("checked") else "",
         }
         if res.get("needs_agent_rerank"):
             out["needs_agent_rerank"] = True
