@@ -485,6 +485,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text(header + "\n".join(ev) + "\n", encoding="utf-8")
 
 
+def _qa_sample_timestamps(dur: float) -> list[float]:
+    """Return 9 QA timestamps: 3 beginning (~1s in), 3 middle, and 3 near the end."""
+    d = max(1.0, float(dur))
+    if d < 9.0:
+        return [round(max(0.2, min(d - 0.2, d * (0.08 + 0.84 * i / 8.0))), 2) for i in range(9)]
+    mid = d * 0.5
+    step = min(1.0, d * 0.06)
+    beg = [min(d * 0.28, 1.0 + i * step) for i in range(3)]
+    mid_ts = [mid - step, mid, mid + step]
+    end_ts = [max(d * 0.72, d - 1.0 - (2 - i) * step) for i in range(3)]
+    return [round(max(0.2, min(d - 0.25, t)), 2) for t in (beg + mid_ts + end_ts)]
+
+
 def run_media_qa(out_path: Path, probe: dict, *, expect_audio: bool = True) -> dict:
     """Lightweight post-render QA checking 1080x1920 dims, audio presence, black frames, and freeze frames."""
     issues: list[str] = []
@@ -784,7 +797,7 @@ def main() -> None:
     ], text=True))
 
     frames = []
-    sample_ts = [round(max(0.2, min(final_dur - 0.25, final_dur * (0.05 + 0.90 * i / 8.0))), 2) for i in range(9)]
+    sample_ts = _qa_sample_timestamps(final_dur)
     for i, t in enumerate(sample_ts, 1):
         jpg = vdir / f"{out_path.stem}_f{i}.jpg"
         run(["ffmpeg", "-y", "-threads", "1", "-ss", f"{t:.2f}", "-i", str(out_path), "-frames:v", "1", "-q:v", "3", str(jpg)])

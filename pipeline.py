@@ -1306,6 +1306,11 @@ def _format_pipeline_output(res: dict, *, summary: bool = False, compact: bool =
 
 
 def main() -> int:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(BASE_DIR / ".env", override=False)
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="ClipForge End-to-End Scout -> Highlight -> Render -> Queue Pipeline")
     ap.add_argument("--url", default="", help="Optional specific official creator VOD/video URL")
     ap.add_argument("--creator", default="", help="Creator name / crop profile key")

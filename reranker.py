@@ -1394,21 +1394,28 @@ def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:
     if not vmodel:
         return {"checked": False, "reason": "CLIPFORGE_VISION_MODEL not configured"}
 
-    readable: list[Path] = [Path(p) for p in frame_paths[:3] if Path(p).is_file()]
+    existing = [Path(p) for p in frame_paths if Path(p).is_file()]
+    is_sheet = len(existing) == 1 and existing[0].name.endswith("_sheet.jpg")
+    if is_sheet:
+        readable = existing
+    elif len(existing) >= 9:
+        # Fallback when contact sheet is absent: sample beginning, middle, and end
+        readable = [existing[0], existing[len(existing) // 2], existing[-1]]
+    else:
+        readable = existing[:3]
     encoded: list[str] = [base64.b64encode(fp.read_bytes()).decode("ascii") for fp in readable]
     if not encoded:
         return {"checked": True, "qa_pass": False, "issue": "no readable QA frames"}
 
-    is_sheet = len(readable) == 1 and readable[0].name.endswith("_sheet.jpg")
     intro = (
-        "Inspect this 3x3 contact sheet (9 evenly spaced frames across the full duration, top-left to bottom-right) of a vertical 9:16 video. "
+        "Inspect this 3x3 contact sheet (row 1 = beginning ~1s in, row 2 = middle, row 3 = end; 9 frames total) of a vertical 9:16 video. "
         if is_sheet
-        else "Inspect these vertical 9:16 video frames across the clip duration. "
+        else "Inspect these vertical 9:16 video frames covering the beginning, middle, and end of the clip. "
     )
     prompt = (
         intro
-        + "Check if: (1) there are duplicate overlapping facecams, (2) solid black bars or cropped captions, "
-        "(3) blank pause screen/stream starting soon screen, or (4) sliced faces / empty wall with missing speakers for multiple frames. "
+        + "Check EVERY row for quality standards: (1) duplicate or overlapping facecams, (2) solid black bars or cropped/overlapping captions, "
+        "(3) blank pause/loading/starting-soon screen, or (4) sliced or cut-off faces/heads (e.g. top half of head/facecam missing) or empty wall with missing speakers. "
         'Reply strictly in JSON: {"qa_pass": true|false, "issue": "none or short issue description"}'
     )
     try:

@@ -3657,6 +3657,45 @@ class ClipForgeTests(unittest.TestCase):
                 self.assertTrue(deleg["found"])
                 self.assertEqual(deleg["cam_height"], 596)
 
+    def test_vision_qa_samples_beginning_middle_end_frames(self):
+        import render_clip
+        import reranker
+
+        ts30 = render_clip._qa_sample_timestamps(30.0)
+        self.assertEqual(len(ts30), 9)
+        self.assertEqual(ts30[:3], [1.0, 2.0, 3.0])
+        self.assertEqual(ts30[3:6], [14.0, 15.0, 16.0])
+        self.assertEqual(ts30[6:], [27.0, 28.0, 29.0])
+
+        ts6 = render_clip._qa_sample_timestamps(6.0)
+        self.assertEqual(len(ts6), 9)
+        self.assertLess(ts6[0], ts6[4])
+        self.assertLess(ts6[4], ts6[-1])
+
+        # Without contact sheet, 9 frames fall back to beginning (0), middle (4), and end (8)
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            paths = []
+            for i in range(9):
+                p = td / f"f{i}.jpg"
+                p.write_bytes(bytes([i + 1]) * 4)
+                paths.append(p)
+            seen = {}
+            def _fake_llm(prompt, images_b64=None, model_override=None):
+                seen["prompt"] = prompt
+                seen["imgs"] = list(images_b64 or [])
+                return {"qa_pass": True, "issue": "none"}, {"enabled": True}
+            with patch.dict(os.environ, {"CLIPFORGE_VISION_MODEL": "qwen3.5:4b"}), \
+                 patch.object(reranker, "_call_llm_json", side_effect=_fake_llm):
+                res = reranker.check_rendered_keyframes_vision(paths)
+            self.assertTrue(res["qa_pass"])
+            import base64
+            self.assertEqual(
+                [base64.b64decode(x) for x in seen["imgs"]],
+                [bytes([1]) * 4, bytes([5]) * 4, bytes([9]) * 4],
+            )
+            self.assertIn("beginning, middle, and end", seen["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()
