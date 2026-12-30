@@ -579,8 +579,9 @@ def main() -> None:
     prof = load_crop_profile(args.crop_profile, args.crop_profiles_file)
     explicit_crop = bool((args.crop or "").strip())
     explicit_cam_crop = bool((args.cam_crop or "").strip())
+    explicit_cam_height = args.cam_height > 0
     args.mode = args.mode or prof.get("mode") or "blur_card"
-    args.cam_height = args.cam_height if args.cam_height > 0 else int(prof.get("cam_height") or 760)
+    args.cam_height = args.cam_height if explicit_cam_height else int(prof.get("cam_height") or 760)
     args.hook_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(args.hook_font or "")).strip() or "Poppins"
     args.cap_font = re.sub(r"[^A-Za-z0-9 _-]", "", str(args.cap_font or "")).strip() or "Poppins"
     out_p, src_p = Path(args.out), Path(args.src)
@@ -630,18 +631,26 @@ def main() -> None:
 
     reframe_info: dict = {}
     if args.mode == "split_cam" and not explicit_cam_crop:
+        fc_reason = "detection_error"
         try:
             import smart_reframe as _sr
             top_h_probe = max(320, min(1400, int(args.cam_height)))
             fc_info = _sr.detect_facecam_box(src_path, args.start, args.dur, cam_w_out=1080, cam_h_out=top_h_probe)
+            fc_reason = str(fc_info.get("reason") or "not_found")
             if fc_info.get("found") and fc_info.get("cam_crop"):
                 args.cam_crop = validate_crop_filter(fc_info["cam_crop"], "--cam-crop")
+                if not explicit_crop and fc_info.get("gameplay_crop"):
+                    args.crop = validate_crop_filter(fc_info["gameplay_crop"], "--crop")
+                if not explicit_cam_height and fc_info.get("cam_height"):
+                    args.cam_height = max(560, min(800, int(fc_info["cam_height"])))
                 reframe_info = {"mode": "split_cam_auto_facecam", "shots": [fc_info]}
-            elif fc_info.get("reason") in ("no_facecam_candidates", "face_not_persistent"):
+            else:
+                # Never silently slice a face using a blind hardcoded corner preset.
                 args.mode = "blur_card"
-                reframe_info = {"mode": "wide_fit_no_facecam", "shots": []}
-        except Exception:
-            pass
+                reframe_info = {"mode": f"wide_fit_fallback:{fc_reason}", "shots": []}
+        except Exception as exc:
+            args.mode = "blur_card"
+            reframe_info = {"mode": f"wide_fit_fallback:{fc_reason}:{type(exc).__name__}", "shots": []}
 
     with tempfile.TemporaryDirectory(prefix="clipforge_work_") as work_tmp:
         ass = Path(work_tmp) / "sub.ass"
@@ -700,12 +709,16 @@ def main() -> None:
             crop_pre = f"{args.crop}," if explicit_crop else ""
             use_smart = False
             if not explicit_crop:
+                prev_fallback = str(reframe_info.get("mode") or "")
                 try:
                     import smart_reframe as _sr
                     if len(keep_segments) == 1:
-                        reframe_info = _sr.analyze_shots(src_path, args.start, args.dur, fg_w=1080, fg_h=fg_h)
+                        sr_info = _sr.analyze_shots(src_path, args.start, args.dur, fg_w=1080, fg_h=fg_h)
                     else:
-                        reframe_info = _sr._fallback_wide(0.0, final_dur, "multi_keep_wide_fit")
+                        sr_info = _sr._fallback_wide(0.0, final_dur, "multi_keep_wide_fit")
+                    if prev_fallback.startswith("wide_fit_fallback:") and sr_info.get("mode") == "wide_fit":
+                        sr_info["mode"] = prev_fallback
+                    reframe_info = sr_info
                     v_chain = _sr.build_blur_card_filtergraph(
                         reframe_info.get("shots") or [], v_lbl,
                         args.start, final_dur,
@@ -734,10 +747,15 @@ def main() -> None:
             top_h = max(320, min(1400, int(args.cam_height)))
             bot_h = 1920 - top_h
             seam_y = top_h - 3
+            try:
+                import smart_reframe as _sr
+                top_cam_chain = _sr.build_top_cam_chain(args.cam_crop, top_h, in_lbl="[cam]", out_lbl="[topcam]")
+            except Exception:
+                top_cam_chain = f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:{top_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[topcam];"
             fc = (
                 f"{trim_pre}"
                 f"{v_lbl}split=2[cam][gp];"
-                f"[cam]{args.cam_crop},scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h},setsar=1[topcam];"
+                f"{top_cam_chain}"
                 f"[gp]{args.crop},scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h},setsar=1[bot];"
                 f"[topcam][bot]vstack=inputs=2,drawbox=x=0:y={seam_y}:w=1080:h=6:color=white@0.85:t=fill,"
                 f"{ass_expr},setsar=1,format=yuv420p[v];"

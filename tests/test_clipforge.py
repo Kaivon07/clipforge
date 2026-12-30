@@ -3529,6 +3529,134 @@ class ClipForgeTests(unittest.TestCase):
         for sc in ("instagram_content_publish", "instagram_basic", "instagram_manage_insights", "pages_show_list", "instagram_manage_comments", "business_management", "pages_read_engagement", "Twitch Helix"):
             self.assertIn(sc, ph)
 
+    def test_facecam_edge_snap_non_overlapping_crop_and_safe_fallback(self):
+        import re as _re
+        import smart_reframe
+        import render_clip
+
+        # 1. Raised bottom-left webcam (e.g. x=0..384, y=604..854 on 1920x1080) — must contain full head+shoulders
+        bl_boxes = [[(120.0, 660.0, 120.0, 130.0)] for _ in range(10)]
+        res_bl = smart_reframe._find_persistent_facecam(bl_boxes, 1920, 1080, cam_w_out=1080, cam_h_out=760)
+        self.assertTrue(res_bl["found"])
+        cx0, cy0, cw, ch = res_bl["cam_rect"]
+        self.assertLessEqual(cy0, 600, f"Top of raised bottom-left cam clipped: {res_bl['cam_rect']}")
+        self.assertGreaterEqual(cy0 + ch, 860, f"Bottom of facecam clipped: {res_bl['cam_rect']}")
+        self.assertLessEqual(cx0, 80)
+        self.assertGreaterEqual(cx0 + cw, 290)
+        # Gameplay crop must not overlap the left facecam
+        gm = _re.fullmatch(r"crop=(\d+):(\d+):(\d+):(\d+)", res_bl["gameplay_crop"])
+        self.assertIsNotNone(gm)
+        self.assertGreaterEqual(int(gm.group(3)), cx0 + cw)
+
+        # 2. Top-right webcam (corner-agnostic)
+        tr_boxes = [[(1650.0, 80.0, 110.0, 120.0)] for _ in range(10)]
+        res_tr = smart_reframe._find_persistent_facecam(tr_boxes, 1920, 1080, cam_w_out=1080, cam_h_out=760)
+        self.assertTrue(res_tr["found"])
+        rx0, ry0, rw, rh = res_tr["cam_rect"]
+        self.assertGreater(rx0, 1200)
+        self.assertLessEqual(ry0, 40)
+        rgm = _re.fullmatch(r"crop=(\d+):(\d+):(\d+):(\d+)", res_tr["gameplay_crop"])
+        self.assertIsNotNone(rgm)
+        self.assertLessEqual(int(rgm.group(3)) + int(rgm.group(1)), rx0)
+
+        # 3. Sharp stationary webcam border snapping + static PNG HUD portrait rejection
+        try:
+            import numpy as np
+            # Static frames -> rejected as static_hud_portrait
+            frozen = [np.zeros((270, 480), dtype=np.uint8) for _ in range(6)]
+            res_static = smart_reframe._find_persistent_facecam(
+                [[(40.0, 650.0, 120.0, 120.0)] for _ in range(6)],
+                1920, 1080, sample_grays=frozen, sample_scale=0.25,
+            )
+            self.assertFalse(res_static["found"])
+            self.assertEqual(res_static["reason"], "static_hud_portrait")
+
+            # Moving background + crisp stationary white-bordered webcam at x=0..384, y=580..840 (scaled 0.25 -> x=0..96, y=145..210)
+            rng = np.random.default_rng(7)
+            frames = []
+            for fi in range(6):
+                img = rng.integers(10, 90, size=(270, 480), dtype=np.uint8)
+                # Stationary dark cam box with bright border + moving face patch
+                img[145:210, 0:96] = 25
+                img[145:147, 0:96] = 240
+                img[208:210, 0:96] = 240
+                img[145:210, 0:2] = 240
+                img[145:210, 94:96] = 240
+                img[160:195, 25:65] = 140 + (fi * 15) % 60
+                frames.append(img)
+            res_snap = smart_reframe._find_persistent_facecam(
+                [[(100.0, 640.0, 140.0, 140.0)] for _ in range(6)],
+                1920, 1080, sample_grays=frames, sample_scale=0.25,
+            )
+            self.assertTrue(res_snap["found"])
+            self.assertEqual(res_snap["reason"], "opencv_edge_snapped_facecam")
+            sx0, sy0, sw, sh = res_snap["cam_rect"]
+            self.assertLessEqual(sx0, 8)
+            self.assertTrue(360 <= sx0 + sw <= 400, f"Right edge off: {res_snap['cam_rect']}")
+            self.assertTrue(560 <= sy0 <= 600, f"Top edge off: {res_snap['cam_rect']}")
+            self.assertTrue(820 <= sy0 + sh <= 860, f"Bottom edge off: {res_snap['cam_rect']}")
+        except ImportError:
+            pass
+
+        # 4. Wide 16:9 cam inside taller 1080x760 panel uses decrease (no horizontal slicing)
+        chain_wide = smart_reframe.build_top_cam_chain("crop=384:216:0:600", 760)
+        self.assertIn("force_original_aspect_ratio=decrease", chain_wide)
+        chain_match = smart_reframe.build_top_cam_chain("crop=384:270:0:600", 760)
+        self.assertIn("force_original_aspect_ratio=increase", chain_match)
+
+        # 5. render_clip.main() falls back safely to blur_card on no_cv2 (never uses blind corner preset)
+        captured_json = []
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            src = td / "s.mp4"
+            src.write_bytes(b"mp4")
+            out = td / "o.mp4"
+            prof = td / "profiles.json"
+            prof.write_text(json.dumps({
+                "defaults": {"split_x": {"mode": "split_cam", "cam_height": 760, "cam_crop": "crop=iw*0.25:ih*0.28:iw*0.02:ih*0.68", "crop": "crop=iw*0.78:ih*0.94:iw*0.11:ih*0.03"}},
+                "creators": {"Tester": {"profile": "split_x"}},
+            }), encoding="utf-8")
+            probe_json = json.dumps({"streams": [{"codec_type": "video", "width": 1080, "height": 1920}], "format": {"duration": "5.0"}})
+            with patch.object(render_clip, "detect_source_fps", return_value=30), \
+                 patch.object(render_clip, "has_audio_stream", return_value=True), \
+                 patch.object(smart_reframe, "detect_facecam_box", return_value={"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_cv2"}), \
+                 patch.object(render_clip, "run"), \
+                 patch.object(render_clip.subprocess, "check_output", return_value=probe_json), \
+                 patch.object(render_clip, "run_media_qa", return_value={"ok": True, "issues": []}), \
+                 patch("sys.argv", ["render_clip.py", "--src", str(src), "--start", "0", "--dur", "5", "--crop-profile", "Tester", "--crop-profiles-file", str(prof), "--hook1", "TEST", "--out", str(out), "--verify-dir", str(td / "v")]), \
+                 patch("builtins.print", side_effect=lambda *a, **k: captured_json.append(a[0])):
+                render_clip.main()
+        payload = json.loads(captured_json[-1])
+        self.assertEqual(payload["mode"], "blur_card")
+        self.assertEqual(payload["reframe"], "wide_fit_fallback:no_cv2")
+
+        # 6. detect_facecam_box does NOT skip a symlinked .venv/bin/python pointing at sys.executable
+        with tempfile.TemporaryDirectory() as td_raw:
+            fake_venv_py = Path(td_raw) / "venv_py"
+            try:
+                fake_venv_py.symlink_to(sys.executable)
+            except OSError:
+                fake_venv_py = None
+            if fake_venv_py is not None:
+                called_exe = []
+                def _fake_sub(cmd, **kw):
+                    called_exe.append(cmd[0])
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"found": True, "cam_crop": "crop=376:208:8:646", "cam_height": 596, "gameplay_crop": "crop=880:1080:520:0", "faces_hits": 8, "reason": "opencv_edge_snapped_facecam"}))
+                import builtins
+                from types import SimpleNamespace
+                orig_import = builtins.__import__
+                def _block_cv2(name, *a, **kw):
+                    if name == "cv2":
+                        raise ModuleNotFoundError("no cv2")
+                    return orig_import(name, *a, **kw)
+                with patch.object(smart_reframe, "_delegate_python_candidates", return_value=[str(fake_venv_py)]), \
+                     patch("builtins.__import__", side_effect=_block_cv2), \
+                     patch.object(smart_reframe.subprocess, "run", side_effect=_fake_sub):
+                    deleg = smart_reframe.detect_facecam_box("x.mp4", 0.0, 5.0)
+                self.assertEqual(called_exe, [str(fake_venv_py)])
+                self.assertTrue(deleg["found"])
+                self.assertEqual(deleg["cam_height"], 596)
+
 
 if __name__ == "__main__":
     unittest.main()

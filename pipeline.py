@@ -1061,7 +1061,35 @@ def run_pipeline(
         if context_card.strip():
             render_cmd.extend(["--context-card", context_card.strip()])
         host_vo_tmp: Path | None = None
+        host_src_tmp: Path | None = None
         try:
+            # Host-side facecam detection when container worker lacks OpenCV (e.g. supoclip-worker)
+            if has_profiles:
+                try:
+                    import importlib.util as _ilu
+                    if _ilu.find_spec("cv2") is not None:
+                        import render_clip as _rc
+                        prof_cfg = _rc.load_crop_profile(creator, str(prof_src))
+                        if prof_cfg.get("mode") == "split_cam":
+                            import smart_reframe as _sr
+                            host_src_tmp = BASE_DIR / "assets" / f"fcprobe_{slug}_{stamp}.mp4"
+                            host_src_tmp.parent.mkdir(parents=True, exist_ok=True)
+                            subprocess.run(["docker", "cp", f"{worker_container}:{raw_mp4}", str(host_src_tmp)], check=True, timeout=60)
+                            fc = _sr.detect_facecam_box(
+                                host_src_tmp, rel_start, clip_dur,
+                                cam_w_out=1080, cam_h_out=int(prof_cfg.get("cam_height") or 760),
+                            )
+                            plan["facecam_detection"] = fc
+                            if fc.get("found") and fc.get("cam_crop"):
+                                render_cmd.extend(["--mode", "split_cam", "--cam-crop", str(fc["cam_crop"])])
+                                if fc.get("cam_height"):
+                                    render_cmd.extend(["--cam-height", str(fc["cam_height"])])
+                                if fc.get("gameplay_crop"):
+                                    render_cmd.extend(["--crop", str(fc["gameplay_crop"])])
+                            else:
+                                render_cmd.extend(["--mode", "blur_card"])
+                except Exception as _fc_exc:
+                    plan["facecam_detection"] = {"found": False, "reason": f"host_probe_error:{type(_fc_exc).__name__}"}
             src_vo = Path(voiceover_audio.strip()) if voiceover_audio.strip() else None
             if src_vo is None and voiceover_text.strip():
                 import tts as _tts
@@ -1077,6 +1105,8 @@ def run_pipeline(
         finally:
             if host_vo_tmp is not None:
                 host_vo_tmp.unlink(missing_ok=True)
+            if host_src_tmp is not None:
+                host_src_tmp.unlink(missing_ok=True)
         proc = subprocess.run(render_cmd, capture_output=True, text=True, check=True, timeout=max(120, min(1800, int(os.getenv("CLIPFORGE_RENDER_TIMEOUT", "600") or "600"))))
         plan["render_result"] = json.loads(proc.stdout or "{}")
         out_mp4.parent.mkdir(parents=True, exist_ok=True)

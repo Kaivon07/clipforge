@@ -552,9 +552,11 @@ def analyze_shots(
         pass
 
     cands = _delegate_python_candidates()
+    cur_exe = os.path.abspath(sys.executable)
     for py in cands:
         pp = Path(py)
-        if not pp.is_file() or str(pp.resolve()) == str(Path(sys.executable).resolve()):
+        # Compare abspath (NOT resolve()): venv pythons are symlinks to the same base binary
+        if not pp.is_file() or os.path.abspath(str(pp)) == cur_exe:
             continue
         try:
             proc = subprocess.run(
@@ -679,6 +681,143 @@ def build_blur_card_filtergraph(
     return "".join(parts)
 
 
+def _snap_facecam_rect_from_edges(
+    grays: list,
+    scale: float,
+    iw: int,
+    ih: int,
+    face_box: tuple[float, float, float, float],
+    face_center: tuple[float, float],
+    face_size: tuple[float, float],
+) -> tuple[int, int, int, int] | None:
+    """Snap facecam crop to persistent rectangular overlay borders via temporal-median Sobel edges."""
+    if len(grays) < 3:
+        return None
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    sh, sw = grays[0].shape[:2]
+    med_cx, med_cy = face_center
+    med_w, med_h = face_size
+    fx0, fy0, fx1, fy1 = face_box
+
+    gx_stack = [cv2.convertScaleAbs(cv2.Sobel(g, cv2.CV_16S, 1, 0, ksize=3)) for g in grays]
+    gy_stack = [cv2.convertScaleAbs(cv2.Sobel(g, cv2.CV_16S, 0, 1, ksize=3)) for g in grays]
+    med_gx = np.median(np.stack(gx_stack, axis=0), axis=0)
+    med_gy = np.median(np.stack(gy_stack, axis=0), axis=0)
+
+    # Spans along which a real webcam rectangle border stays consistently straight across frames
+    vy0 = max(0, min(sh - 1, int(fy0 * scale)))
+    vy1 = max(vy0 + 8, min(sh, int(fy1 * scale)))
+    hx0 = max(0, min(sw - 1, int(fx0 * scale)))
+    hx1 = max(hx0 + 8, min(sw, int(fx1 * scale)))
+
+    # Search outward from the face box (allowing tight webcam framing where border sits close to head/chin)
+    max_pad_x = med_w * 2.5
+    max_pad_y = med_h * 2.0
+    in_x = med_w * 0.08
+    in_y = med_h * 0.15
+
+    def _pick_outer_border_inner_px(scores, lo: int, prefer: str) -> int | None:
+        bg = float(np.median(scores))
+        best_v = float(np.max(scores))
+        if best_v < max(24.0, bg * 3.0):
+            return None
+        strong = np.where(scores >= best_v * 0.90)[0]
+        if strong.size == 0:
+            return None
+        # Split into contiguous edge clusters so an inner face/glasses edge cannot mask the outer webcam border
+        clusters: list[list[int]] = [[int(strong[0])]]
+        for idx in strong[1:]:
+            if int(idx) - clusters[-1][-1] <= 3:
+                clusters[-1].append(int(idx))
+            else:
+                clusters.append([int(idx)])
+        outer = clusters[0] if prefer in ("left", "top") else clusters[-1]
+        best_i = outer[-1] if prefer in ("left", "top") else outer[0]
+        return int(round((lo + best_i) / scale))
+
+    def _find_edge_v(lo_px: int, hi_px: int, near_frame_edge: int | None, prefer: str) -> int | None:
+        lo = max(0, min(sw - 1, lo_px))
+        hi = max(lo + 1, min(sw, hi_px))
+        band = med_gx[vy0:vy1, lo:hi]
+        if band.size == 0:
+            return None
+        hit = _pick_outer_border_inner_px(np.percentile(band, 65, axis=0), lo, prefer)
+        return hit if hit is not None else near_frame_edge
+
+    def _find_edge_h(lo_px: int, hi_px: int, near_frame_edge: int | None, prefer: str) -> int | None:
+        lo = max(0, min(sh - 1, lo_px))
+        hi = max(lo + 1, min(sh, hi_px))
+        band = med_gy[lo:hi, hx0:hx1]
+        if band.size == 0:
+            return None
+        hit = _pick_outer_border_inner_px(np.percentile(band, 65, axis=1), lo, prefer)
+        return hit if hit is not None else near_frame_edge
+
+    near_l = 0 if fx0 <= iw * 0.14 else None
+    near_r = iw if (iw - fx1) <= iw * 0.14 else None
+    near_t = 0 if fy0 <= ih * 0.12 else None
+    near_b = ih if (ih - fy1) <= ih * 0.12 else None
+
+    l_edge = _find_edge_v(int(max(0.0, fx0 - max_pad_x) * scale), int(min(float(iw), fx0 + in_x) * scale), near_l, "left")
+    r_edge = _find_edge_v(int(max(0.0, fx1 - in_x) * scale), int(min(float(iw), fx1 + max_pad_x) * scale), near_r, "right")
+    t_edge = _find_edge_h(int(max(0.0, fy0 - max_pad_y) * scale), int(min(float(ih), fy0 + in_y) * scale), near_t, "top")
+    b_edge = _find_edge_h(int(max(0.0, fy1 - in_y) * scale), int(min(float(ih), fy1 + max_pad_y) * scale), near_b, "bottom")
+
+    if None in (l_edge, r_edge, t_edge, b_edge):
+        return None
+    x0, x1, y0, y1 = int(l_edge), int(r_edge), int(t_edge), int(b_edge)
+    cw, ch = x1 - x0, y1 - y0
+    if cw < int(iw * 0.12) or cw > int(iw * 0.44) or ch < int(ih * 0.15) or ch > int(ih * 0.45):
+        return None
+    aspect = cw / max(1.0, float(ch))
+    if aspect < 0.85 or aspect > 2.25:
+        return None
+    # Verify detected face center sits comfortably inside the snapped rectangle
+    if not (x0 + cw * 0.12 <= med_cx <= x1 - cw * 0.12 and y0 + ch * 0.12 <= med_cy <= y1 - ch * 0.12):
+        return None
+    # Clamp strictly to image bounds & even dims
+    x0 = max(0, (x0 // 2) * 2)
+    y0 = max(0, (y0 // 2) * 2)
+    cw = min(iw - x0, (cw // 2) * 2)
+    ch = min(ih - y0, (ch // 2) * 2)
+    if cw < 64 or ch < 64:
+        return None
+    return (x0, y0, cw, ch)
+
+
+def _compute_gameplay_crop(iw: int, ih: int, cam_rect: tuple[int, int, int, int], top_h: int) -> str:
+    """Compute a bottom-panel gameplay crop avoiding duplicate overlap with the facecam overlay."""
+    bot_h = max(640, 1920 - int(top_h))
+    gp_aspect = 1080.0 / float(bot_h)
+    gw = min(iw, int(round(ih * gp_aspect)) // 2 * 2)
+    gh = (ih // 2) * 2
+    gx0 = ((iw - gw) // 2 // 2) * 2
+    cx0, cy0, cw, ch = cam_rect
+    cx1 = cx0 + cw
+    cam_on_left = (cx0 + cw * 0.5) < (iw * 0.5)
+    # Shift gameplay window slightly away from the facecam edge so it isn't duplicated inside gameplay
+    if cam_on_left and gx0 < cx1 and (cx1 + gw) <= iw:
+        gx0 = min(iw - gw, ((cx1 + 4) // 2) * 2)
+    elif (not cam_on_left) and (gx0 + gw) > cx0 and (cx0 - gw) >= 0:
+        gx0 = max(0, ((cx0 - gw - 4) // 2) * 2)
+    return f"crop={gw}:{gh}:{gx0}:0"
+
+
+def _recommended_top_height(cw: int, ch: int, default_h: int = 760) -> int:
+    """Match top panel height to the facecam aspect ratio so zero pixels are sliced off."""
+    if cw <= 0 or ch <= 0:
+        return default_h
+    aspect = float(cw) / float(ch)
+    ideal_h = int(round(1080.0 / max(0.8, aspect)))
+    clamped = max(560, min(800, ideal_h))
+    return (clamped // 2) * 2
+
+
 def _find_persistent_facecam(
     boxes_per_frame: list[list[tuple[float, float, float, float]]],
     iw: int,
@@ -686,18 +825,20 @@ def _find_persistent_facecam(
     *,
     cam_w_out: int = 1080,
     cam_h_out: int = 760,
+    sample_grays: list | None = None,
+    sample_scale: float = 1.0,
 ) -> dict:
     """Locate a stationary streamer facecam overlay by clustering repeated face detections."""
     if not boxes_per_frame or iw <= 0 or ih <= 0:
         return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_samples"}
 
     # Flatten detections of reasonable webcam-head scale (exclude tiny UI icons & fullscreen portraits)
-    pts: list[tuple[int, float, float, float, float]] = []
+    pts: list[tuple[int, float, float, float, float, float, float]] = []
     for fi, fboxes in enumerate(boxes_per_frame):
         for x, y, w, h in fboxes:
             if w < iw * 0.028 or w > iw * 0.18 or h < ih * 0.045 or h > ih * 0.28:
                 continue
-            pts.append((fi, x + w / 2.0, y + h / 2.0, w, h))
+            pts.append((fi, x + w / 2.0, y + h / 2.0, w, h, x, y))
 
     if not pts:
         return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_facecam_candidates"}
@@ -705,7 +846,7 @@ def _find_persistent_facecam(
     # Find the densest spatial cluster of face centers across distinct frames
     rad_x = iw * 0.08
     rad_y = ih * 0.10
-    best_cluster: list[tuple[int, float, float, float, float]] = []
+    best_cluster: list[tuple[int, float, float, float, float, float, float]] = []
     best_frames: set[int] = set()
     for p in pts:
         members = [q for q in pts if abs(q[1] - p[1]) <= rad_x and abs(q[2] - p[2]) <= rad_y]
@@ -727,28 +868,78 @@ def _find_persistent_facecam(
     med_w = ws[len(ws) // 2]
     med_h = hs[len(hs) // 2]
 
-    # Build a crisp crop matching the top panel aspect ratio (e.g. 1080:760) centered on the facecam
-    cam_aspect = float(cam_w_out) / max(1.0, float(cam_h_out))
-    crop_h = max(ih * 0.22, min(ih * 0.38, max(med_h * 2.8, (med_w * 2.6) / cam_aspect)))
-    crop_w = crop_h * cam_aspect
-    if crop_w > iw * 0.45:
-        crop_w = iw * 0.45
-        crop_h = crop_w / cam_aspect
+    # Reject completely frozen static PNG HUD portraits when frame samples are available
+    if sample_grays and len(sample_grays) >= 3:
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+            sh, sw = sample_grays[0].shape[:2]
+            fx0 = max(0, int((med_cx - med_w * 0.5) * sample_scale))
+            fx1 = min(sw, max(fx0 + 4, int((med_cx + med_w * 0.5) * sample_scale)))
+            fy0 = max(0, int((med_cy - med_h * 0.5) * sample_scale))
+            fy1 = min(sh, max(fy0 + 4, int((med_cy + med_h * 0.5) * sample_scale)))
+            patch_stack = np.stack([g[fy0:fy1, fx0:fx1].astype(np.float32) for g in sample_grays], axis=0)
+            if float(np.mean(np.std(patch_stack, axis=0))) < 1.2:
+                return {"found": False, "cam_crop": "", "faces_hits": len(best_frames), "reason": "static_hud_portrait"}
+        except Exception:
+            pass
 
-    ch = max(64, (int(round(crop_h)) // 2) * 2)
-    cw = max(64, (int(round(crop_w)) // 2) * 2)
-    cx0 = max(0, min(iw - cw, int(round(med_cx - cw / 2.0))))
-    # Balance headroom vs chin/shoulders so top-of-frame cams don't leave excessive ceiling
-    cy0 = max(0, min(ih - ch, int(round(med_cy - ch * 0.40))))
-    cx0 = (cx0 // 2) * 2
-    cy0 = (cy0 // 2) * 2
+    # Safe full-head + shoulders inner bounding box covering the cluster (never slice head/chin)
+    min_fx = min(q[5] for q in best_cluster)
+    max_fx = max(q[5] + q[3] for q in best_cluster)
+    min_fy = min(q[6] for q in best_cluster)
+    max_fy = max(q[6] + q[4] for q in best_cluster)
+    safe_x0 = max(0.0, min_fx - med_w * 0.55)
+    safe_x1 = min(float(iw), max_fx + med_w * 0.55)
+    safe_y0 = max(0.0, min_fy - med_h * 0.65)
+    safe_y1 = min(float(ih), max_fy + med_h * 0.90)
+
+    # First try snapping to the real stationary webcam border rectangle (works for any streamer/corner)
+    snapped = (
+        _snap_facecam_rect_from_edges(
+            sample_grays, sample_scale, iw, ih,
+            (min_fx, min_fy, max_fx, max_fy),
+            (med_cx, med_cy),
+            (med_w, med_h),
+        )
+        if sample_grays
+        else None
+    )
+    if snapped is not None:
+        cx0, cy0, cw, ch = snapped
+        reason = "opencv_edge_snapped_facecam"
+    else:
+        # Fallback: generous aspect-matched box guaranteed to contain the entire safe head-to-shoulders box
+        cam_aspect = float(cam_w_out) / max(1.0, float(cam_h_out))
+        need_w = max(iw * 0.18, safe_x1 - safe_x0, med_w * 3.0)
+        need_h = max(ih * 0.22, safe_y1 - safe_y0, med_h * 3.1)
+        crop_h = max(need_h, need_w / cam_aspect)
+        crop_w = crop_h * cam_aspect
+        if crop_w > iw * 0.45:
+            crop_w = iw * 0.45
+            crop_h = max(need_h, crop_w / cam_aspect)
+        if crop_h > ih * 0.45:
+            crop_h = ih * 0.45
+        ch = max(64, min(ih, (int(round(crop_h)) // 2) * 2))
+        cw = max(64, min(iw, (int(round(crop_w)) // 2) * 2))
+        # Center on the safe box, clamped so the entire head/chin stays inside the frame
+        cx0 = max(0, min(iw - cw, int(round((safe_x0 + safe_x1) / 2.0 - cw / 2.0))))
+        cy0 = max(0, min(ih - ch, int(round((safe_y0 + safe_y1) / 2.0 - ch / 2.0))))
+        cx0 = (cx0 // 2) * 2
+        cy0 = (cy0 // 2) * 2
+        reason = "opencv_persistent_facecam"
+
+    rec_top_h = _recommended_top_height(cw, ch, default_h=cam_h_out)
+    gp_crop = _compute_gameplay_crop(iw, ih, (cx0, cy0, cw, ch), rec_top_h)
     return {
         "found": True,
         "cam_crop": f"crop={cw}:{ch}:{cx0}:{cy0}",
+        "cam_rect": [cx0, cy0, cw, ch],
+        "cam_height": rec_top_h,
+        "gameplay_crop": gp_crop,
         "faces_hits": len(best_frames),
         "samples": len(boxes_per_frame),
         "center": [round(med_cx / iw, 3), round(med_cy / ih, 3)],
-        "reason": "opencv_persistent_facecam",
+        "reason": reason,
     }
 
 
@@ -773,38 +964,73 @@ def _detect_facecam_with_cv2(
         casc_dir = Path(cv2.data.haarcascades)
         front_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_frontalface_default.xml"))
         prof_casc = cv2.CascadeClassifier(str(casc_dir / "haarcascade_profileface.xml"))
-        if front_casc.empty():
+        yunet = None
+        yunet_path = _find_yunet_model_path()
+        if yunet_path and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                yunet = cv2.FaceDetectorYN.create(yunet_path, "", (320, 320), 0.55, 0.3, 5000)
+            except Exception:
+                yunet = None
+        if yunet is None and front_casc.empty():
             return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "cv2_missing_cascade"}
 
-        n_samples = 10
+        n_samples = 12
         scale = min(1.0, 960.0 / float(iw))
         boxes_per_frame: list[list[tuple[float, float, float, float]]] = []
+        sample_grays: list = []
         for i in range(n_samples):
-            t = float(start) + max(0.1, float(dur) * (0.05 + 0.90 * i / max(1, n_samples - 1)))
+            t = float(start) + max(0.05, float(dur) * (0.05 + 0.90 * i / max(1, n_samples - 1)))
             cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, t * 1000.0))
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue
             small = cv2.resize(frame, (max(1, int(iw * scale)), max(1, int(ih * scale)))) if scale < 1.0 else frame
-            sh, sw = small.shape[:2]
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            min_sz = max(20, int(sh * 0.045))
-            raw_boxes: list[tuple[int, int, int, int]] = []
-            for x, y, w, h in front_casc.detectMultiScale(gray, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)):
-                raw_boxes.append((int(x), int(y), int(w), int(h)))
-            if not prof_casc.empty():
-                for x, y, w, h in prof_casc.detectMultiScale(gray, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)):
-                    raw_boxes.append((int(x), int(y), int(w), int(h)))
-                flipped = cv2.flip(gray, 1)
-                for x, y, w, h in prof_casc.detectMultiScale(flipped, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)):
-                    raw_boxes.append((int(sw - x - w), int(y), int(w), int(h)))
+            sample_grays.append(gray)
+            raw_boxes = _detect_faces_frame(small, cv2, front_casc, prof_casc, yunet=yunet)
             boxes = _dedup_boxes(raw_boxes)
             boxes_per_frame.append([(x / scale, y / scale, w / scale, h / scale) for x, y, w, h in boxes])
-        return _find_persistent_facecam(boxes_per_frame, iw, ih, cam_w_out=cam_w_out, cam_h_out=cam_h_out)
+        return _find_persistent_facecam(
+            boxes_per_frame, iw, ih,
+            cam_w_out=cam_w_out, cam_h_out=cam_h_out,
+            sample_grays=sample_grays, sample_scale=scale,
+        )
     except Exception as exc:
         return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": f"cv2_error:{type(exc).__name__}"}
     finally:
         cap.release()
+
+
+def build_top_cam_chain(
+    cam_crop: str,
+    top_h: int,
+    *,
+    in_lbl: str = "[cam]",
+    out_lbl: str = "[topcam]",
+) -> str:
+    """Fit the entire detected facecam into 1080xtop_h with zero head/edge slicing."""
+    m = re.fullmatch(r"crop=(\d+):(\d+):(\d+):(\d+)", str(cam_crop or "").strip())
+    if m:
+        cw, ch = int(m.group(1)), int(m.group(2))
+        if cw > 0 and ch > 0:
+            cam_aspect = cw / float(ch)
+            panel_aspect = 1080.0 / max(1.0, float(top_h))
+            # Use full-frame decrease over blurred cam fill whenever aspect differs by >8%
+            if abs(cam_aspect - panel_aspect) / panel_aspect > 0.08:
+                bg_w = 270
+                bg_h = max(64, (int(round(top_h / 4.0)) // 2) * 2)
+                return (
+                    f"{in_lbl}{cam_crop},split=2[cbg][cfg];"
+                    f"[cbg]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase,crop={bg_w}:{bg_h},"
+                    f"gblur=sigma=18,eq=brightness=-0.10:saturation=1.15,scale=1080:{top_h},setsar=1[cbg2];"
+                    f"[cfg]scale=1080:{top_h}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[cfg2];"
+                    f"[cbg2][cfg2]overlay=(W-w)/2:(H-h)/2,setsar=1{out_lbl};"
+                )
+    return (
+        f"{in_lbl}{cam_crop},"
+        f"scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop=1080:{top_h},setsar=1{out_lbl};"
+    )
 
 
 def detect_facecam_box(
@@ -825,9 +1051,11 @@ def detect_facecam_box(
         pass
 
     cands = _delegate_python_candidates()
+    cur_exe = os.path.abspath(sys.executable)
     for py in cands:
         pp = Path(py)
-        if not pp.is_file() or str(pp.resolve()) == str(Path(sys.executable).resolve()):
+        # Compare abspath (NOT resolve()): venv pythons are symlinks to the same base binary
+        if not pp.is_file() or os.path.abspath(str(pp)) == cur_exe:
             continue
         try:
             proc = subprocess.run(
@@ -848,12 +1076,28 @@ def detect_facecam_box(
                     crop_val = str(data.get("cam_crop") or "").strip()
                     if crop_val and not _is_safe_crop_expr(crop_val):
                         return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "invalid_delegated_crop"}
-                    return {
+                    gp_crop = str(data.get("gameplay_crop") or "").strip()
+                    if gp_crop and not _is_safe_crop_expr(gp_crop):
+                        gp_crop = ""
+                    out = {
                         "found": bool(data.get("found")),
                         "cam_crop": crop_val,
                         "faces_hits": int(data.get("faces_hits") or 0),
                         "reason": str(data.get("reason") or ""),
                     }
+                    if gp_crop:
+                        out["gameplay_crop"] = gp_crop
+                    if data.get("cam_height"):
+                        try:
+                            out["cam_height"] = max(560, min(800, int(data["cam_height"])))
+                        except (TypeError, ValueError):
+                            pass
+                    if isinstance(data.get("cam_rect"), list) and len(data["cam_rect"]) == 4:
+                        try:
+                            out["cam_rect"] = [int(v) for v in data["cam_rect"]]
+                        except (TypeError, ValueError):
+                            pass
+                    return out
         except Exception:
             continue
     return {"found": False, "cam_crop": "", "faces_hits": 0, "reason": "no_cv2"}
