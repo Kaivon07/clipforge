@@ -1167,7 +1167,7 @@ def run_pipeline(
     if sheet_path and not Path(sheet_path).is_file() and (verify_dir / Path(sheet_path).name).is_file():
         sheet_path = str(verify_dir / Path(sheet_path).name)
         plan["render_result"]["contact_sheet"] = sheet_path
-    qa_inputs = [sheet_path] if (sheet_path and Path(sheet_path).is_file()) else v_frames
+    qa_inputs = v_frames if len(v_frames) >= 3 else ([sheet_path] if (sheet_path and Path(sheet_path).is_file()) else v_frames)
     if qa_inputs or os.getenv("CLIPFORGE_VISION_MODEL", "").strip():
         plan["vision_qa"] = reranker.check_rendered_keyframes_vision(qa_inputs)
 

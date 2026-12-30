@@ -1388,6 +1388,31 @@ def generate_post_copy(
     return fallback
 
 
+def _resize_image_for_vision(fp: Path, max_side: int = 480) -> bytes:
+    """Downscale image cleanly for fast, reliable local VLM checks (falls back to raw bytes without cv2)."""
+    raw = fp.read_bytes()
+    if max_side <= 0:
+        return raw
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return raw
+        h, w = img.shape[:2]
+        longest = max(h, w)
+        if longest > max_side:
+            scale = float(max_side) / float(longest)
+            img = cv2.resize(img, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if ok:
+            return enc.tobytes()
+    except Exception:
+        pass
+    return raw
+
+
 def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:
     """Optional keyframe QA check using CLIPFORGE_VISION_MODEL (fails closed whenever configured)."""
     vmodel = os.getenv("CLIPFORGE_VISION_MODEL", "").strip()
@@ -1399,24 +1424,38 @@ def check_rendered_keyframes_vision(frame_paths: list[str | Path]) -> dict:
     if is_sheet:
         readable = existing
     elif len(existing) >= 9:
-        # Fallback when contact sheet is absent: sample beginning, middle, and end
+        # 1 frame each from beginning (~1s in), middle, and end (~1s before finish)
+        readable = [existing[0], existing[len(existing) // 2], existing[-1]]
+    elif len(existing) > 3:
         readable = [existing[0], existing[len(existing) // 2], existing[-1]]
     else:
         readable = existing[:3]
-    encoded: list[str] = [base64.b64encode(fp.read_bytes()).decode("ascii") for fp in readable]
+    try:
+        max_side = max(256, min(1280, int(os.getenv("CLIPFORGE_VISION_MAX_SIDE", "480") or "480")))
+    except ValueError:
+        max_side = 480
+    # Keep contact sheet slightly larger if ever passed as the sole fallback input
+    eff_side = max(max_side, 768) if is_sheet else max_side
+    encoded: list[str] = [base64.b64encode(_resize_image_for_vision(fp, max_side=eff_side)).decode("ascii") for fp in readable]
     if not encoded:
         return {"checked": True, "qa_pass": False, "failure_kind": "infra_unavailable", "issue": "no readable QA frames"}
 
-    intro = (
-        "Inspect this 3x3 contact sheet (row 1 = beginning ~1s in, row 2 = middle, row 3 = end; 9 frames total) of a vertical 9:16 video. "
-        if is_sheet
-        else "Inspect these vertical 9:16 video frames covering the beginning, middle, and end of the clip. "
-    )
+    if is_sheet:
+        intro = "Inspect this 3x3 contact sheet (row 1 = beginning ~1s in, row 2 = middle, row 3 = end; 9 frames total) of a vertical 9:16 video. "
+    else:
+        intro = (
+            f"Inspect these {len(encoded)} separate frames from the SAME vertical 9:16 video covering the beginning, middle, and end. "
+            "Seeing the same person across separate images is NORMAL (NOT a duplicate facecam). "
+            "Small game UI/HUD icons are NORMAL (NOT captions). "
+        )
     prompt = (
         intro
-        + "Check EVERY row for quality standards: (1) duplicate or overlapping facecams, (2) solid black bars or cropped/overlapping captions, "
-        "(3) blank pause/loading/starting-soon screen, or (4) sliced or cut-off faces/heads (e.g. top half of head/facecam missing) or empty wall with missing speakers. "
-        'Reply strictly in JSON: {"qa_pass": true|false, "issue": "none or short issue description"}'
+        + "Fail (qa_pass=false) ONLY if an individual frame clearly has: "
+        "(1) a sliced or cut-off face/head where the eyes, forehead, or top half of the facecam is missing, "
+        "(2) two copies of the same webcam shown INSIDE the SAME single image, "
+        "(3) large solid black bars covering >25% of the frame, or "
+        "(4) a blank pause/loading/starting-soon screen. "
+        'Otherwise set qa_pass=true. Reply strictly in JSON: {"qa_pass": true|false, "issue": "none or short issue description"}'
     )
     try:
         parsed, meta = _call_llm_json(prompt, images_b64=encoded, model_override=vmodel)

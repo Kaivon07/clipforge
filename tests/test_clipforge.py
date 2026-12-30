@@ -3694,7 +3694,9 @@ class ClipForgeTests(unittest.TestCase):
                 [base64.b64decode(x) for x in seen["imgs"]],
                 [bytes([1]) * 4, bytes([5]) * 4, bytes([9]) * 4],
             )
+            self.assertIn("separate frames", seen["prompt"])
             self.assertIn("beginning, middle, and end", seen["prompt"])
+            self.assertIn("NOT a duplicate facecam", seen["prompt"])
 
         # Distinguish infra_unavailable vs visual_qa_failed
         with tempfile.TemporaryDirectory() as td_raw:
