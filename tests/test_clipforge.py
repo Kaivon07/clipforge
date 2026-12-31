@@ -3721,6 +3721,20 @@ class ClipForgeTests(unittest.TestCase):
             self.assertFalse(r_vis["qa_pass"])
             self.assertEqual(r_vis["failure_kind"], "visual_qa_failed")
 
+    def test_find_audio_peaks_treats_cf_probe_as_container_path(self):
+        import scout_trends
+        seen_cmds = []
+        def _fake_run(cmd, **kw):
+            seen_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        from types import SimpleNamespace
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("docker", "clipforge-worker")), \
+             patch.object(scout_trends.subprocess, "run", side_effect=_fake_run):
+            scout_trends.find_audio_peaks("/tmp/cf_probe_123_456/cand_0.mp4", {"transcript_peak_window_sec": 20.0})
+        self.assertTrue(seen_cmds)
+        self.assertFalse(any("cp" in c for c in seen_cmds), f"Unexpected docker cp: {seen_cmds}")
+        self.assertIn("/tmp/cf_probe_123_456/cand_0.mp4", seen_cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main()

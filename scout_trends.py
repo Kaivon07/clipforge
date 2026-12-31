@@ -554,7 +554,7 @@ def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = N
     if mode == "docker":
         # Preserve raw POSIX container path on Windows (str(Path('/tmp/...')) flips '/' to '\\').
         raw_media = str(media_path or "").strip()
-        is_container_path = raw_media.startswith(("/app/", "/tmp/clipforge_assets/"))
+        is_container_path = raw_media.startswith(("/app/", "/tmp/clipforge_assets/", "/tmp/cf_probe_"))
         c_path = raw_media if is_container_path else f"/app/assets/_peak_{os.getpid()}_{src.name}"
         if not is_container_path:
             subprocess.run(["docker", "exec", container, "mkdir", "-p", "/app/assets"], check=True)
