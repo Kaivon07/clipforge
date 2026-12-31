@@ -460,12 +460,12 @@ def _resolve_api_key(provider: str, base_url: str = "") -> str:
 
 
 def _llm_privacy_mode() -> str:
-    """Privacy policy for external LLM endpoints: cloud_multimodal (default) | cloud_text | local_only.
+    """Privacy policy for external LLM endpoints: local_only (default) | cloud_text | cloud_multimodal.
 
-    Unknown explicit values fail closed to `local_only`.
+    Missing or unknown values fail closed to `local_only`.
     """
     raw = os.getenv("CLIPFORGE_LLM_PRIVACY", "").strip().lower()
-    if not raw or raw in ("cloud_multimodal", "multimodal", "default"):
+    if raw in ("cloud_multimodal", "multimodal"):
         return "cloud_multimodal"
     if raw in ("cloud_text", "text_only", "no_images"):
         return "cloud_text"
@@ -585,6 +585,12 @@ def _call_llm_json(prompt: str, *, images_b64: list[str] | None = None, model_ov
     # 1. Explicit remote base URL (with CLIPFORGE_LLM_API_KEY or OPENAI_API_KEY)
     provider_errors: list[str] = []
     llm_key = os.getenv("CLIPFORGE_LLM_API_KEY", "").strip()
+    if llm_key and base_url and not _is_local_url(base_url):
+        bu_host = (urlparse(base_url).hostname or "").lower()
+        if llm_key.startswith("sk-ant-") and bu_host != "api.anthropic.com":
+            llm_key = ""
+        elif llm_key.startswith("AIza") and bu_host != "generativelanguage.googleapis.com":
+            llm_key = ""
     openai_key = _resolve_api_key("openai", base_url=base_url) if base_url else ""
     is_local_url = _is_local_url(base_url)
     if base_url and not is_local_url and (llm_key or openai_key):
@@ -1158,8 +1164,7 @@ def rerank_highlights(
 
     result = _finalize_rerank_decision(parsed, meta, shortlist)
     if (
-        not is_local_only
-        and not result.get("needs_agent_rerank")
+        not result.get("needs_agent_rerank")
         and result.get("verdict") == "approve"
         and str(meta.get("provider") or "").lower() in ("ollama", "lmstudio", "llamacpp", "jan", "vllm")
     ):

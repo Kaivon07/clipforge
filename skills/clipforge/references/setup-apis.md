@@ -12,7 +12,7 @@
    - `https://www.googleapis.com/auth/youtube.upload`
    - `https://www.googleapis.com/auth/youtube.readonly`
    - `https://www.googleapis.com/auth/yt-analytics.readonly`
-4. Create an **OAuth Client ID -> Desktop app**, download the JSON to `secrets/client_secret.json`, set `YOUTUBE_PRIVACY=public` in `.env`, set **YouTube Studio -> Settings -> Upload defaults -> Visibility = Public**, and run:
+4. Create an **OAuth Client ID -> Desktop app**, download the JSON to `secrets/client_secret.json`, keep `YOUTUBE_PRIVACY=private` in `.env` while testing (change to `public` only once you explicitly decide to publish publicly and have confirmed reuse rights), and run:
    ```bash
    python clipforge.py auth --reauth
    ```

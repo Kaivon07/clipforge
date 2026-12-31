@@ -207,7 +207,7 @@ def _pick_source_candidate(
                 "video_id": vid,
                 "channel_id": ch.get("channel_id", ""),
                 "view_count": e.get("view_count", 0),
-                "is_verified_official": bool(ch.get("channel_id") and (not e.get("channel_id") or e.get("channel_id") == ch.get("channel_id"))),
+                "is_verified_official": bool(ch.get("channel_id") and e.get("channel_id") == ch.get("channel_id")),
             }
             if vid in used_vids:
                 if fallback_pick is None:
@@ -321,6 +321,8 @@ def _transcribe_whisper_to_json3(
     model = (model_name or os.getenv("CLIPFORGE_WHISPER_MODEL", "base.en")).strip() or "base.en"
     primary_lang = (lang_arg or "en").split(",")[0].strip().split("-")[0].lower() or "en"
     lang_kw = f"language={primary_lang!r}, " if (not model.endswith(".en") and primary_lang not in ("", "auto")) else ""
+    if model.endswith(".en") and primary_lang not in ("", "en", "auto"):
+        print(f"[Whisper] Warning: English-only model '{model}' used with language '{primary_lang}'; set CLIPFORGE_WHISPER_MODEL=small or base.", file=sys.stderr)
     try:
         if use_worker and worker_container:
             w_py = (
@@ -1037,9 +1039,14 @@ def run_pipeline(
         if has_profiles:
             subprocess.run(["docker", "cp", str(prof_src), f"{worker_container}:{c_crop_profiles}"], check=True, timeout=30)
         subprocess.run(["docker", "exec", worker_container, "mkdir", "-p", worker_assets_dir, c_verify_dir], check=True, timeout=30)
+        docker_env_args = ["-e", f"CLIPFORGE_FFMPEG_THREADS={ff_threads}"]
+        for _ek in ("CLIPFORGE_FULL_BLEED", "CLIPFORGE_SMART_REFRAME", "CLIPFORGE_X264_PRESET", "CLIPFORGE_MEDIA_QA", "CLIPFORGE_REFRAME_TIMEOUT", "CLIPFORGE_FONTS_DIR", "CLIPFORGE_YUNET_MODEL"):
+            _ev = os.getenv(_ek, "").strip()
+            if _ev:
+                docker_env_args.extend(["-e", f"{_ek}={_ev}"])
         render_cmd = [
             "docker", "exec",
-            "-e", f"CLIPFORGE_FFMPEG_THREADS={ff_threads}",
+            *docker_env_args,
             worker_container,
             "python3", c_render_script,
             "--src", str(raw_mp4),
@@ -1182,34 +1189,36 @@ def run_pipeline(
 
     mqa = (plan.get("render_result") or {}).get("media_qa")
     if (
-        auto_queue
-        and isinstance(mqa, dict)
+        isinstance(mqa, dict)
         and mqa.get("ok") is False
         and os.getenv("CLIPFORGE_SKIP_MEDIA_QA_GATE", "").strip().lower() not in ("1", "true", "yes")
     ):
         plan["ok"] = False
-        plan["queue_blocked_by_media_qa"] = True
+        plan["media_qa_failed"] = True
+        if auto_queue:
+            plan["queue_blocked_by_media_qa"] = True
         plan["error"] = f"Rendered clip failed automated Media QA: {', '.join(mqa.get('issues') or ['unknown'])}"
         return plan
 
     if auto_queue:
         import autopost as _ap
         qpath = BASE_DIR / "queue.json"
+        vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
+        vid_id = vid_match.group(1) if vid_match else ""
+        # Generate post copy BEFORE acquiring the publish lock so slow local LLMs never stall publishing.
+        copy_pkg = reranker.generate_post_copy(
+            creator=creator,
+            niche=niche_label,
+            hook1=hook1,
+            youtube_title=yt_suggested,
+            snippet=str(best.get("snippet") or ""),
+            source_url=video_url,
+            topic=str(plan.get("topic") or ""),
+            channel_verified=bool(plan.get("verified_official_source")),
+        )
+        plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
         with _ap.acquire_publish_lock(qpath.parent / ".publish.lock"):
             items = json.loads(qpath.read_text(encoding="utf-8")) if qpath.exists() else []
-            vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", video_url)
-            vid_id = vid_match.group(1) if vid_match else ""
-            copy_pkg = reranker.generate_post_copy(
-                creator=creator,
-                niche=niche_label,
-                hook1=hook1,
-                youtube_title=yt_suggested,
-                snippet=str(best.get("snippet") or ""),
-                source_url=video_url,
-                topic=str(plan.get("topic") or ""),
-                channel_verified=bool(plan.get("verified_official_source")),
-            )
-            plan["copy_provider"] = copy_pkg.get("provider", "deterministic_fallback")
             clip_end = round(float(clip_start) + float(clip_dur), 2)
             # Guard against duplicate pending queue entries covering the same source segment.
             dup_pending = next(

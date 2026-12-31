@@ -658,6 +658,18 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
             entry["render_mode"] = args.render_mode
         if args.hook1:
             entry["hook1"] = args.hook1
+        if getattr(args, "permission_verified", False):
+            entry["permission_verified"] = True
+            entry["sourcing_type"] = "creator_approved"
+        if getattr(args, "granted_by", "") or getattr(args, "reference_url", "") or getattr(args, "expires_at", ""):
+            ev = {}
+            if args.granted_by:
+                ev["granted_by"] = args.granted_by.strip()
+            if args.reference_url:
+                ev["reference_url"] = args.reference_url.strip()
+            if args.expires_at:
+                ev["expires_at"] = args.expires_at.strip()
+            entry["permission_evidence"] = ev
 
         if getattr(args, "made_for_kids", None) is not None:
             entry["made_for_kids"] = args.made_for_kids == "true"
@@ -714,6 +726,12 @@ def main() -> int:
     p_app = sub.add_parser("approve-creator", help="Promote or block a discovered creator in creators_db.json")
     p_app.add_argument("creator", help="Creator name as listed in creators_db.json")
     p_app.add_argument("--status", choices=["creator_approved", "official_feed", "campaign_eligible", "blocked"], default="creator_approved")
+    p_app.add_argument("--granted-by", default="", help="Who granted reuse permission")
+    p_app.add_argument("--reference-url", default="", help="URL to written permission / license / clipping policy")
+    p_app.add_argument("--scope", default="", help="Permitted scope (e.g. shorts_reels)")
+    p_app.add_argument("--platforms", default="", help="Comma-separated platforms covered (e.g. youtube,instagram)")
+    p_app.add_argument("--expires-at", default="", help="Optional ISO expiry date (e.g. 2027-06-30)")
+    p_app.add_argument("--notes", default="", help="Additional permission notes")
     sub.add_parser("pipeline", add_help=False, help="End-to-end scout -> multi-signal highlight -> render -> queue pipeline")
     sub.add_parser("render", add_help=False, help="Render 1080x1920 60fps vertical Short/Reel (local or Docker worker)")
 
@@ -738,6 +756,10 @@ def main() -> int:
     p_qa.add_argument("--render-mode", default="")
     p_qa.add_argument("--hook1", default="")
     p_qa.add_argument("--made-for-kids", choices=["true", "false"], default=None, help="Explicit YouTube Made-for-Kids classification for this clip")
+    p_qa.add_argument("--permission-verified", action="store_true", help="Explicitly assert you have reuse permission for this clip")
+    p_qa.add_argument("--granted-by", default="", help="Who granted reuse permission")
+    p_qa.add_argument("--reference-url", default="", help="URL to permission/license evidence")
+    p_qa.add_argument("--expires-at", default="", help="Optional ISO permission expiry date")
 
     sub.add_parser("queue-list", help="Show items and status in queue.json")
     sub.add_parser("dashboard", aliases=["ui"], add_help=False, help="Open local web dashboard to view clips, QA frames, queue & stats")
@@ -745,6 +767,10 @@ def main() -> int:
     sub.add_parser("publish", add_help=False, help="Publish next pending queue.json item to YouTube Shorts & Instagram Reels")
 
     args, unknown = parser.parse_known_args()
+    passthrough_cmds = {"auth", "scout", "discover", "pipeline", "render", "dashboard", "ui", "stats", "publish"}
+    if args.command and args.command not in passthrough_cmds and unknown:
+        print(f"ERROR: Unrecognized argument(s) for '{args.command}': {' '.join(unknown)}", file=sys.stderr)
+        return 2
     if not args.command:
         if not (BASE_DIR / ".env").exists():
             print("Welcome to ClipForge! This workspace is not configured yet.\n")
@@ -779,8 +805,20 @@ def main() -> int:
         return _run_module("scout_trends.py", ["--discover", *unknown])
     if args.command == "approve-creator":
         import discovery
-        ok = discovery.approve_creator(BASE_DIR, args.creator, status=args.status)
-        print(f"Creator '{args.creator}' -> {args.status}" if ok else f"Creator '{args.creator}' not found in creators_db.json")
+        ev = {
+            k: v.strip()
+            for k, v in (
+                ("granted_by", args.granted_by),
+                ("reference_url", args.reference_url),
+                ("scope", args.scope),
+                ("platforms", args.platforms),
+                ("expires_at", args.expires_at),
+                ("notes", args.notes),
+            )
+            if str(v or "").strip()
+        }
+        ok = discovery.approve_creator(BASE_DIR, args.creator, status=args.status, evidence=ev or None)
+        print(f"Creator '{args.creator}' -> {args.status}" + (f" (evidence keys: {sorted(ev)})" if ev else "") if ok else f"Creator '{args.creator}' not found in creators_db.json")
         return 0 if ok else 1
     if args.command == "pipeline":
         return _run_module("pipeline.py", unknown)

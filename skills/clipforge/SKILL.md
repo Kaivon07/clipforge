@@ -17,8 +17,8 @@ For AI-led non-coder onboarding steps see [`AGENTS.md`](../../AGENTS.md), and fo
 ## 0. First-Time Setup (When User Has Not Initialized Yet)
 
 1. Run `./install.sh` (or `pip install -e .`) and `clipforge doctor` (`docker compose up -d --build` if Docker is available and host tools are missing).
-2. Ask the user in plain English (no code jargon): preset (`gaming` vs `podcast` vs custom creators), target platforms (`youtube`, `instagram`, or both), YouTube upload visibility preference (`public` [default] or `private` first for test runs), highlight-reranker model choice (`auto` [local → API → CLI → host agent], specific local server + model such as Ollama / LM Studio / llama.cpp, cloud API `openai`/`anthropic`/`gemini`, or `agent`), and channel/brand name & email (for `build/privacy_site/`).
-3. Run `clipforge init --preset <gaming|podcast> --youtube-privacy <public|private> --llm-provider <choice> [--llm-base-url "<URL>"] [--llm-model "<MODEL>"] --brand "<Name>" --email "<Email>" --non-interactive` and guide them through connecting YouTube, Instagram, and Netlify (`clipforge guide`). Mention `clipforge dashboard` so they can play rendered clips, review 3-frame QA, manage the queue, and view stats visually in their browser.
+2. Ask the user in plain English (no code jargon): preset (`gaming` vs `podcast` vs custom creators), target platforms (`youtube`, `instagram`, or both), YouTube upload visibility preference (`private` [default — recommended for testing] or `public` only on explicit user opt-in), highlight-reranker model choice (`auto` [local → API → CLI → host agent], specific local server + model such as Ollama / LM Studio / llama.cpp, cloud API `openai`/`anthropic`/`gemini`, or `agent`), and channel/brand name & email (for `build/privacy_site/`). Confirm the user owns or has permission to reuse source footage before enabling publishing.
+3. Run `clipforge init --preset <gaming|podcast> --youtube-privacy <private|public> --llm-provider <choice> [--llm-base-url "<URL>"] [--llm-model "<MODEL>"] --brand "<Name>" --email "<Email>" --non-interactive` and guide them through connecting YouTube, Instagram, and Netlify (`clipforge guide`). Mention `clipforge dashboard` so they can play rendered clips, review the 9-frame contact sheet (`*_sheet.jpg`), manage the queue, and view stats visually in their browser.
 
 ## 1. Check Setup & Live Stats First
 
@@ -63,7 +63,7 @@ For AI-led non-coder onboarding steps see [`AGENTS.md`](../../AGENTS.md), and fo
    - Use `--cam-height 760` for streamer facecam + gameplay, or `--cam-height 960` for 50/50 2-speaker podcast splits.
    - Use `--mode blur_card` for single-speaker or fullscreen gameplay sources.
    - Keep `--cta ""` empty to avoid robotic banner overlays and keep ASS hook text pure ASCII.
-3. **Mandatory 3-Frame QA:** Inspect all 3 verification frames emitted by `render_clip.py` (`*_f1.jpg`, `*_f2.jpg`, `*_f3.jpg`), then queue via:
+3. **Mandatory 9-Frame Contact-Sheet QA & Rights Check:** Inspect the `*_sheet.jpg` 3×3 contact sheet (and optional 3-frame Vision QA output) emitted by `render_clip.py`, confirm you have rights/permission to republish, then queue via:
    ```bash
    python clipforge.py queue-add \
      --id clip_001 \

@@ -423,9 +423,10 @@ def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic
         t_name = (m.get(topic_field) or "General").strip() or "General"
         topic_split[t_name].append(m)
 
-        yv = m.get("yt_views") or 0
+        yv_raw = m.get("yt_views")
         iv = m.get("ig_views")
-        if iv is not None and (yv > 0 or iv > 0):
+        if yv_raw is not None and iv is not None:
+            yv = yv_raw
             both_measured += 1
             if iv > yv:
                 ig_wins += 1
@@ -437,9 +438,10 @@ def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic
             return {"clips": 0, "avg_yt_views": None, "avg_ig_views": None, "avg_yt_retention_pct": None, "avg_composite_score": None}
         rets = [r["yt_avg_view_pct"] for r in rows if r.get("yt_avg_view_pct") is not None]
         igs = [r["ig_views"] for r in rows if r.get("ig_views") is not None]
+        yts = [r["yt_views"] for r in rows if r.get("yt_views") is not None]
         return {
             "clips": len(rows),
-            "avg_yt_views": round(sum(r["yt_views"] for r in rows) / len(rows), 1),
+            "avg_yt_views": round(sum(yts) / len(yts), 1) if yts else None,
             "avg_ig_views": round(sum(igs) / len(igs), 1) if igs else None,
             "avg_yt_retention_pct": round(sum(rets) / len(rets), 1) if rets else None,
             "avg_composite_score": round(sum(r["composite_score"] for r in rows) / len(rows), 1),

@@ -98,7 +98,10 @@ def _collect_state(base_dir: Path) -> dict:
             st = p.stat()
             stem = p.stem
             frames = []
-            for idx in (1, 2, 3):
+            sheet_fp = verify_dir / f"{stem}_sheet.jpg"
+            if sheet_fp.exists():
+                frames.append(f"/verify/{sheet_fp.name}")
+            for idx in range(1, 10):
                 fp = verify_dir / f"{stem}_f{idx}.jpg"
                 if fp.exists():
                     frames.append(f"/verify/{fp.name}")
@@ -747,6 +750,19 @@ HTML_PAGE = r"""<!doctype html>
             });
             rightSide.push(apBtn);
           }
+          if (c.permission_status !== "blocked") {
+            const permBtn = el("button", { class: "ghost", type: "button", style: "padding:.22rem .55rem;font-size:.74rem;", text: "Record Reuse Permission" });
+            permBtn.addEventListener("click", async () => {
+              const granted_by = prompt("Who granted permission for " + c.creator + "?");
+              if (!granted_by) return;
+              const reference_url = prompt("Reference URL (written consent / license / clipping policy):") || "";
+              const platforms = prompt("Platforms covered (e.g. youtube,instagram or all):", "youtube,instagram") || "youtube,instagram";
+              const expires_at = prompt("Expiry date ISO (optional, e.g. 2027-06-30):") || "";
+              await api("/api/creator/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ creator: c.creator, status: "creator_approved", evidence: { granted_by, reference_url, platforms, expires_at } }) });
+              await refresh();
+            });
+            rightSide.push(permBtn);
+          }
           cWrap.appendChild(el("div", { class: "row muted" }, [
             el("span", { text: c.creator + " [" + (c.tier || "watchlist") + "]" }),
             el("div", { class: "actions" }, rightSide),
@@ -1007,9 +1023,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             provided = (qp.get("token") or [""])[0]
         if not provided:
             ck = self.headers.get("Cookie") or ""
+            csrf = getattr(getattr(self, "server", None), "csrf_token", "") or ""
+            import hashlib
+            expected_ck = hashlib.sha256(f"{auth_tok}:{csrf}".encode("utf-8")).hexdigest() if csrf else ""
             for part in ck.split(";"):
                 if part.strip().startswith("cf_auth="):
-                    provided = part.strip().split("=", 1)[1]
+                    ck_val = part.strip().split("=", 1)[1]
+                    if expected_ck and hmac.compare_digest(expected_ck, ck_val):
+                        return True
                     break
         if provided and hmac.compare_digest(auth_tok, provided):
             return True
@@ -1063,7 +1084,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             auth_tok = os.getenv("CLIPFORGE_DASHBOARD_TOKEN", "").strip()
             if auth_tok:
-                self.send_header("Set-Cookie", f"cf_auth={auth_tok}; HttpOnly; SameSite=Strict; Path=/")
+                import hashlib
+                ck_digest = hashlib.sha256(f"{auth_tok}:{token}".encode("utf-8")).hexdigest()
+                self.send_header("Set-Cookie", f"cf_auth={ck_digest}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
             self._send_security_headers(is_html=True)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1320,6 +1343,7 @@ def serve_dashboard(host: str = "127.0.0.1", port: int = 8765, open_browser: boo
         )
         return 1
     base_dir = _base_dir()
+    load_dotenv(base_dir / ".env", override=False)
     server = ThreadingHTTPServer((host, port), DashboardHandler)
     server.base_dir = base_dir  # type: ignore[attr-defined]
     server.csrf_token = secrets.token_urlsafe(32)  # type: ignore[attr-defined]

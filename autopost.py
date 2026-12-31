@@ -127,8 +127,11 @@ def load_config() -> dict:
     ig_ver = os.getenv("IG_GRAPH_VERSION", "v27.0").strip()
     if not re.fullmatch(r"v\d+\.\d+", ig_ver):
         raise ValueError(f"Invalid IG_GRAPH_VERSION {ig_ver!r} (expected format like 'v27.0')")
+    yt_privacy = os.getenv("YOUTUBE_PRIVACY", "private").strip().lower()
+    if yt_privacy not in {"private", "unlisted", "public"}:
+        raise ValueError(f"Invalid YOUTUBE_PRIVACY {yt_privacy!r} (expected 'private', 'unlisted', or 'public')")
     return {
-        "yt_privacy": os.getenv("YOUTUBE_PRIVACY", "private").strip().lower(),
+        "yt_privacy": yt_privacy,
         "yt_made_for_kids": _parse_bool_flag(os.getenv("YOUTUBE_MADE_FOR_KIDS", "false"), default=False),
         "yt_secret": BASE_DIR / os.getenv("YOUTUBE_CLIENT_SECRET", "secrets/client_secret.json"),
         "yt_token": BASE_DIR / os.getenv("YOUTUBE_TOKEN_FILE", "secrets/youtube_token.json"),
@@ -146,6 +149,8 @@ def load_config() -> dict:
 def _redact(cfg: dict, text: str) -> str:
     """Scrub secret tokens and query-param tokens before logging or returning errors."""
     out = re.sub(r"(access_token|fb_exchange_token|input_token)=[^&\s'\"]+", r"\1=[REDACTED]", str(text))
+    out = re.sub(r"\bBearer\s+\S+", "Bearer [REDACTED]", out, flags=re.I)
+    out = re.sub(r"\bya29\.[A-Za-z0-9._-]+", "[REDACTED_YT_TOKEN]", out)
     for k in ("ig_token", "meta_app_secret", "netlify_token"):
         val = cfg.get(k, "")
         if val:
@@ -500,9 +505,20 @@ def stage_public_mp4_netlify(cfg: dict, video_path: Path) -> tuple[str, str]:
 
 def _record_failed_cleanup(deploy_id: str) -> None:
     p = BASE_DIR / "failed_netlify_cleanups.json"
-    try:
-        items = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
-    except Exception:
+    if p.exists():
+        try:
+            items = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(items, list):
+                raise ValueError("expected JSON list")
+        except Exception as exc:
+            backup = p.with_name(f"{p.name}.corrupt.{int(time.time())}")
+            try:
+                p.replace(backup)
+            except OSError:
+                pass
+            _atomic_write_json(p, [deploy_id])
+            raise RuntimeError(f"Malformed {p.name} quarantined to {backup.name}; recorded {deploy_id} safely: {exc}") from exc
+    else:
         items = []
     if deploy_id not in items:
         items.append(deploy_id)
@@ -805,8 +821,14 @@ def validate_queue_item(item: dict, platforms: set[str]) -> Path:
 
 def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> None:
     """Enforce blocked-creator list (fail closed), campaign rules, and separated reuse permission checks."""
-    strict = os.getenv("REQUIRE_PERMISSION_FLAG", "").strip().lower() in ("1", "true", "yes")
+    raw_req = os.getenv("REQUIRE_PERMISSION_FLAG", "").strip().lower()
+    # Safe by default: strict permission checks stay ON unless explicitly disabled.
+    strict = raw_req not in ("0", "false", "no", "off")
     creator = str(item.get("creator") or "").strip().lower()
+    if strict and not creator:
+        raise PermissionError(
+            f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' is missing creator identity"
+        )
     db_path = BASE_DIR / "creators_db.json"
     rec: dict = {}
     if db_path.exists():
@@ -863,9 +885,14 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
         has_ev_record = any(
             str(ev.get(k) or "").strip() for k in ("granted_by", "reference_url", "scope", "notes", "platforms")
         )
+        item_ev = item.get("permission_evidence") if isinstance(item.get("permission_evidence"), dict) else {}
+        has_item_ev = any(
+            str(item_ev.get(k) or "").strip() for k in ("granted_by", "reference_url", "scope", "notes", "platforms")
+        )
         has_reuse_perm = bool(
             item.get("permission_verified") is True
-            or src_type in explicit_reuse_src
+            or src_type == "campaign_asset"
+            or (src_type == "creator_approved" and (has_item_ev or has_ev_record) and not perm_expired)
             or (creator and db_perm in {"creator_approved", "campaign_eligible"} and has_ev_record and not perm_expired)
         )
         if not has_reuse_perm:
@@ -1275,7 +1302,12 @@ def main() -> int:
                     if item.get("thumbnail_path"):
                         tp = Path(str(item["thumbnail_path"]))
                         tp_res = (BASE_DIR / tp).resolve() if not tp.is_absolute() else tp.resolve()
-                        if tp_res.is_file() and tp_res.is_relative_to(BASE_DIR.resolve()):
+                        clips_root = (BASE_DIR / "clips").resolve()
+                        if (
+                            tp_res.is_file()
+                            and tp_res.suffix.lower() in {".jpg", ".jpeg", ".png"}
+                            and tp_res.is_relative_to(clips_root)
+                        ):
                             thumb_cand = tp_res
                     def _persist_yt(yt_partial: dict) -> None:
                         results["youtube"] = yt_partial

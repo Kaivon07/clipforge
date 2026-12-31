@@ -24,13 +24,17 @@ if (-not (Test-Path ".venv")) {
 $VenvPy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 $VenvCli = Join-Path $PSScriptRoot ".venv\Scripts\clipforge.exe"
 
-Write-Host "[2/4] Installing ClipForge CLI & Python dependencies..."
+Write-Host "[2/4] Installing ClipForge CLI & Python dependencies (from requirements.lock.txt)..."
 & $VenvPy -m pip install --upgrade pip -q
-try {
-    & $VenvPy -m pip install -e ".[reframe]" -q
-} catch {
-    Write-Host "Notice: Optional OpenCV extra failed to install; continuing with base install (wide_fit fallback)."
+if (Test-Path "requirements.lock.txt") {
+    & $VenvPy -m pip install -r requirements.lock.txt -q
+    & $VenvPy -m pip install -e . --no-deps -q
+} else {
     & $VenvPy -m pip install -e . -q
+}
+& $VenvPy -m pip install "opencv-python-headless>=4.8,<5" -q
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Notice: Optional OpenCV extra failed to install; continuing with base install (wide_fit fallback)."
 }
 
 Write-Host "[3/4] Checking media engine (Docker or local ffmpeg + yt-dlp + deno)..."

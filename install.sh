@@ -19,11 +19,16 @@ fi
 # shellcheck disable=SC1091
 source .venv/bin/activate
 
-echo "[2/4] Installing ClipForge CLI & Python dependencies..."
+echo "[2/4] Installing ClipForge CLI & Python dependencies (from requirements.lock.txt)..."
 python -m pip install --upgrade pip -q
-if ! pip install -e ".[reframe]" -q; then
-  echo "Notice: Optional OpenCV extra failed to install; continuing with base install (smart_reframe will use wide_fit fallback)."
+if [ -f "requirements.lock.txt" ]; then
+  pip install -r requirements.lock.txt -q
+  pip install -e . --no-deps -q
+else
   pip install -e . -q
+fi
+if ! pip install "opencv-python-headless>=4.8,<5" -q; then
+  echo "Notice: Optional OpenCV extra failed to install; continuing with base install (smart_reframe will use wide_fit fallback)."
 fi
 
 echo "[3/4] Checking media engine (Docker or local ffmpeg + yt-dlp + deno)..."

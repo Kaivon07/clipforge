@@ -110,7 +110,11 @@ class ClipForgeTests(unittest.TestCase):
                 try:
                     with self.assertRaises(PermissionError):
                         autopost.check_creator_and_campaign_guardrails({"id": "x2", "creator": "CaseOh", "sourcing_type": "official_feed"}, {"youtube"})
-                    autopost.check_creator_and_campaign_guardrails({"id": "x3", "creator": "CaseOh", "sourcing_type": "creator_approved"}, {"youtube"})
+                    with self.assertRaises(PermissionError):
+                        autopost.check_creator_and_campaign_guardrails({"id": "x3_noev", "creator": "CaseOh", "sourcing_type": "creator_approved"}, {"youtube"})
+                    autopost.check_creator_and_campaign_guardrails({"id": "x3", "creator": "CaseOh", "sourcing_type": "creator_approved", "permission_evidence": {"granted_by": "CaseOh"}}, {"youtube"})
+                    with self.assertRaises(PermissionError):
+                        autopost.check_creator_and_campaign_guardrails({"id": "x_empty", "creator": "", "sourcing_type": "creator_approved"}, {"youtube"})
                 finally:
                     os.environ.pop("REQUIRE_PERMISSION_FLAG", None)
 
@@ -150,7 +154,8 @@ class ClipForgeTests(unittest.TestCase):
                     "youtube_description": "D",
                 }]))
                 # Queue has only youtube target, no instagram_caption -> passes when intersected with CLI {"youtube", "instagram"}
-                _, idx = autopost.find_first_runnable_queue_item(q, {"youtube", "instagram"}, dry_run=True)
+                with patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "false"}):
+                    _, idx = autopost.find_first_runnable_queue_item(q, {"youtube", "instagram"}, dry_run=True)
                 self.assertEqual(idx, 0)
 
                 cfg = {"netlify_token": "tok", "netlify_site_id": "site", "netlify_base_url": "https://example.netlify.app"}
@@ -436,8 +441,8 @@ class ClipForgeTests(unittest.TestCase):
             self.assertEqual(rr_local["meta"]["provider"], "lmstudio")
             self.assertEqual(rr_local["selected_idx"], 1)
 
-        # 2. Auto mode falls back to installed agent CLI when no local server or API key exists
-        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto"}, clear=False), \
+        # 2. Auto mode falls back to installed agent CLI when cloud_text/multimodal enabled and no local server or API key exists
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto", "CLIPFORGE_LLM_PRIVACY": "cloud_multimodal"}, clear=False), \
              patch.object(reranker, "discover_local_models", return_value=[]), \
              patch.object(reranker, "_call_agent_cli", return_value=({"best_idx": 1, "verdict": "approve", "reason": "cli pick"}, {"enabled": True, "provider": "agent_cli:claude", "model": "claude"})) as mock_cli:
             rr_cli = reranker.rerank_highlights(cands, creator="CaseOh")
@@ -446,7 +451,7 @@ class ClipForgeTests(unittest.TestCase):
             self.assertEqual(rr_cli["meta"]["provider"], "agent_cli:claude")
 
         # 3. When no local server, API key, or CLI exists -> structured host-agent handoff (never silently skips!)
-        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto"}, clear=False), \
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto", "CLIPFORGE_LLM_PRIVACY": "cloud_multimodal"}, clear=False), \
              patch.object(reranker, "discover_local_models", return_value=[]), \
              patch.object(reranker, "_call_agent_cli", return_value=({}, {"enabled": False, "reason": "no CLI"})):
             rr_hand = reranker.rerank_highlights(cands, creator="CaseOh")
@@ -540,7 +545,7 @@ class ClipForgeTests(unittest.TestCase):
             self.assertNotIn("https://spam.test", rr_sec["selected"]["semantic_reason"])
             self.assertNotIn("@x", rr_sec["selected"]["semantic_reason"])
 
-        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto", "OPENAI_API_KEY": "sk-cloud"}, clear=False), \
+        with patch.dict(os.environ, {**env_clean, "CLIPFORGE_LLM_PROVIDER": "auto", "CLIPFORGE_LLM_PRIVACY": "cloud_multimodal", "OPENAI_API_KEY": "sk-cloud"}, clear=False), \
              patch.object(reranker, "discover_local_models", return_value=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen3.5:4b"]}]), \
              patch.object(reranker, "_call_ollama") as mock_oll, \
              patch.object(reranker, "_call_openai_compatible", return_value=({"qa_pass": True}, {"enabled": True, "provider": "openai", "model": "gpt-4o-mini"})) as mock_cloud:
@@ -867,8 +872,9 @@ class ClipForgeTests(unittest.TestCase):
             self.assertIsNone(old_dec["appeal_score"])
             self.assertEqual(old_dec["selected"]["semantic_score"], 81.0)
 
-            # Handoff preserves candidate_frame_paths for host agent inspection
-            with patch.object(reranker, "_call_llm_json", return_value=({}, {"enabled": False, "reason": "no llm"})):
+            # Handoff preserves candidate_frame_paths for host agent inspection when cloud_multimodal is explicitly opted into
+            with patch.dict(os.environ, {"CLIPFORGE_LLM_PRIVACY": "cloud_multimodal"}), \
+                 patch.object(reranker, "_call_llm_json", return_value=({}, {"enabled": False, "reason": "no llm"})):
                 hand = reranker.rerank_highlights(cands, candidate_frames={0: [f0], 1: [f1]})
             self.assertTrue(hand["needs_agent_rerank"])
             self.assertEqual(hand["candidate_frame_paths"], {0: [str(f0)], 1: [str(f1)]})
@@ -1006,7 +1012,7 @@ class ClipForgeTests(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE(tok_file.stat().st_mode), 0o600)
 
                 # Simulate run 1: c1 uploads YT ok, IG fails -> c1 gets backoff; run 2 picks c2 instead of blocking!
-                with patch.dict(os.environ, {"CLIPFORGE_QUEUE_MAX_ATTEMPTS": "2"}, clear=False), \
+                with patch.dict(os.environ, {"CLIPFORGE_QUEUE_MAX_ATTEMPTS": "2", "REQUIRE_PERMISSION_FLAG": "false"}, clear=False), \
                      patch.object(autopost, "load_preset_defaults", return_value={"youtube_category_id": "22", "default_youtube_tags": ["shorts"], "topic_label": "topic"}), \
                      patch.object(autopost, "upload_youtube", return_value={"video_id": "yt1", "privacy": "private", "url": "u"}) as mock_yt, \
                      patch.object(autopost, "stage_public_mp4_netlify", return_value=("dep1", "https://ex.test/c1.mp4")), \
@@ -2039,7 +2045,8 @@ class ClipForgeTests(unittest.TestCase):
         self.assertIn("opencv-python-headless", docker_src)
         self.assertIn("smart_reframe.py", docker_src)
         install_src = (ROOT / "install.sh").read_text(encoding="utf-8")
-        self.assertIn(".[reframe]", install_src)
+        self.assertIn("requirements.lock.txt", install_src)
+        self.assertIn("opencv-python-headless", install_src)
 
     def test_dec25_zip_audit_fixes_ssrf_llm_analytics_and_ig_pending(self) -> None:
         # 1. SSRF: CGNAT 100.64.0.1 blocked and gaierror fails closed
@@ -2826,10 +2833,12 @@ class ClipForgeTests(unittest.TestCase):
         self.assertTrue(res_gap.get("needs_agent_rerank"))
         self.assertIn("gap", res_gap.get("reason", "").lower())
 
+        # Even under local_only, degenerate descending scores still escalate (while stripping prompt/frames for privacy)
         with patch.dict(os.environ, {"CLIPFORGE_LLM_PRIVACY": "local_only"}):
             with patch.object(reranker, "_call_llm_json", return_value=(fake_degen, fake_meta)):
                 res_priv = reranker.rerank_highlights(shortlist, creator="CaseOh", niche="gaming")
-        self.assertFalse(res_priv.get("needs_agent_rerank"))
+        self.assertTrue(res_priv.get("needs_agent_rerank"))
+        self.assertEqual(res_priv.get("agent_prompt"), "")
 
         # Normal non-monotonic scores keep local decision (no wasted Gemini tokens)
         fake_ok = {
@@ -3734,6 +3743,52 @@ class ClipForgeTests(unittest.TestCase):
         self.assertTrue(seen_cmds)
         self.assertFalse(any("cp" in c for c in seen_cmds), f"Unexpected docker cp: {seen_cmds}")
         self.assertIn("/tmp/cf_probe_123_456/cand_0.mp4", seen_cmds[0])
+
+    def test_dec31_audit_fixes_privacy_permissions_cleanup_and_analytics(self):
+        import autopost
+        import highlights
+        import reranker
+
+        # 1. Missing CLIPFORGE_LLM_PRIVACY defaults to local_only
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLIPFORGE_LLM_PRIVACY", None)
+            self.assertEqual(reranker._llm_privacy_mode(), "local_only")
+
+        # 2. _redact scrubs Bearer and ya29 YouTube tokens
+        red = autopost._redact({}, "Authorization: Bearer abc.def.ghi token=ya29.secret_tok_123")
+        self.assertNotIn("abc.def.ghi", red)
+        self.assertNotIn("ya29.secret_tok_123", red)
+
+        # 3. Invalid YOUTUBE_PRIVACY rejected in load_config()
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            (td / ".env").write_text("YOUTUBE_PRIVACY=publc\n", encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", td), patch.dict(os.environ, {"YOUTUBE_PRIVACY": "publc"}):
+                with self.assertRaises(ValueError):
+                    autopost.load_config()
+
+        # 4. Corrupt failed_netlify_cleanups.json is quarantined, never silently wiped
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            fc = td / "failed_netlify_cleanups.json"
+            fc.write_text("{bad json", encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", td):
+                with self.assertRaises(RuntimeError):
+                    autopost._record_failed_cleanup("dep_new")
+            self.assertEqual(json.loads(fc.read_text(encoding="utf-8")), ["dep_new"])
+            self.assertTrue(list(td.glob("failed_netlify_cleanups.json.corrupt.*")))
+
+        # 5. both_platforms_measured_clips requires non-None yt_views AND ig_views
+        res = highlights.compute_extra_analytics([
+            {"yt_views": None, "ig_views": 500, "composite_score": 50, "yt_avg_view_pct": None, "hook1": "", "yt_title": ""},
+            {"yt_views": 100, "ig_views": 200, "composite_score": 70, "yt_avg_view_pct": 50, "hook1": "", "yt_title": ""},
+        ])
+        self.assertEqual(res["platform_split_performance"]["both_platforms_measured_clips"], 1)
+
+        # 6. clipforge.py fails loudly on unknown flags for non-passthrough subcommands
+        import clipforge
+        with patch.object(sys, "argv", ["clipforge", "queue-list", "--typo-flag"]):
+            self.assertEqual(clipforge.main(), 2)
 
 
 if __name__ == "__main__":

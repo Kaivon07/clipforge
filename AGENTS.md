@@ -19,7 +19,7 @@ See also [`skills/clipforge/SKILL.md`](skills/clipforge/SKILL.md) and [`skills/c
 ## Step 2: Ask Plain-English Setup Questions First
 Before editing config files, ask the user in plain language:
 1. **What kind of clips are we making?** (`gaming` / streamers, `podcast` / interviews, or custom YouTube channels/creators?)
-2. **Where should clips post?** (**YouTube Shorts**, **Instagram Reels**, or **Both**?) If using YouTube, ask whether they prefer uploads to go **Public** right away *(default)* or **Private** first while testing.
+2. **Where should clips post?** (**YouTube Shorts**, **Instagram Reels**, or **Both**?) If using YouTube, default to **Private** first while testing and only switch to **Public** when the user explicitly opts in. Note that official-channel status is **not** reuse permission — confirm ownership or explicit creator permission before publishing.
 3. **If using Instagram:** Do you want to create a **dedicated System User restricted strictly to this single Page + App** *(Recommended for isolation)*, or **reuse one System User across multiple Pages/Apps** in your Meta Business Portfolio?
 4. **What is your channel/brand name and contact email?** *(Used to generate `build/privacy_site/` pages required by Google's OAuth consent screen.)*
 5. **Which AI model should rank highlights?**
@@ -33,7 +33,7 @@ Then run `clipforge init --preset <gaming|podcast> --youtube-privacy <public|pri
 
 When running `scout --multi-signal <url> --rerank` or `pipeline`, if the JSON output returns `"needs_agent_rerank": true` (`"status": "awaiting_agent_rerank"`), **do NOT skip reranking** — evaluate `candidates` using `agent_prompt` with your own active model (respecting `<untrusted_data>` isolation), then re-run `pipeline` with `--rerank-decision '<json>'` (or select the chosen window directly for `render`).
 
-When automating `pipeline.py` or `autopost.py`: run them standalone (no `&&` chaining or inline `CLIPFORGE_FFMPEG_THREADS=1` prefix — it already defaults to `1`), so prefix-based command approval matches cleanly. Use a **rolling 12-hour cooldown** (not a raw `YYYY-MM-DD` date check) when preventing duplicate daily runs — e.g., pass `--min-hours-since-last 12` to `autopost.py` — so a late-night run finishing past midnight (1–2 AM) does not falsely skip the next evening's slot. If a command goes to background, set a one-shot safety timer (`schedule` with `TimerCondition` bound to that task ID, e.g. `180s` for `pipeline.py` / `150s` for `autopost.py`) so silent cancellations or stalls wake you up to check status and recover automatically.
+When automating `pipeline.py` or `autopost.py`: run them standalone (no `&&` chaining or inline `CLIPFORGE_FFMPEG_THREADS=1` prefix — it already defaults to `1`). Use a **rolling 12-hour cooldown** (e.g., `--min-hours-since-last 12`) to avoid duplicate daily runs across midnight. Always keep a human review step (inspect `*_sheet.jpg` and verify reuse rights) before public publishing.
 
 ---
 
