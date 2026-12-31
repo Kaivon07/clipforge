@@ -27,6 +27,15 @@ ClipForge includes root AI onboarding guides ([`AGENTS.md`](AGENTS.md), [`CLAUDE
 
 ---
 
+## Important Safety & Rights Defaults
+
+- **Reuse permission required by default (`REQUIRE_PERMISSION_FLAG=true`):** Official-channel status confirms *source identity*, **not** permission to republish. Record explicit reuse evidence (`approve-creator` / `queue-add` / Dashboard) or use your own footage.
+- **YouTube `private` vs Instagram `public`:** `YOUTUBE_PRIVACY=private` is the default, **but Instagram Reels has no private/draft API** — publishing to `instagram` immediately posts publicly.
+- **Local-only LLM privacy by default (`CLIPFORGE_LLM_PRIVACY=local_only`):** Cloud LLM calls are blocked unless you explicitly opt into `cloud_text` or `cloud_multimodal`.
+- **Human review recommended:** Treat highlight/rerank scores as editorial candidate rankings, not calibrated viral probabilities. Inspect `*_sheet.jpg` and verify rights before publishing publicly.
+
+---
+
 ## Quickstart (Manual Terminal)
 
 ### 1. One-Command Bootstrap

@@ -3206,8 +3206,12 @@ class ClipForgeTests(unittest.TestCase):
         self.assertTrue(res.get("needs_agent_rerank"))
         self.assertTrue(created_dirs and not created_dirs[0].exists())
 
-        # 7. --public-video-url validation
-        self.assertEqual(autopost._validate_public_video_url("https://cdn.example.com/a.mp4"), "https://cdn.example.com/a.mp4")
+        # 7. --public-video-url validation (with DNS resolution mocked for offline test reliability)
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            self.assertEqual(autopost._validate_public_video_url("https://cdn.example.com/a.mp4"), "https://cdn.example.com/a.mp4")
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+            with self.assertRaises(ValueError):
+                autopost._validate_public_video_url("https://evil.example.com/a.mp4")
         for bad in ("http://cdn.example.com/a.mp4", "https://user:pass@cdn.example.com/a.mp4", "https://127.0.0.1/a.mp4", "https://10.0.0.1/a.mp4", "https://localhost/a.mp4"):
             with self.assertRaises(ValueError):
                 autopost._validate_public_video_url(bad)
@@ -3789,6 +3793,141 @@ class ClipForgeTests(unittest.TestCase):
         import clipforge
         with patch.object(sys, "argv", ["clipforge", "queue-list", "--typo-flag"]):
             self.assertEqual(clipforge.main(), 2)
+
+    def test_dec31_second_audit_fixes(self) -> None:
+        import discovery
+
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            orig_ap = autopost.BASE_DIR
+            autopost.BASE_DIR = td
+            try:
+                # F-01: Expired or wrong-platform item-level permission_evidence fails closed in strict mode
+                (td / "creators_db.json").write_text(json.dumps({
+                    "version": 1,
+                    "creators": {"alice": {"creator": "Alice", "permission_status": "official_feed"}},
+                }), encoding="utf-8")
+                with patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "true"}):
+                    with self.assertRaises(PermissionError):
+                        autopost.check_creator_and_campaign_guardrails({
+                            "id": "exp1", "creator": "Alice", "sourcing_type": "creator_approved",
+                            "permission_evidence": {"granted_by": "Alice", "expires_at": "2020-01-01"},
+                        }, {"youtube"})
+                    with self.assertRaises(PermissionError):
+                        autopost.check_creator_and_campaign_guardrails({
+                            "id": "plat1", "creator": "Alice", "sourcing_type": "creator_approved",
+                            "permission_evidence": {"granted_by": "Alice", "platforms": "youtube"},
+                        }, {"instagram"})
+
+                # F-02: Downgrading a creator clears stored permission_evidence and blocks stale reuse
+                discovery.approve_creator(td, "Alice", status="creator_approved", evidence={"granted_by": "Alice", "platforms": "all"})
+                discovery.approve_creator(td, "Alice", status="official_feed")
+                db_after = discovery.load_creator_db(td)
+                self.assertNotIn("permission_evidence", db_after["creators"]["alice"])
+                with patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "true"}):
+                    with self.assertRaises(PermissionError):
+                        autopost.check_creator_and_campaign_guardrails({
+                            "id": "downgraded", "creator": "Alice", "sourcing_type": "creator_approved",
+                        }, {"youtube"})
+
+                # Even if stale DB evidence lingered on official_feed, DB-evidence branch rejects it
+                db_after["creators"]["alice"]["permission_evidence"] = {"granted_by": "Alice"}
+                discovery.save_creator_db(td, db_after)
+                with patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "true"}):
+                    with self.assertRaises(PermissionError):
+                        autopost.check_creator_and_campaign_guardrails({
+                            "id": "stale_ev", "creator": "Alice", "sourcing_type": "creator_approved",
+                        }, {"youtube"})
+
+                # CLIPFORGE_CLEANUP_POSTED_MEDIA defaults to false (keep) in code
+                clip = td / "clips" / "keep.mp4"
+                clip.parent.mkdir(parents=True, exist_ok=True)
+                clip.write_bytes(b"mp4")
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("CLIPFORGE_CLEANUP_POSTED_MEDIA", None)
+                    self.assertEqual(autopost.cleanup_posted_media({"id": "k1"}, clip), [])
+                self.assertTrue(clip.exists())
+
+                # Standalone --cleanup-unused returns 0 without calling find_first_runnable_queue_item / publishing
+                with patch.object(autopost, "load_config", return_value={"ig_ver": "v27.0", "yt_privacy": "private", "yt_made_for_kids": False, "netlify_token": "", "netlify_site_id": "", "netlify_base_url": "", "ig_user_id": "", "ig_token": "", "meta_app_id": "", "meta_app_secret": ""}), \
+                     patch.object(autopost, "retry_failed_netlify_cleanups"), \
+                     patch.object(autopost, "cleanup_unused_media", return_value={"removed_local": ["old.mp4"], "removed_worker_files": 0}) as m_cl, \
+                     patch.object(autopost, "find_first_runnable_queue_item", side_effect=AssertionError("must not publish!")) as m_pub, \
+                     patch.object(sys, "argv", ["autopost", "--cleanup-unused"]):
+                    rc = autopost.main()
+                self.assertEqual(rc, 0)
+                m_cl.assert_called_once()
+                m_pub.assert_not_called()
+
+                # _redact scrubs refresh_token, client_secret, and configured LLM/Twitch secret env vars
+                with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-testsecret999999"}):
+                    red = autopost._redact({}, "refresh_token=r123&client_secret=c456 key=sk-testsecret999999")
+                self.assertNotIn("r123", red)
+                self.assertNotIn("c456", red)
+                self.assertNotIn("sk-testsecret999999", red)
+
+                # F-04: compute_extra_analytics no longer declares a raw cross-platform view winner
+                res_xa = highlights.compute_extra_analytics([
+                    {"yt_views": 500, "ig_views": 5000, "composite_score": 60, "yt_avg_view_pct": 50, "hook1": "", "yt_title": "", "topic": "FPS"},
+                ])
+                self.assertEqual(res_xa["game_or_topic_comparison"][0]["winning_platform"], "not_comparable_cross_platform")
+                self.assertEqual(res_xa["platform_split_performance"]["comparison_basis"], "separate_platform_metrics_not_raw_views")
+            finally:
+                autopost.BASE_DIR = orig_ap
+
+        # Netlify cleanup: corrupt journal still triggers immediate cleanup_netlify_media inside try/except
+        with tempfile.TemporaryDirectory() as td_n:
+            base = Path(td_n)
+            (base / "failed_netlify_cleanups.json").write_text("{corrupt", encoding="utf-8")
+            cfg = {"netlify_token": "t", "netlify_site_id": "s", "netlify_base_url": "https://s.netlify.app"}
+            class _R:
+                def raise_for_status(self): pass
+                def json(self): return {"id": "dep_corrupt_1"}
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost.requests, "post", return_value=_R()), \
+                 patch.object(autopost, "cleanup_netlify_media") as m_del:
+                with self.assertRaises(RuntimeError):
+                    autopost._deploy_netlify_zip(cfg, None, draft=True)
+            m_del.assert_called_once_with(cfg, "dep_corrupt_1")
+
+        # Halt IG when YT fails in same run
+        with tempfile.TemporaryDirectory() as td_yt:
+            base = Path(td_yt)
+            clip = base / "clips" / "c1.mp4"
+            clip.parent.mkdir(parents=True, exist_ok=True)
+            clip.write_bytes(b"mp4")
+            qpath = base / "queue.json"
+            qpath.write_text(json.dumps([{
+                "id": "ytfail1", "status": "pending", "video_path": str(clip),
+                "target_platforms": ["youtube", "instagram"],
+                "youtube_title": "T", "youtube_description": "D", "instagram_caption": "C",
+                "creator": "Alice", "permission_verified": True,
+            }]), encoding="utf-8")
+            (base / "creators_db.json").write_text(json.dumps({"creators": {"alice": {"creator": "Alice", "permission_status": "creator_approved"}}}), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", base), \
+                 patch.object(autopost, "load_config", return_value={"ig_ver": "v27.0", "yt_privacy": "private", "yt_made_for_kids": False, "netlify_token": "nt", "netlify_site_id": "ns", "netlify_base_url": "https://x.netlify.app", "ig_user_id": "u", "ig_token": "t", "meta_app_id": "", "meta_app_secret": ""}), \
+                 patch.object(autopost, "retry_failed_netlify_cleanups"), \
+                 patch.object(autopost, "upload_youtube", side_effect=RuntimeError("yt boom refresh_token=tok_secret")), \
+                 patch.object(autopost, "stage_public_mp4_netlify") as m_stage, \
+                 patch.object(autopost, "upload_instagram_reel") as m_ig, \
+                 patch.object(sys, "argv", ["autopost", "--platforms", "youtube,instagram"]):
+                rc = autopost.main()
+            self.assertEqual(rc, 1)
+            m_stage.assert_not_called()
+            m_ig.assert_not_called()
+            saved_q = json.loads(qpath.read_text(encoding="utf-8"))[0]
+            self.assertNotIn("tok_secret", saved_q.get("last_error", ""))
+
+        # find_audio_peaks respects used_segments
+        fake_stdout = "\n".join(f"lavfi.astats.Overall.RMS_level={-10.0 if 0 <= i < 10 else -30.0}" for i in range(40))
+        class _P:
+            stdout = fake_stdout
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+             patch.object(scout_trends.subprocess, "run", return_value=_P()):
+            res_ap = scout_trends.find_audio_peaks("x.mp4", {}, window_sec=10.0, used_segments=[[0, 12]])
+        for p in res_ap.get("top_audio_peaks", []):
+            self.assertFalse(max(0, p["start_sec"]) < min(12, p["end_sec"]))
 
 
 if __name__ == "__main__":

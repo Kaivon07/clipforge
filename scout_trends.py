@@ -545,7 +545,12 @@ def score_transcript_windows(
     return top
 
 
-def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = None) -> dict:
+def find_audio_peaks(
+    media_path: str,
+    preset: dict,
+    window_sec: float | None = None,
+    used_segments: list[list[float]] | None = None,
+) -> dict:
     """Measure per-second audio RMS loudness spikes via FFmpeg astats (catches non-verbal hype/laughter climaxes)."""
     src = Path(media_path)
     win_sec = float(window_sec or preset.get("transcript_peak_window_sec") or 20.0)
@@ -597,6 +602,8 @@ def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = N
     w_len = max(5, int(round(win_sec)))
     scored = []
     for s in range(0, max(1, len(per_sec) - w_len + 1), 3):
+        if any(len(seg) >= 2 and max(float(s), float(seg[0])) < min(float(s + w_len), float(seg[1])) for seg in (used_segments or [])):
+            continue
         seg = per_sec[s : s + w_len]
         peak_db = max(seg)
         avg_db = sum(seg) / len(seg)
@@ -618,7 +625,7 @@ def find_audio_peaks(media_path: str, preset: dict, window_sec: float | None = N
     for cand in scored:
         if all(abs(cand["start_sec"] - p["start_sec"]) >= 20 for p in top):
             top.append(cand)
-        if len(top) >= 5:
+        if len(top) >= 8:
             break
     return {"media_path": media_path, "median_rms_db": round(med_db, 2), "top_audio_peaks": top}
 
@@ -934,7 +941,7 @@ def find_multi_signal_highlights(
 
     audio_peaks: list[dict] = []
     if media_path and Path(media_path).exists():
-        audio_res = find_audio_peaks(media_path, preset=preset, window_sec=win_sec)
+        audio_res = find_audio_peaks(media_path, preset=preset, window_sec=win_sec, used_segments=blocked)
         audio_peaks = audio_res.get("top_audio_peaks", [])
 
     fused = highlights.fuse_highlight_signals(
@@ -1216,8 +1223,12 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
                     views_30d = int(ana.get("views", 0) or 0) if ana else None
                     iso_dur = (v.get("contentDetails") or {}).get("duration", "")
                     yt_dur_sec = _parse_iso_duration_sec(iso_dur)
-                    # Shorts support up to 180s since Oct 2024; treat unknown duration (e.g. legacy mocks) as comparable.
-                    is_short = (yt_dur_sec <= 180) if yt_dur_sec is not None else True
+                    pub_date_s = str(v["snippet"].get("publishedAt") or "")[:10]
+                    # Oct 15, 2024 Shorts rule: <=180s on/after that date, <=60s prior; require vertical metadata when known.
+                    max_short_dur = 180 if (not pub_date_s or pub_date_s >= "2024-10-15") else 60
+                    render_m = str(meta.get("render_mode") or "").strip().lower()
+                    is_vertical_hint = (render_m in {"split_cam", "blur_card", "face_crop_full"}) if render_m else True
+                    is_short = ((yt_dur_sec <= max_short_dur) if yt_dur_sec is not None else True) and is_vertical_hint
                     yt_rows.append({
                         "video_id": vid,
                         "title": title,
@@ -1414,6 +1425,8 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
     avg_yt_views = round(sum(r["views"] for r in yt_baseline_rows) / len(yt_baseline_rows), 1) if yt_baseline_rows else 0.0
     sorted_yt_views = sorted(r["views"] for r in yt_baseline_rows)
     median_yt_views = round(statistics.median(sorted_yt_views), 1) if sorted_yt_views else 0.0
+    sorted_yt_30d = sorted(r["views_30d"] for r in yt_baseline_rows if r.get("views_30d") is not None)
+    median_yt_views_30d = round(statistics.median(sorted_yt_30d), 1) if sorted_yt_30d else None
     p25_yt_views = round(sorted_yt_views[max(0, (len(sorted_yt_views) - 1) // 4)], 1) if sorted_yt_views else 0.0
     engaged_vals = [r["engaged_views"] for r in yt_baseline_rows if r.get("engaged_views") is not None]
     median_yt_engaged = round(statistics.median(engaged_vals), 1) if engaged_vals else None
@@ -1468,7 +1481,11 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         ig_eng_rate = round(((ig_saved + ig_sh + ig_likes + ig_comm) / ig_r) * 100.0, 2) if (ig_r and ig_r > 0) else 0.0
 
         ret_lift = round(yt_ret - median_yt_ret, 1) if (yt_ret is not None and median_yt_ret is not None) else None
-        view_ratio = round(yt_v / max(1.0, median_yt_views), 2) if median_yt_views > 0 else 1.0
+        yt_v30 = y.get("views_30d")
+        if yt_v30 is not None and median_yt_views_30d and median_yt_views_30d > 0:
+            view_ratio = round(yt_v30 / max(1.0, median_yt_views_30d), 2)
+        else:
+            view_ratio = round(yt_v / max(1.0, median_yt_views), 2) if median_yt_views > 0 else 1.0
         engaged_ratio = (
             round(yt_eng / max(1.0, median_yt_engaged), 2)
             if (yt_eng is not None and median_yt_engaged and median_yt_engaged > 0)
@@ -1484,11 +1501,14 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             if (yt_eng is not None and yt_v > 0)
             else None
         )
+        ig_share_rate = round((ig_sh / ig_r) * 100.0, 2) if (ig_r and ig_r > 0) else 0.0
+        yt_share_denom = yt_eng if (yt_eng and yt_eng > 0) else (yt_v30 if (yt_v30 and yt_v30 > 0) else yt_v)
+        yt_share_rate = round((yt_sh / yt_share_denom) * 100.0, 2) if yt_share_denom > 0 else 0.0
         ret_component = yt_ret if yt_ret is not None else (median_yt_ret if median_yt_ret is not None else 50.0)
         comp_score = round(
             ret_component * 0.45
             + eff_view_ratio * 20.0
-            + min(25.0, save_rate * 5.0 + ig_eng_rate * 2.0 + total_ss * 3.0),
+            + min(25.0, save_rate * 5.0 + ig_share_rate * 5.0 + yt_share_rate * 4.0 + ig_eng_rate * 1.5),
             1,
         )
 

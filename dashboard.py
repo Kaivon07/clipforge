@@ -411,6 +411,17 @@ HTML_PAGE = r"""<!doctype html>
         <div style="flex:1;"><label>Duration (sec)</label><input id="f-dur" type="number" step="0.1" /></div>
         <div style="flex:1;"><label>Hook Text (hook1)</label><input id="f-hook1" /></div>
       </div>
+      <div style="border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem;">
+        <label style="display:flex;align-items:center;gap:.4rem;cursor:pointer;">
+          <input type="checkbox" id="f-perm-verified" style="width:auto;" />
+          Reuse permission verified (required in strict mode if creator lacks DB evidence)
+        </label>
+        <div class="row" style="margin-top:.35rem;">
+          <div style="flex:1;"><label>Granted By</label><input id="f-granted-by" placeholder="e.g. Creator name" /></div>
+          <div style="flex:1;"><label>Expires (YYYY-MM-DD)</label><input id="f-expires-at" placeholder="optional" /></div>
+        </div>
+        <div style="margin-top:.35rem;"><label>Permission Reference URL / Notes</label><input id="f-ref-url" placeholder="https://... or DM/license ref" /></div>
+      </div>
       <div id="form-error" class="muted" style="color:var(--err);"></div>
       <button class="primary" type="submit">Add to Queue</button>
     </form>
@@ -829,6 +840,10 @@ HTML_PAGE = r"""<!doctype html>
             topic: document.getElementById("f-topic").value,
             duration_sec: document.getElementById("f-dur").value,
             hook1: document.getElementById("f-hook1").value,
+            permission_verified: document.getElementById("f-perm-verified").checked,
+            granted_by: document.getElementById("f-granted-by").value,
+            reference_url: document.getElementById("f-ref-url").value,
+            expires_at: document.getElementById("f-expires-at").value,
           }),
         });
         document.getElementById("queue-form").reset();
@@ -847,7 +862,12 @@ HTML_PAGE = r"""<!doctype html>
 
     const pubBtn = document.getElementById("btn-publish-next");
     pubBtn.addEventListener("click", async () => {
-      if (!confirm("Publish the next valid pending item in queue.json to YouTube/Instagram now?")) return;
+      const pending = (STATE && Array.isArray(STATE.queue)) ? STATE.queue.filter(q => (q.status || "pending") === "pending") : [];
+      const nxt = pending[0];
+      const msg = nxt
+        ? `Publish next pending clip?\n\nID: ${nxt.id}\nCreator: ${nxt.creator || "(unset)"}\nPlatforms: ${(nxt.target_platforms || ["youtube", "instagram"]).join(", ")}\nPermission verified: ${nxt.permission_verified ? "yes" : "no"}\n\nNote: Instagram Reels ALWAYS publish publicly immediately (no draft/private API).`
+        : "Publish the next valid pending item in queue.json now?\n\nNote: Instagram Reels ALWAYS publish publicly immediately.";
+      if (!confirm(msg)) return;
       pubBtn.disabled = true;
       pubBtn.textContent = "Publishing...";
       try {
@@ -1008,8 +1028,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _require_dashboard_auth(self) -> bool:
-        """If CLIPFORGE_DASHBOARD_TOKEN is set, require constant-time bearer/header/query token on requests."""
+    def _require_dashboard_auth(self, *, allow_query_bootstrap: bool = False) -> bool:
+        """If CLIPFORGE_DASHBOARD_TOKEN is set, require constant-time header/cookie token (query token only for one-time GET / bootstrap)."""
         auth_tok = os.getenv("CLIPFORGE_DASHBOARD_TOKEN", "").strip()
         if not auth_tok:
             return True
@@ -1018,7 +1038,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             or (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
             or ""
         )
-        if not provided:
+        if not provided and allow_query_bootstrap:
             qp = parse_qs(urlparse(self.path).query)
             provided = (qp.get("token") or [""])[0]
         if not provided:
@@ -1034,7 +1054,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     break
         if provided and hmac.compare_digest(auth_tok, provided):
             return True
-        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Dashboard authentication required (set X-ClipForge-Auth or ?token=...)"})
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Dashboard authentication required (set X-ClipForge-Auth header or cf_auth cookie)"})
         return False
 
     def _require_trusted_request(self) -> bool:
@@ -1075,14 +1095,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if req_path == "/":
-            if not self._require_dashboard_auth():
+            if not self._require_dashboard_auth(allow_query_bootstrap=True):
                 return
             token = getattr(self.server, "csrf_token", "") or ""
+            auth_tok = os.getenv("CLIPFORGE_DASHBOARD_TOKEN", "").strip()
+            if auth_tok and "token" in parse_qs(parsed.query):
+                import hashlib
+                ck_digest = hashlib.sha256(f"{auth_tok}:{token}".encode("utf-8")).hexdigest()
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header("Set-Cookie", f"cf_auth={ck_digest}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
+                self.send_header("Location", "/")
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers(is_html=True)
+                self.end_headers()
+                return
             body = HTML_PAGE.replace("__CF_CSRF_TOKEN__", token).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            auth_tok = os.getenv("CLIPFORGE_DASHBOARD_TOKEN", "").strip()
             if auth_tok:
                 import hashlib
                 ck_digest = hashlib.sha256(f"{auth_tok}:{token}".encode("utf-8")).hexdigest()
@@ -1186,6 +1216,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         entry["duration_sec"] = float(data["duration_sec"])
                     if data.get("render_mode"):
                         entry["render_mode"] = str(data["render_mode"]).strip()
+                    if data.get("permission_verified") is True:
+                        entry["permission_verified"] = True
+                        entry["sourcing_type"] = "creator_approved"
+                    ev_in = {}
+                    for ek in ("granted_by", "reference_url", "expires_at"):
+                        ev_val = str(data.get(ek) or "").strip()
+                        if ev_val:
+                            ev_in[ek] = ev_val
+                    if ev_in:
+                        entry["permission_evidence"] = ev_in
+                        entry.setdefault("sourcing_type", "creator_approved")
                     _ap.check_duplicate_segment(entry)
                     items.append(entry)
                     _ap._atomic_write_json(qpath, items)

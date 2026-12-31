@@ -43,11 +43,13 @@ Never throw raw `.env` key names at the user without explaining the exact page a
 1. **YouTube Upload + Retention Analytics (`secrets/client_secret.json` + OAuth):**
    - Guide them through Google Cloud Console (`youtube.googleapis.com` + `youtubeanalytics.googleapis.com`), **Google Auth Platform -> Audience** (`External` -> click **Publish app** / **In production**), **Branding** (point to their live Netlify site), **Data Access** (`youtube.upload`, `youtube.readonly`, `yt-analytics.readonly`), and **OAuth Desktop App JSON** saved to `secrets/client_secret.json`.
    - Remind them `YOUTUBE_PRIVACY` in `.env` directly sets upload visibility (`public` or `private` per their choice above; YouTube reversed the old unverified-project private lock on Nov 2, 2026), and check **YouTube Studio -> Settings -> Upload defaults** only if they also upload manually in Studio; then run `clipforge auth --reauth` for them.
-2. **Instagram Reels + Insights (`IG_USER_ID` + `Never`-expiring System User Token):**
-   - Explain IG account must be Professional (Creator/Business) linked to a Facebook Page, inside a Meta Business Portfolio with a System User (`Employee` or `Admin`) granted Full Access to your Page & App. Ask the user to choose:
+2. **Instagram Reels + Insights (`IG_USER_ID` + Scoped System User Token):**
+   - Explain IG account must be Professional (Creator/Business) linked to a Facebook Page, inside a Meta Business Portfolio with a System User (`Employee` or `Admin`) assigned strictly to this Page & App where possible:
      - **Option A (Strict Isolation / Recommended):** Assign the System User strictly to the single Facebook Page and single Meta App needed for this channel.
      - **Option B (Shared Portfolio):** Assign or reuse the System User across multiple Pages/Apps in the same Meta Business Portfolio if managing multiple channels together.
-   - Generate a `Never`-expiring token with all 7 permissions (especially `instagram_manage_insights` & `instagram_content_publish`). Save `IG_USER_ID` and `IG_ACCESS_TOKEN` into `.env`.
+   - Prefer an **expiring** token (e.g. 60 days) with periodic rotation and least-privilege scopes (`instagram_content_publish`, `instagram_basic`, `pages_show_list`, `pages_read_engagement`; add `instagram_manage_insights` / `instagram_manage_comments` only if used, and `business_management` only if required by Meta). Avoid unnecessary broad "Full Access" and revoke immediately in Meta Business Settings if `.env` is ever exposed.
+   - **Important:** Instagram Reels has **no private/draft API** — Reels go live publicly immediately even when `YOUTUBE_PRIVACY=private`.
+   - Save `IG_USER_ID` and `IG_ACCESS_TOKEN` into `.env`.
 3. **Netlify Free Staging ($0/mo, 0 Deploy Credits):**
    - Help them deploy `build/privacy_site/` **to production once** on Netlify (note: new Netlify credit-based sites stay private until first production publish, with password/SSO access disabled) and save `NETLIFY_SITE_ID`, `NETLIFY_PUBLIC_BASE_URL`, and `NETLIFY_AUTH_TOKEN` into `.env`.
 

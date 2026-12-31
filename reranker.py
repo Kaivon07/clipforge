@@ -1062,6 +1062,10 @@ def rerank_highlights(
         }
         if c.get("context_snippet"):
             row["context_snippet"] = str(c.get("context_snippet"))[:1200]
+        if isinstance(c.get("raw_scores"), dict) and c["raw_scores"]:
+            row["raw_scores"] = c["raw_scores"]
+        if isinstance(c.get("normalized_scores"), dict) and c["normalized_scores"]:
+            row["normalized_scores"] = c["normalized_scores"]
         if c.get("audio_lift_db") is not None:
             row["audio_lift_db"] = c.get("audio_lift_db")
         if c.get("audio_spike_db") is not None:

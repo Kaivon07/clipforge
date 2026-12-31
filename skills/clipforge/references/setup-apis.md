@@ -18,21 +18,18 @@
    ```
    *(Note: `videos.insert` uses a separate 100 uploads/day bucket at 1 unit/call for public uploads; no API compliance audit is needed for standard personal channel public uploads.)*
 
-## 2. Instagram Graph API (`Never`-Expiring System User Token)
+## 2. Instagram Graph API (Scoped System User Token)
 
 1. Convert your Instagram account to **Professional (Creator or Business)** and link it to a Facebook Page inside your Meta Business Portfolio.
-2. In **Meta Business Settings -> Users -> System Users**, create a System User (`Employee` or `Admin`) and assign Full Access to both your **Facebook Page** and your **Meta App** (with Instagram Graph API added):
-   - **Option A (Strict Isolation):** Assign only this single Facebook Page and single Meta App to the System User.
+2. In **Meta Business Settings -> Users -> System Users**, create a System User (`Employee` or `Admin`) and assign only the permissions/assets needed for your **Facebook Page** and **Meta App** (with Instagram Graph API added):
+   - **Option A (Strict Isolation / Recommended):** Assign only this single Facebook Page and single Meta App to the System User.
    - **Option B (Shared Portfolio):** Assign or reuse one System User across multiple Pages/Apps if you manage several channels under the same Business Portfolio.
-3. Click **Generate new token** with Expiration = **`Never`** and select all 7 permissions:
-   - `instagram_content_publish`
-   - `instagram_basic`
-   - `instagram_manage_insights` *(required for `views`, `reach`, `saved`, `shares`, `total_interactions`)*
-   - `pages_show_list`
-   - `instagram_manage_comments`
-   - `business_management`
-   - `pages_read_engagement`
-4. Save `IG_USER_ID` and `IG_ACCESS_TOKEN` in `.env`.
+3. Prefer generating an **expiring** token (e.g. 60 days) and rotating it regularly; revoke it immediately in Meta Business Settings if `.env` is ever exposed. Select only the permissions you use:
+   - Required for publishing: `instagram_content_publish`, `instagram_basic`, `pages_show_list`, `pages_read_engagement`
+   - Optional insights/comments: `instagram_manage_insights`, `instagram_manage_comments`
+   - Add `business_management` only if Meta requires it for your portfolio setup.
+4. **Warning:** Instagram Reels has **no private/draft API** — published Reels go live publicly immediately even if `YOUTUBE_PRIVACY=private`.
+5. Save `IG_USER_ID` and `IG_ACCESS_TOKEN` in `.env`.
 
 ## 3. Public HTTPS Staging on Netlify ($0/mo, 0 Deploy Credits)
 

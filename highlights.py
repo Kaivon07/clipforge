@@ -130,7 +130,7 @@ def extract_heatmap_peaks(
     for cand in scored:
         if all(abs(cand["start_sec"] - p["start_sec"]) >= 20 for p in top):
             top.append(cand)
-        if len(top) >= 5:
+        if len(top) >= 8:
             break
     return top
 
@@ -258,7 +258,7 @@ def score_live_chat_bursts(
     for cand in scored:
         if all(abs(cand["start_sec"] - p["start_sec"]) >= 20 for p in top):
             top.append(cand)
-        if len(top) >= 5:
+        if len(top) >= 8:
             break
     return top
 
@@ -382,7 +382,7 @@ def fuse_highlight_signals(
         cl["score"] = round(min(100.0, strongest + agreement_bonus), 1)
 
     clusters.sort(key=lambda x: (x["score"], x["signal_agreement_count"], max(x["normalized_scores"].values())), reverse=True)
-    return clusters[:8]
+    return clusters[:12]
 
 
 def classify_hook_style(hook1: str, fallback_title: str = "") -> str:
@@ -452,19 +452,17 @@ def compute_extra_analytics(matched_clips: list[dict], topic_field: str = "topic
     game_comparison = []
     for t_name, rows in topic_split.items():
         stats = _agg_rows(rows)
-        y_avg = stats["avg_yt_views"] or 0.0
-        i_avg = stats["avg_ig_views"] or 0.0
-        winner = "tie" if abs(y_avg - i_avg) < 1.0 else ("instagram" if i_avg > y_avg else "youtube")
         game_comparison.append({
             topic_field: t_name,
             **stats,
             "total_saves_plus_shares": sum(r.get("total_saves_plus_shares") or 0 for r in rows),
-            "winning_platform": winner,
+            "winning_platform": "not_comparable_cross_platform",
         })
     game_comparison.sort(key=lambda x: (x["avg_composite_score"] or 0.0, x["total_saves_plus_shares"]), reverse=True)
 
     platform_split = {
         "both_platforms_measured_clips": both_measured,
+        "comparison_basis": "separate_platform_metrics_not_raw_views",
         "youtube_led_clips": yt_wins,
         "instagram_led_clips": ig_wins,
     }

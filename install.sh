@@ -64,4 +64,5 @@ if [ "$DOCTOR_RC" -eq 0 ]; then
 else
   echo "Setup finished the Python environment, but 'clipforge doctor' reported missing tools or credentials above."
   echo "Fix the highlighted items, then re-run: $REPO_DIR/.venv/bin/clipforge doctor"
+  exit "$DOCTOR_RC"
 fi

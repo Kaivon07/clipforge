@@ -77,6 +77,14 @@ jobs:
           if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
           Write-Host "install.ps1 syntax OK"
 
+  docker-build:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker worker image
+        run: docker build --no-cache -t clipforge-worker:ci .
+
   test-macos:
     # Run macOS weekly / manually so free-tier macOS queue timeouts never cause false red builds on pushes.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

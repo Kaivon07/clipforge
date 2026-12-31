@@ -53,7 +53,7 @@
     </p>
     <ul>
       <li><strong>Instagram Reels Staging (Netlify):</strong> When publishing to Instagram, the operator's rendered MP4 is temporarily uploaded to a Netlify draft deploy-preview HTTPS URL so Meta's Graph API can fetch it. The App attempts to delete the temporary deploy immediately after publishing (with retry tracking on failure).</li>
-      <li><strong>Optional AI Highlight &amp; Vision Checks:</strong> If a cloud LLM or vision provider (e.g., OpenAI, Anthropic, Google Gemini) is configured instead of a local server (e.g., Ollama, LM Studio) — or if <code>CLIPFORGE_LLM_PROVIDER=auto</code> falls back to a cloud API key present in your environment — video metadata, short transcript snippets, and up to 12 rendered JPEG keyframes may be sent to that provider solely for clip ranking or quality checks.</li>
+      <li><strong>Optional AI Highlight &amp; Vision Checks:</strong> By default <code>CLIPFORGE_LLM_PRIVACY=local_only</code> blocks all outbound cloud AI calls. Only if you explicitly opt into <code>cloud_text</code> or <code>cloud_multimodal</code> with a cloud provider (e.g., OpenAI, Anthropic, Google Gemini) may video metadata, short transcript snippets, and (for <code>cloud_multimodal</code>) up to 12 rendered JPEG keyframes be sent to that provider solely for clip ranking or quality checks.</li>
       <li>No third-party viewer personal data is collected, sold, or stored on operator-run external databases. YouTube Analytics v2 metrics typically lag 48&ndash;72 hours.</li>
     </ul>
 

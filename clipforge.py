@@ -341,9 +341,13 @@ def cmd_guide() -> int:
    c. Assign your Facebook Page + Meta App with Full access:
       - Option A (Recommended isolation): assign strictly this 1 Page + 1 App.
       - Option B (Shared portfolio): assign multiple Pages/Apps if managing multiple channels.
-   d. Click "Generate new token" (Expiration = Never) and check ALL 7 permissions:
-      instagram_content_publish, instagram_basic, instagram_manage_insights,
-      pages_show_list, instagram_manage_comments, business_management, pages_read_engagement
+   d. Click "Generate new token" — prefer an **expiring** token (e.g. 60 days) and rotate regularly.
+      Grant only the permissions you need:
+      - Posting + basic read: instagram_content_publish, instagram_basic, pages_show_list, pages_read_engagement
+      - Optional insights/comments: instagram_manage_insights, instagram_manage_comments
+      - Only add business_management if Meta requires it for your portfolio setup (avoid broad "Full Access" across unrelated assets).
+      Revoke the System User token immediately in Meta Business Settings if .env is ever leaked.
+      (WARNING: Instagram Reels have NO private/draft API — published Reels go live publicly immediately!)
    e. Put IG_USER_ID and IG_ACCESS_TOKEN in your .env file (keep IG_GRAPH_VERSION=v27.0).
 
 3) FREE PUBLIC VIDEO STAGING ON NETLIFY ($0/mo, 0 Deploy Credits)
@@ -504,7 +508,9 @@ def _map_container_path(host_path_str: str, container: str, mkdir_parent: bool =
         return (PurePosixPath("/app/clips") / abs_p.relative_to(clips_dir)).as_posix()
 
     if abs_p.exists() and not mkdir_parent:
-        staged = f"/app/assets/_staged_{abs_p.name}"
+        import hashlib
+        digest = hashlib.sha256(str(abs_p).encode("utf-8")).hexdigest()[:8]
+        staged = f"/app/assets/_staged_{digest}_{abs_p.name}"
         subprocess.run(["docker", "exec", container, "mkdir", "-p", "/app/assets"], check=True)
         subprocess.run(["docker", "cp", str(abs_p), f"{container}:{staged}"], check=True)
         return staged
@@ -571,7 +577,24 @@ def cmd_render(extra_args: list[str]) -> int:
         (BASE_DIR / "clips" / "_verify").mkdir(parents=True, exist_ok=True)
         mapped.extend(["--verify-dir", "/app/clips/_verify"])
 
-    proc = subprocess.run(["docker", "exec", container, "python3", "/app/render_clip.py", *mapped])
+    docker_env_args: list[str] = []
+    for _ek in (
+        "CLIPFORGE_FFMPEG_THREADS", "CLIPFORGE_FULL_BLEED", "CLIPFORGE_SMART_REFRAME",
+        "CLIPFORGE_X264_PRESET", "CLIPFORGE_MEDIA_QA", "CLIPFORGE_REFRAME_TIMEOUT",
+        "CLIPFORGE_FONTS_DIR", "CLIPFORGE_YUNET_MODEL",
+    ):
+        _ev = os.getenv(_ek, "").strip()
+        if _ev:
+            docker_env_args.extend(["-e", f"{_ek}={_ev}"])
+
+    verify_requested: Path | None = None
+    for i_orig, tok_orig in enumerate(extra_args):
+        if tok_orig == "--verify-dir" and i_orig + 1 < len(extra_args):
+            verify_requested = Path(extra_args[i_orig + 1])
+        elif tok_orig.startswith("--verify-dir="):
+            verify_requested = Path(tok_orig.split("=", 1)[1])
+
+    proc = subprocess.run(["docker", "exec", *docker_env_args, container, "python3", "/app/render_clip.py", *mapped])
     clips_dir = (BASE_DIR / "clips").resolve()
     if proc.returncode == 0:
         for req_path in (out_requested, thumb_requested):
@@ -581,6 +604,11 @@ def cmd_render(extra_args: list[str]) -> int:
             if clips_dir not in abs_out.parents:
                 abs_out.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["docker", "cp", f"{container}:/app/clips/{abs_out.name}", str(abs_out)], check=True)
+        if verify_requested is not None:
+            abs_v = (BASE_DIR / verify_requested).resolve() if not verify_requested.is_absolute() else verify_requested.resolve()
+            if clips_dir not in abs_v.parents:
+                abs_v.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["docker", "cp", f"{container}:/app/clips/{abs_v.name}/.", str(abs_v)], check=True)
     return proc.returncode
 
 

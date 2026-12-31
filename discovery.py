@@ -213,6 +213,9 @@ def approve_creator(
         if clean_ev:
             clean_ev["recorded_at"] = _now_iso()
             rec["permission_evidence"] = clean_ev
+    elif status in ("official_feed", "unverified_discovery", "blocked"):
+        # Downgrading/revoking clears stale reuse evidence so pending items cannot keep using it.
+        rec.pop("permission_evidence", None)
     save_creator_db(base_dir, db)
     return True
 

@@ -18,6 +18,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import sysconfig
 import tempfile
 from pathlib import Path
@@ -181,7 +182,7 @@ def validate_crop_filter(expr: str, label: str = "crop") -> str:
 
 
 def has_audio_stream(src: Path) -> bool:
-    """Return True only if ffprobe detects an audio stream (fail-safe False triggers silent fallback)."""
+    """Return True if ffprobe detects an audio stream; warn loudly on stderr if ffprobe itself fails."""
     try:
         out = subprocess.check_output(
             [
@@ -193,7 +194,8 @@ def has_audio_stream(src: Path) -> bool:
             stderr=subprocess.DEVNULL,
         )
         return bool(out.strip())
-    except Exception:
+    except Exception as exc:
+        print(f"[render_clip] WARNING: ffprobe audio check failed for {src} ({type(exc).__name__}: {exc}); falling back to silent audio.", file=sys.stderr)
         return False
 
 
@@ -587,6 +589,7 @@ def main() -> None:
     ap.add_argument("--thumb-out", default="", help="Optional cover thumbnail JPEG output path")
     ap.add_argument("--thumb-at", type=float, default=0.8, help="Timestamp (sec inside output) for cover thumbnail")
     ap.add_argument("--verify-dir", default=str(Path(tempfile.gettempdir()) / "clipforge_verify"), help="Directory for 9-frame contact sheet & QA frames")
+    ap.add_argument("--strict-qa", action="store_true", help="Exit non-zero if automated media_qa fails")
     args = ap.parse_args()
 
     prof = load_crop_profile(args.crop_profile, args.crop_profiles_file)
@@ -635,10 +638,14 @@ def main() -> None:
     )
 
     words = []
+    subs_missing = False
     if args.subs_json:
         sp = Path(args.subs_json)
         if sp.exists():
             words = extract_json3_words(sp, args.start, args.dur, args.subs_offset)
+        else:
+            subs_missing = True
+            print(f"[render_clip] WARNING: --subs-json not found ({sp}); rendering without captions.", file=sys.stderr)
 
     words, final_dur = remap_words_for_segments(words, args.start, keep_segments)
 
@@ -846,11 +853,14 @@ def main() -> None:
         "dead_air_segments": len(keep_segments),
         "platform_preset": args.platform_preset,
         "word_captions_count": len(words),
+        "subs_missing": subs_missing,
         "probe": probe,
         "media_qa": media_qa,
         "verify_frames": frames,
         "contact_sheet": contact_sheet,
     }, indent=2))
+    if args.strict_qa and not media_qa.get("ok"):
+        sys.exit(2)
 
 
 if __name__ == "__main__":

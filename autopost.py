@@ -146,14 +146,19 @@ def load_config() -> dict:
     }
 
 
-def _redact(cfg: dict, text: str) -> str:
+def _redact(cfg: dict, text: object) -> str:
     """Scrub secret tokens and query-param tokens before logging or returning errors."""
-    out = re.sub(r"(access_token|fb_exchange_token|input_token)=[^&\s'\"]+", r"\1=[REDACTED]", str(text))
+    out = re.sub(r"(access_token|fb_exchange_token|input_token|refresh_token|client_secret)=[^&\s'\"]+", r"\1=[REDACTED]", str(text))
+    out = re.sub(r'("(?:client_secret|refresh_token|access_token|api_key)"\s*:\s*")[^"]+"', r'\1[REDACTED]"', out, flags=re.I)
     out = re.sub(r"\bBearer\s+\S+", "Bearer [REDACTED]", out, flags=re.I)
     out = re.sub(r"\bya29\.[A-Za-z0-9._-]+", "[REDACTED_YT_TOKEN]", out)
-    for k in ("ig_token", "meta_app_secret", "netlify_token"):
-        val = cfg.get(k, "")
-        if val:
+    secret_vals = [cfg.get(k, "") for k in ("ig_token", "meta_app_secret", "netlify_token")]
+    for env_k in ("TWITCH_CLIENT_SECRET", "CLIPFORGE_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        ev = os.getenv(env_k, "").strip()
+        if len(ev) >= 6:
+            secret_vals.append(ev)
+    for val in secret_vals:
+        if val and len(val) >= 6:
             out = out.replace(val, "[REDACTED]")
     return out
 
@@ -460,9 +465,9 @@ def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool =
         tmp_zip.unlink(missing_ok=True)
     resp.raise_for_status()
     deploy_id = resp.json()["id"]
-    if draft:
-        _record_failed_cleanup(deploy_id)
     try:
+        if draft:
+            _record_failed_cleanup(deploy_id)
         for _ in range(30):
             st = requests.get(
                 f"https://api.netlify.com/api/v1/deploys/{deploy_id}",
@@ -651,6 +656,16 @@ def _validate_public_video_url(url: str) -> str:
     except ValueError as exc:
         if "private/local IP" in str(exc):
             raise
+        # Hostname: resolve DNS and reject any non-public address.
+        import socket
+        try:
+            infos = socket.getaddrinfo(host, p.port or 443, type=socket.SOCK_STREAM)
+        except socket.gaierror as gexc:
+            raise ValueError(f"--public-video-url host '{host}' failed DNS resolution: {gexc}") from gexc
+        for info in infos:
+            rip = ipaddress.ip_address(info[4][0])
+            if rip.is_private or rip.is_loopback or rip.is_link_local or rip.is_unspecified or rip.is_reserved:
+                raise ValueError(f"--public-video-url host '{host}' resolved to private/local IP {rip}")
     return raw
 
 
@@ -853,52 +868,56 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
         explicit_reuse_src = {"creator_approved", "campaign_asset"}
         src_type = str(item.get("sourcing_type") or "").strip().lower()
         db_perm = str(rec.get("permission_status") or "").strip().lower()
-        # Check recorded reuse-permission expiry (fail closed on expired ISO dates).
-        ev = rec.get("permission_evidence") if isinstance(rec.get("permission_evidence"), dict) else {}
-        exp_raw = str(ev.get("expires_at") or "").strip()
-        perm_expired = False
-        if exp_raw:
-            try:
-                exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
-                if exp_dt.tzinfo is None:
-                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-                perm_expired = exp_dt < datetime.now(timezone.utc)
-            except ValueError:
-                perm_expired = True
-        if perm_expired:
-            raise PermissionError(
-                f"REQUIRE_PERMISSION_FLAG enabled: stored permission for '{item.get('creator')}' expired ({exp_raw})"
+        def _check_evidence(ev_obj: dict, label: str) -> tuple[bool, bool]:
+            """Validate expiry and platform scope on one evidence record; returns (has_fields, expired)."""
+            has_fields = any(
+                str(ev_obj.get(k) or "").strip() for k in ("granted_by", "reference_url", "scope", "notes", "platforms")
             )
-        ev_plats_raw = ev.get("platforms")
-        if ev_plats_raw:
-            if isinstance(ev_plats_raw, str):
-                ev_plats = {p.strip().lower() for p in ev_plats_raw.split(",") if p.strip()}
-            elif isinstance(ev_plats_raw, (list, tuple, set)):
-                ev_plats = {str(p).strip().lower() for p in ev_plats_raw if str(p).strip()}
-            else:
-                ev_plats = set()
-            if ev_plats and not (ev_plats & {"all", "any", "*"}) and not platforms.issubset(ev_plats):
+            exp_raw = str(ev_obj.get("expires_at") or "").strip()
+            expired = False
+            if exp_raw:
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    expired = exp_dt < datetime.now(timezone.utc)
+                except ValueError:
+                    expired = True
+            if expired:
                 raise PermissionError(
-                    f"REQUIRE_PERMISSION_FLAG enabled: stored permission for '{item.get('creator')}' "
-                    f"covers {sorted(ev_plats)}, not target platforms {sorted(platforms)}"
+                    f"REQUIRE_PERMISSION_FLAG enabled: {label} permission for '{item.get('creator')}' expired or has invalid date ({exp_raw})"
                 )
-        has_ev_record = any(
-            str(ev.get(k) or "").strip() for k in ("granted_by", "reference_url", "scope", "notes", "platforms")
-        )
+            ev_plats_raw = ev_obj.get("platforms")
+            if ev_plats_raw:
+                if isinstance(ev_plats_raw, str):
+                    ev_plats = {p.strip().lower() for p in ev_plats_raw.split(",") if p.strip()}
+                elif isinstance(ev_plats_raw, (list, tuple, set)):
+                    ev_plats = {str(p).strip().lower() for p in ev_plats_raw if str(p).strip()}
+                else:
+                    ev_plats = set()
+                if ev_plats and not (ev_plats & {"all", "any", "*"}) and not platforms.issubset(ev_plats):
+                    raise PermissionError(
+                        f"REQUIRE_PERMISSION_FLAG enabled: {label} permission for '{item.get('creator')}' "
+                        f"covers {sorted(ev_plats)}, not target platforms {sorted(platforms)}"
+                    )
+            return has_fields, expired
+
+        ev = rec.get("permission_evidence") if isinstance(rec.get("permission_evidence"), dict) else {}
         item_ev = item.get("permission_evidence") if isinstance(item.get("permission_evidence"), dict) else {}
-        has_item_ev = any(
-            str(item_ev.get(k) or "").strip() for k in ("granted_by", "reference_url", "scope", "notes", "platforms")
-        )
+        has_ev_record, ev_expired = _check_evidence(ev, "stored") if ev else (False, False)
+        has_item_ev, item_ev_expired = _check_evidence(item_ev, "item-level") if item_ev else (False, False)
+        db_approved = db_perm in {"creator_approved", "campaign_eligible"}
         has_reuse_perm = bool(
             item.get("permission_verified") is True
             or src_type == "campaign_asset"
-            or (src_type == "creator_approved" and (has_item_ev or has_ev_record) and not perm_expired)
-            or (creator and db_perm in {"creator_approved", "campaign_eligible"} and has_ev_record and not perm_expired)
+            or (src_type == "creator_approved" and has_item_ev and not item_ev_expired)
+            or (creator and db_approved and has_ev_record and not ev_expired)
         )
         if not has_reuse_perm:
             raise PermissionError(
                 f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' requires explicit reuse permission "
-                "(permission_verified=true, sourcing_type=creator_approved|campaign_asset, or creator_approved with permission_evidence in creators_db.json)"
+                "(permission_verified=true, sourcing_type=campaign_asset, valid item-level permission_evidence with creator_approved, "
+                "or creator_approved/campaign_eligible with valid permission_evidence in creators_db.json)"
             )
 
     rules = item.get("campaign_rules")
@@ -1028,7 +1047,7 @@ def append_history(entry: dict) -> None:
 
 def cleanup_posted_media(item: dict, video_path: Path) -> list[str]:
     """Delete local clip/thumbnail/verify artifacts inside clips/ after post_history.json records the upload."""
-    if not _parse_bool_flag(os.getenv("CLIPFORGE_CLEANUP_POSTED_MEDIA", "true"), default=True):
+    if not _parse_bool_flag(os.getenv("CLIPFORGE_CLEANUP_POSTED_MEDIA", "false"), default=False):
         return []
     import shutil
     removed: list[str] = []
@@ -1239,6 +1258,13 @@ def main() -> int:
         with lock_ctx:
             if not args.dry_run:
                 retry_failed_netlify_cleanups(cfg)
+            if args.cleanup_unused:
+                if args.dry_run:
+                    print("Dry run: skipped --cleanup-unused.")
+                    return 0
+                res_cl = cleanup_unused_media(queue_path)
+                print(f"[Cleanup] Standalone unused cleanup removed {len(res_cl['removed_local'])} local, {res_cl['removed_worker_files']} worker artifacts.")
+                return 0
             items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
             if not args.dry_run and queue_path.exists():
                 _atomic_write_json(queue_path, items)
@@ -1330,14 +1356,17 @@ def main() -> int:
                     print(f"[YouTube] Done: {results['youtube']}")
                     _atomic_write_json(queue_path, items)
                 except Exception as exc:
-                    errors.append(f"youtube: {exc}")
-                    print(f"[YouTube] ERROR: {exc}")
+                    msg = _redact(cfg, exc)
+                    errors.append(f"youtube: {msg}")
+                    print(f"[YouTube] ERROR: {msg}")
 
             yt_mismatch = (results.get("youtube") or {}).get("privacy_mismatch")
             if yt_mismatch and not args.allow_privacy_mismatch:
                 errors.append(f"youtube privacy mismatch ({yt_mismatch})")
 
-            if "instagram" in run_platforms and not _platform_upload_succeeded(results, "instagram"):
+            if errors and "instagram" in run_platforms and not _platform_upload_succeeded(results, "instagram"):
+                print("[Instagram] Skipped because YouTube failed or had a privacy mismatch.")
+            elif "instagram" in run_platforms and not _platform_upload_succeeded(results, "instagram"):
                 staged_deploy_id = None
                 try:
                     pub_url = _validate_public_video_url(args.public_video_url) if args.public_video_url else ""
@@ -1378,10 +1407,6 @@ def main() -> int:
                 removed = cleanup_posted_media(item, video_path)
                 if removed:
                     print(f"[Cleanup] Removed posted local artifacts: {', '.join(removed)}")
-                if args.cleanup_unused:
-                    res_cl = cleanup_unused_media(queue_path)
-                    if res_cl["removed_local"] or res_cl["removed_worker_files"]:
-                        print(f"[Cleanup] Removed unused artifacts: {len(res_cl['removed_local'])} local, {res_cl['removed_worker_files']} worker")
                 return 0
 
             if errors:
