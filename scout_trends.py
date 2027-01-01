@@ -352,16 +352,21 @@ _CONT_START_WORDS = {
     "and", "but", "because", "so", "or", "then", "which", "that", "except",
     "however", "otherwise", "instead", "until", "unless", "meaning", "specifically",
 }
+_TRAILING_INCOMPLETE_RE = re.compile(
+    r"(?:\b(?:um|uh|er|like|and|but|so|because|or|that|which|to|of|for)\s*$"
+    r"|\b(?:a couple of things|two things|three things|the reason is|here'?s why|for example)(?:\s+(?:um|uh|er))?\s*$)",
+    re.I,
+)
 
 
 def _end_looks_incomplete(prev_txt: str, next_txt: str, gap: float) -> bool:
-    """Return True when a boundary looks like a setup/cliffhanger rather than a completed thought."""
+    """Return True when a boundary looks like a setup/cliffhanger/mid-list cut rather than a completed thought."""
     p = (prev_txt or "").strip()
     n_word = re.sub(r"[^a-zA-Z']", "", (next_txt or "")).lower()
     if p.endswith(("?", ":", "...", "…", ",", "-", "—")):
         return True
-    # Direct clause continuation right after a period with little pause
-    if gap < 0.70 and n_word in _CONT_START_WORDS:
+    # Auto-subs often lack punctuation: treat following continuation words as incomplete unless after a real period + long pause.
+    if n_word in _CONT_START_WORDS and not (p.endswith((".", "!")) and gap >= 1.8):
         return True
     return False
 
@@ -393,25 +398,30 @@ def _snap_window_to_pauses(words: list[tuple[float, str]], win_start: float, win
                     start_clean.append((abs(cur_t - win_start), cur_t))
             elif is_pause:
                 start_pause.append((abs(cur_t - win_start), cur_t))
-        if (win_end - 4.0) <= cur_t <= (win_end + 10.0):
+        if (win_end - 4.0) <= cur_t <= (win_end + 25.0):
             t_end = _tail_end_time(prev_t, cur_t, gap)
+            is_inc = _end_looks_incomplete(prev_txt, cur_txt, gap)
             if is_sent:
-                if _end_looks_incomplete(prev_txt, cur_txt, gap):
+                if is_inc:
                     end_cont.append((abs(t_end - win_end), t_end))
                 else:
                     end_clean.append((abs(t_end - win_end), t_end))
             elif is_pause:
-                end_pause.append((abs(t_end - win_end), t_end))
+                if is_inc:
+                    end_cont.append((abs(t_end - win_end), t_end))
+                else:
+                    end_pause.append((abs(t_end - win_end), t_end))
 
     start_candidates = start_clean or start_weak or start_pause
-    # Prefer a complete ending after win_end - 4.0 (skipping setup questions/continuations) before falling back
+    # Prefer a complete ending (skipping setup questions/continuations) before falling back
     end_candidates = end_clean or end_pause or end_cont
     snapped_s = min(start_candidates, key=lambda x: x[0])[1] if start_candidates else win_start
     snapped_e = min(end_candidates, key=lambda x: x[0])[1] if end_candidates else win_end
-    max_allowed = min(60.0, max(target_dur * 1.75, target_dur + 12.0))
+    max_allowed = min(58.0, max(target_dur * 1.9, target_dur + 25.0))
     if not (max(8.0, target_dur * 0.65) <= (snapped_e - snapped_s) <= max_allowed):
         return win_start, win_end, False
-    return int(max(0.0, snapped_s) * 100.0 + 1e-6) / 100.0, round(snapped_e, 1), bool(start_candidates or end_candidates)
+    ended_cleanly = bool(end_clean or end_pause)
+    return int(max(0.0, snapped_s) * 100.0 + 1e-6) / 100.0, round(snapped_e, 1), bool(start_candidates and ended_cleanly)
 
 
 def score_transcript_windows(
@@ -480,12 +490,12 @@ def score_transcript_windows(
             early_text = " ".join(early_words)
             late_text = " ".join(late_words)
 
-            early_hooks = len(hook_re.findall(early_text)) + len(contrast_re.findall(early_text))
+            early_hooks = len({m.lower() for m in hook_re.findall(early_text)}) + len({m.lower() for m in contrast_re.findall(early_text)})
             early_nums = len(num_re.findall(early_text))
             early_punct = early_text.count("?") + early_text.count("!")
             opening_hook_score = min(40.0, early_hooks * 10.0 + early_nums * 7.0 + early_punct * 6.0)
 
-            late_hooks = len(hook_re.findall(late_text)) + len(contrast_re.findall(late_text))
+            late_hooks = len({m.lower() for m in hook_re.findall(late_text)}) + len({m.lower() for m in contrast_re.findall(late_text)})
             late_punct = late_text.count("?") + late_text.count("!")
             wpm_early = len([w for w in chunk if w[0] < snapped_s + 0.6 * dur]) / max(0.05, (0.6 * dur) / 60.0)
             wpm_late = len(late_words) / max(0.05, (0.4 * dur) / 60.0)
@@ -500,18 +510,26 @@ def score_transcript_windows(
             else:
                 pacing_score = max(0.0, round(25.0 * (270.0 - wpm) / 65.0, 1))
 
-            total_hooks = len(hook_re.findall(text))
+            total_hooks = len({m.lower() for m in hook_re.findall(text)})
             reaction_hits = len(re.findall(r"\[(?:laughter|applause|cheering|gasp|screaming)\]", text, re.I))
             reaction_bonus = min(12.0, reaction_hits * 4.0)
+            tail_incomplete = bool(_TRAILING_INCOMPLETE_RE.search(text[-80:]))
+            if tail_incomplete:
+                boundary_clean = False
+            incomplete_penalty = (15.0 if payoff_score == 0.0 else 0.0) + (15.0 if tail_incomplete else 0.0)
             composite = round(
-                min(
-                    100.0,
-                    opening_hook_score
-                    + payoff_score
-                    + pacing_score
-                    + min(15.0, total_hooks * 3.0)
-                    + reaction_bonus
-                    + (8.0 if boundary_clean else 0.0),
+                max(
+                    0.0,
+                    min(
+                        100.0,
+                        opening_hook_score
+                        + payoff_score
+                        + pacing_score
+                        + min(15.0, total_hooks * 3.0)
+                        + reaction_bonus
+                        + (8.0 if boundary_clean else 0.0)
+                        - incomplete_penalty,
+                    ),
                 ),
                 1,
             )
@@ -540,7 +558,7 @@ def score_transcript_windows(
     for cand in scored:
         if all(abs(cand["start_sec"] - p["start_sec"]) >= 25 for p in top):
             top.append(cand)
-        if len(top) >= 5:
+        if len(top) >= 8:
             break
     return top
 

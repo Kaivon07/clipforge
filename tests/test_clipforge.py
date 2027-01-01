@@ -3929,6 +3929,51 @@ class ClipForgeTests(unittest.TestCase):
         for p in res_ap.get("top_audio_peaks", []):
             self.assertFalse(max(0, p["start_sec"]) < min(12, p["end_sec"]))
 
+    def test_transcript_dedup_incomplete_pause_and_zero_payoff_guard(self) -> None:
+        # 1. Unpunctuated auto-sub pause before 'and' (>0.70s gap) is still treated as incomplete
+        self.assertTrue(scout_trends._end_looks_incomplete("curiosity", "and", 1.56))
+        self.assertFalse(scout_trends._end_looks_incomplete("problem.", "And", 2.0))
+
+        # 2. Stuttered 'why why why' cannot triple-count opening_hook_score or outscore a real payoff
+        words = []
+        t = 122.0
+        for w in "why why why did you write a book called the personal MBA it is a world class business book that sold a million copies but why why did you feel compelled to write that book sure a couple of things um curiosity".split():
+            words.append((round(t, 2), w))
+            t += 0.65
+        # Long 1.56s pause followed by 'and persistence...'
+        t += 1.56
+        for w in "and persistence and I was solving my own problem so right after school I got a job.".split():
+            words.append((round(t, 2), w))
+            t += 0.45
+        cands = scout_trends.score_transcript_windows(words, [], {"hook_keywords": ["why", "million"], "transcript_min_words": 15}, window_sec=26.0)
+        self.assertTrue(cands)
+        # Dedup: 'why' repeated 5x must not produce opening_hook_score >= 30 solely from 'why'
+        stutter = next((c for c in cands if c["start_sec"] < 126.0), cands[0])
+        self.assertLessEqual(stutter["opening_hook_score"], 20.0)
+        # Zero-payoff setup ending right before 'and' gets penalized (not 78.0!)
+        if stutter["payoff_score"] == 0.0:
+            self.assertLess(stutter["score"], 60.0)
+
+        # 3. highlights.fuse_highlight_signals propagates payoff_score / boundary_clean, and reranker favors complete candidate
+        fused = highlights.fuse_highlight_signals(transcript_peaks=[
+            {"start_sec": 122.0, "end_sec": 149.0, "score": 78.0, "opening_hook_score": 30.0, "payoff_score": 0.0, "boundary_clean": False, "snippet": "why did you write a book? sure a couple of things um curiosity"},
+            {"start_sec": 300.0, "end_sec": 330.0, "score": 72.0, "opening_hook_score": 15.0, "payoff_score": 24.0, "boundary_clean": True, "snippet": "most people get this wrong. here is the real rule that works!"},
+        ])
+        self.assertEqual(fused[0]["payoff_score"], 0.0)
+        self.assertIs(fused[0]["boundary_clean"], False)
+        import reranker
+        rr = reranker.apply_external_rerank_decision(json.dumps({
+            "best_idx": 0, "verdict": "approve", "reason": "ok",
+            "appeal_score": 82, "retention_score": 78, "sharing_score": 65,
+            "candidate_scores": [
+                {"idx": 0, "appeal_score": 82, "retention_score": 78, "sharing_score": 65},
+                {"idx": 1, "appeal_score": 76, "retention_score": 75, "sharing_score": 62},
+            ],
+            "hook1": "TEST HOOK", "youtube_title": "Test Title",
+        }), fused)
+        self.assertTrue(rr["reranked"])
+        self.assertEqual(rr["selected"]["start_sec"], 300.0)
+
 
 if __name__ == "__main__":
     unittest.main()

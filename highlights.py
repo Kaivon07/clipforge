@@ -337,6 +337,9 @@ def fuse_highlight_signals(
                         cl["snippet"] = cand["snippet"]
                         if cand.get("context_snippet"):
                             cl["context_snippet"] = cand["context_snippet"]
+                        for _tk in ("opening_hook_score", "payoff_score", "boundary_clean"):
+                            if cand.get(_tk) is not None:
+                                cl[_tk] = cand[_tk]
                         cl["start_sec"] = cs  # prefer pause-aligned speech boundaries (preserving decimals)
                         cl["end_sec"] = ce
                         cl["duration_sec"] = round(float(ce - cs), 1)
@@ -363,6 +366,9 @@ def fuse_highlight_signals(
                 item_cl["context_snippet"] = cand["context_snippet"]
             if sig_name == "transcript":
                 item_cl["_best_tr_raw"] = raw_score
+                for _tk in ("opening_hook_score", "payoff_score", "boundary_clean"):
+                    if cand.get(_tk) is not None:
+                        item_cl[_tk] = cand[_tk]
             elif sig_name == "heatmap":
                 item_cl["_best_hm_raw"] = raw_score
             clusters.append(item_cl)
