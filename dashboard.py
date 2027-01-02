@@ -395,7 +395,7 @@ HTML_PAGE = r"""<!doctype html>
       </div>
       <input type="hidden" id="f-video-path" />
       <div><label>Clip ID</label><input id="f-id" required /></div>
-      <div><label>Target Platforms (youtube, instagram)</label><input id="f-platforms" value="youtube,instagram" required /></div>
+      <div><label>Target Platforms (youtube, instagram — instagram is always public)</label><input id="f-platforms" value="youtube" required /></div>
       <div><label>Scheduled Date (optional YYYY-MM-DD)</label><input id="f-date" placeholder="Leave blank for immediate" /></div>
       <div>
         <div class="row"><label style="margin:0;">YouTube Title (&lt; 55 chars recommended)</label><span id="yt-len" class="muted" style="font-size:.75rem;">0 / 55</span></div>
@@ -864,14 +864,16 @@ HTML_PAGE = r"""<!doctype html>
     pubBtn.addEventListener("click", async () => {
       const pending = (STATE && Array.isArray(STATE.queue)) ? STATE.queue.filter(q => (q.status || "pending") === "pending") : [];
       const nxt = pending[0];
-      const msg = nxt
-        ? `Publish next pending clip?\n\nID: ${nxt.id}\nCreator: ${nxt.creator || "(unset)"}\nPlatforms: ${(nxt.target_platforms || ["youtube", "instagram"]).join(", ")}\nPermission verified: ${nxt.permission_verified ? "yes" : "no"}\n\nNote: Instagram Reels ALWAYS publish publicly immediately (no draft/private API).`
-        : "Publish the next valid pending item in queue.json now?\n\nNote: Instagram Reels ALWAYS publish publicly immediately.";
+      if (!nxt) {
+        showLog("Publish", "No pending clips in queue.json.");
+        return;
+      }
+      const msg = `Publish this exact pending clip?\n\nID: ${nxt.id}\nTitle: ${nxt.youtube_title || "(none)"}\nCreator: ${nxt.creator || "(unset)"}\nPlatforms: ${(nxt.target_platforms || ["youtube"]).join(", ")}\nPermission verified: ${nxt.permission_verified ? "yes" : "no"}\n\nNote: Instagram Reels ALWAYS publish publicly immediately (no draft/private API).`;
       if (!confirm(msg)) return;
       pubBtn.disabled = true;
       pubBtn.textContent = "Publishing...";
       try {
-        const res = await api("/api/publish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
+        const res = await api("/api/publish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false, item_id: nxt.id }) });
         showLog("Publish Output (exit " + res.returncode + ")", res.output);
         await refresh();
       } catch (err) {
@@ -1102,8 +1104,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if auth_tok and "token" in parse_qs(parsed.query):
                 import hashlib
                 ck_digest = hashlib.sha256(f"{auth_tok}:{token}".encode("utf-8")).hexdigest()
+                sec_attr = "; Secure" if os.getenv("CLIPFORGE_DASHBOARD_HTTPS", "").strip().lower() in ("1", "true", "yes") else ""
                 self.send_response(HTTPStatus.SEE_OTHER)
-                self.send_header("Set-Cookie", f"cf_auth={ck_digest}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
+                self.send_header("Set-Cookie", f"cf_auth={ck_digest}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{sec_attr}")
                 self.send_header("Location", "/")
                 self.send_header("Cache-Control", "no-store")
                 self._send_security_headers(is_html=True)
@@ -1116,7 +1119,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if auth_tok:
                 import hashlib
                 ck_digest = hashlib.sha256(f"{auth_tok}:{token}".encode("utf-8")).hexdigest()
-                self.send_header("Set-Cookie", f"cf_auth={ck_digest}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
+                sec_attr = "; Secure" if os.getenv("CLIPFORGE_DASHBOARD_HTTPS", "").strip().lower() in ("1", "true", "yes") else ""
+                self.send_header("Set-Cookie", f"cf_auth={ck_digest}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{sec_attr}")
             self._send_security_headers(is_html=True)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1318,6 +1322,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 cmd = [sys.executable, str(PKG_DIR / "autopost.py")]
                 if data.get("dry_run"):
                     cmd.append("--dry-run")
+                if data.get("item_id"):
+                    cmd.extend(["--item-id", str(data["item_id"]).strip()])
                 sub_env = os.environ.copy()
                 sub_env["CLIPFORGE_BASE_DIR"] = str(base_dir)
                 proc = subprocess.Popen(cmd, cwd=base_dir, env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1376,15 +1382,18 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def serve_dashboard(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> int:
-    if not _is_loopback_host(host) and os.getenv("CLIPFORGE_ALLOW_REMOTE_DASHBOARD", "").strip().lower() not in ("1", "true", "yes"):
-        print(
-            f"Refusing to bind unauthenticated dashboard to non-loopback host '{host}'. "
-            "Use 127.0.0.1/localhost (recommended), or set CLIPFORGE_ALLOW_REMOTE_DASHBOARD=1 only behind an authenticated proxy/VPN.",
-            file=sys.stderr,
-        )
-        return 1
     base_dir = _base_dir()
     load_dotenv(base_dir / ".env", override=False)
+    if not _is_loopback_host(host):
+        allow_remote = os.getenv("CLIPFORGE_ALLOW_REMOTE_DASHBOARD", "").strip().lower() in ("1", "true", "yes")
+        auth_tok = os.getenv("CLIPFORGE_DASHBOARD_TOKEN", "").strip()
+        if not allow_remote or not auth_tok:
+            print(
+                f"Refusing to bind unauthenticated dashboard to non-loopback host '{host}'. "
+                "Use 127.0.0.1/localhost (recommended), or set BOTH CLIPFORGE_ALLOW_REMOTE_DASHBOARD=1 and CLIPFORGE_DASHBOARD_TOKEN behind TLS/VPN.",
+                file=sys.stderr,
+            )
+            return 1
     server = ThreadingHTTPServer((host, port), DashboardHandler)
     server.base_dir = base_dir  # type: ignore[attr-defined]
     server.csrf_token = secrets.token_urlsafe(32)  # type: ignore[attr-defined]

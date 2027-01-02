@@ -10,6 +10,9 @@ creators_db.json
 clip_feedback.json
 failed_netlify_cleanups.json
 .publish.lock
+.sub_cache/
+client_secret*.json
+*token*.json
 post_history.json
 queue.json
 assets/

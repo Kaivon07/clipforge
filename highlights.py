@@ -340,16 +340,19 @@ def fuse_highlight_signals(
                         for _tk in ("opening_hook_score", "payoff_score", "boundary_clean"):
                             if cand.get(_tk) is not None:
                                 cl[_tk] = cand[_tk]
-                        cl["start_sec"] = cs  # prefer pause-aligned speech boundaries (preserving decimals)
-                        cl["end_sec"] = ce
-                        cl["duration_sec"] = round(float(ce - cs), 1)
-                elif sig_name == "heatmap" and "transcript" not in cl["signals_matched"]:
-                    prev_hm_raw = cl.get("_best_hm_raw", -1.0)
+                        # Never slide off a stronger crowd-replay heatmap window onto a weaker transcript window.
+                        if "heatmap" not in cl["signals_matched"] or raw_score >= float(cl.get("_best_hm_raw") or -1.0):
+                            cl["start_sec"] = cs
+                            cl["end_sec"] = ce
+                            cl["duration_sec"] = round(float(ce - cs), 1)
+                elif sig_name == "heatmap":
+                    prev_hm_raw = float(cl.get("_best_hm_raw") or -1.0)
                     if is_new_sig or raw_score > prev_hm_raw:
                         cl["_best_hm_raw"] = raw_score
-                        cl["start_sec"] = cs
-                        cl["end_sec"] = ce
-                        cl["duration_sec"] = round(float(ce - cs), 1)
+                        if "transcript" not in cl["signals_matched"] or raw_score > float(cl.get("_best_tr_raw") or -1.0):
+                            cl["start_sec"] = cs
+                            cl["end_sec"] = ce
+                            cl["duration_sec"] = round(float(ce - cs), 1)
                 placed = True
                 break
         if not placed:
@@ -396,12 +399,11 @@ def classify_hook_style(hook1: str, fallback_title: str = "") -> str:
     h1 = (hook1 or "").strip()
     if not h1:
         return "no_hook_text"
-    probe_t = h1 or (fallback_title or "").strip()
-    if "?" in probe_t:
+    if "?" in h1:
         return "question_hook"
-    if re.search(r"\d", probe_t):
+    if re.search(r"\d", h1):
         return "number_or_stat_hook"
-    if "!" in probe_t or any(len(tok) >= 3 and tok.isupper() and tok.isalpha() for tok in h1.split()):
+    if "!" in h1 or any(len(tok) >= 3 and tok.isupper() and tok.isalpha() for tok in h1.split()):
         return "exclamation_or_caps_hook"
     return "statement_hook"
 

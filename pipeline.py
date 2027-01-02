@@ -830,7 +830,10 @@ def run_pipeline(
     sec_e = int(clip_start) + int(round(clip_dur)) + 10
 
     video_url = scout_trends.validate_media_url(video_url)
-    if "youtube.com/watch" not in video_url and hasattr(scout_trends, "resolve_and_verify_media_redirects"):
+    from urllib.parse import urlparse as _up
+    _parsed_vu = _up(video_url)
+    _is_yt_watch = (_parsed_vu.hostname or "").lower() in {"youtube.com", "www.youtube.com", "m.youtube.com"} and _parsed_vu.path == "/watch"
+    if not _is_yt_watch and hasattr(scout_trends, "resolve_and_verify_media_redirects"):
         video_url = scout_trends.resolve_and_verify_media_redirects(video_url)
     cached_sub_raw = str(ms.get("cached_sub_path") or "").strip()
     cached_sub = Path(cached_sub_raw) if cached_sub_raw else None
@@ -1241,7 +1244,7 @@ def run_pipeline(
                 "status": "pending",
                 "scheduled_date": "",
                 "video_path": str(out_mp4.resolve()),
-                "target_platforms": ["youtube", "instagram"],
+                "target_platforms": ["youtube"],
                 "youtube_title": yt_suggested,
                 "youtube_description": copy_pkg["youtube_description"],
                 "youtube_tags": copy_pkg["youtube_tags"],

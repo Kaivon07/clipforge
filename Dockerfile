@@ -42,7 +42,7 @@ COPY crop_profiles.json /app/crop_profiles.json
 
 ARG UID=1000
 ARG GID=1000
-RUN test "${UID}" -ne 0 || (echo "ERROR: CLIPFORGE_UID must not be 0 (root)" >&2 && exit 1) \
+RUN test "${UID}" -ne 0 && test "${GID}" -ne 0 || (echo "ERROR: CLIPFORGE_UID and CLIPFORGE_GID must not be 0 (root)" >&2 && exit 1) \
     && groupadd -g "${GID}" -o clipforge && useradd -m -u "${UID}" -g "${GID}" -o clipforge \
     && mkdir -p /app/assets /app/clips /tmp/clipforge_verify \
     && chown -R clipforge:clipforge /app /tmp/clipforge_verify

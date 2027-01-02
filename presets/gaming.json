@@ -17,12 +17,12 @@
   "default_target_duration": "16-24s",
   "hook_keywords": [
     "no way", "oh my", "insane", "clutch", "one v", "ace", "unbelievable",
-    "never", "impossible", "dead", "let's go", "scared", "plot twist", "he's one", "throw"
+    "impossible", "let's go", "scared", "plot twist", "he's one"
   ],
   "hook_keywords_by_lang": {
     "en": [
       "no way", "oh my", "insane", "clutch", "one v", "ace", "unbelievable",
-      "never", "impossible", "dead", "let's go", "scared", "plot twist", "he's one", "throw"
+      "impossible", "let's go", "scared", "plot twist", "he's one"
     ],
     "hi": [
       "रुको", "भाई", "क्या", "अरे", "सच में", "कमाल", "ध्यान", "खतरनाक",

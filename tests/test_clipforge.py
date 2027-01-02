@@ -353,10 +353,10 @@ class ClipForgeTests(unittest.TestCase):
             rr_bad = reranker.rerank_highlights([{"start_sec": 10, "end_sec": 30, "score": 80}])
             self.assertFalse(rr_bad["reranked"])
 
-        # 2. Empty target_platforms stays empty; None defaults to both
+        # 2. Empty target_platforms stays empty; None defaults to youtube-only (IG is always public)
         self.assertEqual(autopost._parse_targets([]), set())
         self.assertEqual(autopost._parse_targets(""), set())
-        self.assertEqual(autopost._parse_targets(None), {"youtube", "instagram"})
+        self.assertEqual(autopost._parse_targets(None), {"youtube"})
 
         # 3. Legacy discovered official_feed is ignored by _verified_official_ids
         legacy_db = {"creators": {
@@ -1018,7 +1018,7 @@ class ClipForgeTests(unittest.TestCase):
                      patch.object(autopost, "stage_public_mp4_netlify", return_value=("dep1", "https://ex.test/c1.mp4")), \
                      patch.object(autopost, "cleanup_netlify_media", return_value=True), \
                      patch.object(autopost, "upload_instagram_reel", side_effect=RuntimeError("Meta API 500")), \
-                     patch.object(sys, "argv", ["autopost.py"]):
+                     patch.object(sys, "argv", ["autopost.py", "--platforms", "youtube,instagram"]):
                     rc1 = autopost.main()
                     self.assertEqual(rc1, 1)
                     q_after_1 = json.loads(qpath.read_text(encoding="utf-8"))
@@ -2029,7 +2029,7 @@ class ClipForgeTests(unittest.TestCase):
             ],
         )
         top = fused[0]
-        self.assertEqual(top["start_sec"], 102.6)  # decimal transcript start preserved!
+        self.assertEqual(top["start_sec"], 100.4)  # stronger decimal heatmap start preserved over weaker transcript!
         self.assertIn("normalized_scores", top)
         self.assertEqual(top["signal_agreement_count"], 2)
         low_hm = next(c for c in fused if c["start_sec"] == 200.0)
@@ -2071,10 +2071,10 @@ class ClipForgeTests(unittest.TestCase):
                 self.assertFalse(meta["enabled"])
                 mock_run.assert_not_called()
 
-        # 3. highlights: duration_sec recalculated when transcript overrides heatmap cluster boundaries
+        # 3. highlights: duration_sec recalculated when equal/stronger transcript overrides heatmap cluster boundaries
         fused = highlights.fuse_highlight_signals(
             heatmap_peaks=[{"start_sec": 100.0, "end_sec": 120.0, "score": 90.0}],
-            transcript_peaks=[{"start_sec": 102.5, "end_sec": 131.0, "score": 85.0, "snippet": "full arc"}],
+            transcript_peaks=[{"start_sec": 102.5, "end_sec": 131.0, "score": 95.0, "snippet": "full arc"}],
         )
         self.assertEqual(fused[0]["start_sec"], 102.5)
         self.assertEqual(fused[0]["end_sec"], 131.0)
@@ -2685,7 +2685,7 @@ class ClipForgeTests(unittest.TestCase):
         # 7. scout_trends copies predicted reranker scores into enriched_hist (fixes dead reranker_calibration)
         st_src = (ROOT / "scout_trends.py").read_text(encoding="utf-8")
         self.assertIn('"appeal_score": h.get("appeal_score")', st_src)
-        self.assertIn('dur_measured >= 3', st_src)
+        self.assertIn('dur_measured >= 10', st_src)
 
         # 8. highlights live chat caps single-author velocity & reaction spam AND anonymous reaction spam
         spam_chat = "\n".join(
@@ -3902,6 +3902,7 @@ class ClipForgeTests(unittest.TestCase):
                 "target_platforms": ["youtube", "instagram"],
                 "youtube_title": "T", "youtube_description": "D", "instagram_caption": "C",
                 "creator": "Alice", "permission_verified": True,
+                "permission_evidence": {"granted_by": "Alice", "platforms": "all"},
             }]), encoding="utf-8")
             (base / "creators_db.json").write_text(json.dumps({"creators": {"alice": {"creator": "Alice", "permission_status": "creator_approved"}}}), encoding="utf-8")
             with patch.object(autopost, "BASE_DIR", base), \
@@ -3973,6 +3974,101 @@ class ClipForgeTests(unittest.TestCase):
         }), fused)
         self.assertTrue(rr["reranked"])
         self.assertEqual(rr["selected"]["start_sec"], 300.0)
+
+    def test_jan2_audit_fixes(self) -> None:
+        import clipforge
+        import dashboard
+        import reranker
+
+        # 1. Anthropic claude-*-5-5 payload omits deprecated temperature param
+        captured = {}
+        class _AR:
+            def raise_for_status(self): pass
+            def json(self): return {"content": [{"text": "{}"}]}
+        def _fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+            captured["json"] = json
+            return _AR()
+        with patch.object(reranker.requests, "post", side_effect=_fake_post):
+            reranker._call_anthropic("sk-ant-test", "claude-haiku-5-5", "hi")
+        self.assertNotIn("temperature", captured["json"])
+
+        # 2. Remote dashboard refuses non-loopback bind even with ALLOW_REMOTE=1 if token is missing
+        with patch.dict(os.environ, {"CLIPFORGE_ALLOW_REMOTE_DASHBOARD": "1", "CLIPFORGE_DASHBOARD_TOKEN": ""}):
+            self.assertEqual(dashboard.serve_dashboard("0.0.0.0", 0, open_browser=False), 1)
+
+        # 3. Bare permission_verified=True & bare campaign_asset rejected; self_owned allowed
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            (td / "creators_db.json").write_text(json.dumps({
+                "creators": {"alice": {"creator": "Alice", "permission_status": "official_feed"}}
+            }), encoding="utf-8")
+            with patch.object(autopost, "BASE_DIR", td), patch.dict(os.environ, {"REQUIRE_PERMISSION_FLAG": "true"}):
+                with self.assertRaises(PermissionError):
+                    autopost.check_creator_and_campaign_guardrails({"id": "b1", "creator": "Alice", "permission_verified": True}, {"youtube"})
+                with self.assertRaises(PermissionError):
+                    autopost.check_creator_and_campaign_guardrails({"id": "b2", "creator": "Alice", "sourcing_type": "campaign_asset"}, {"youtube"})
+                autopost.check_creator_and_campaign_guardrails({"id": "ok_own", "creator": "Alice", "sourcing_type": "self_owned"}, {"youtube"})
+
+            # 4. cleanup_unused_media fails closed on missing queue.json and previews under dry_run=True
+            with patch.object(autopost, "BASE_DIR", td):
+                with self.assertRaises(RuntimeError):
+                    autopost.cleanup_unused_media(td / "missing_queue.json", include_worker=False)
+                clips = td / "clips"
+                clips.mkdir(parents=True, exist_ok=True)
+                old_f = clips / "old.mp4"
+                old_f.write_bytes(b"x")
+                qp = td / "queue.json"
+                qp.write_text("[]\n", encoding="utf-8")
+                res_dry = autopost.cleanup_unused_media(qp, include_worker=False, dry_run=True)
+                self.assertIn("old.mp4", res_dry["removed_local"])
+                self.assertTrue(old_f.exists())
+
+                # 5. cleanup_posted_media glob uses stem_* so clip1 does not delete clip10_sheet.jpg
+                vdir = clips / "_verify"
+                vdir.mkdir(parents=True, exist_ok=True)
+                c1_sheet = vdir / "clip1_sheet.jpg"
+                c10_sheet = vdir / "clip10_sheet.jpg"
+                c1_sheet.write_bytes(b"1")
+                c10_sheet.write_bytes(b"10")
+                with patch.dict(os.environ, {"CLIPFORGE_CLEANUP_POSTED_MEDIA": "true"}):
+                    autopost.cleanup_posted_media({"id": "clip1"}, clips / "clip1.mp4")
+                self.assertFalse(c1_sheet.exists())
+                self.assertTrue(c10_sheet.exists())
+
+                # 6. append_history deduplicates by id
+                autopost.append_history({"id": "dup1", "status": "posted"})
+                autopost.append_history({"id": "dup1", "status": "posted"})
+                h_rows = json.loads((td / "post_history.json").read_text(encoding="utf-8"))
+                self.assertEqual(len([r for r in h_rows if r.get("id") == "dup1"]), 1)
+
+                # 7. --item-id returns 1 if requested item isn't pending
+                with patch.object(autopost, "load_config", return_value={"ig_ver": "v27.0", "yt_privacy": "private", "yt_made_for_kids": False, "netlify_token": "", "netlify_site_id": "", "netlify_base_url": "", "ig_user_id": "", "ig_token": "", "meta_app_id": "", "meta_app_secret": ""}), \
+                     patch.object(autopost, "retry_failed_netlify_cleanups"), \
+                     patch.object(sys, "argv", ["autopost", "--item-id", "does_not_exist"]):
+                    self.assertEqual(autopost.main(), 1)
+
+        # 8. Stronger heatmap window is not overwritten by weaker overlapping transcript window
+        fused = highlights.fuse_highlight_signals(
+            heatmap_peaks=[{"start_sec": 100.0, "end_sec": 125.0, "score": 95.0}],
+            transcript_peaks=[{"start_sec": 108.0, "end_sec": 133.0, "score": 60.0, "snippet": "hi"}],
+        )
+        self.assertEqual(fused[0]["start_sec"], 100.0)
+        self.assertEqual(fused[0]["snippet"], "hi")
+
+        # 9. find_audio_peaks drops flat/quiet noise windows below floor
+        flat_out = "\n".join("lavfi.astats.Overall.RMS_level=-20.0" for _ in range(35))
+        class _PF:
+            stdout = flat_out
+        with patch.object(scout_trends, "resolve_worker_mode", return_value=("local", "")), \
+             patch.object(scout_trends.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+             patch.object(scout_trends.subprocess, "run", return_value=_PF()):
+            res_flat = scout_trends.find_audio_peaks("flat.mp4", {}, window_sec=10.0)
+        self.assertEqual(res_flat["top_audio_peaks"], [])
+
+        # 10. Container name starting with '-' rejected without invoking docker
+        with patch.object(clipforge.shutil, "which", return_value="/usr/bin/docker"), \
+             patch.object(clipforge.subprocess, "check_output", side_effect=AssertionError("must not exec docker")):
+            self.assertFalse(clipforge._docker_container_running("-bad"))
 
 
 if __name__ == "__main__":

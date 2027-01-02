@@ -447,8 +447,13 @@ def score_transcript_windows(
         for extra in (by_lang.get(lp) or []):
             if extra and extra not in kw_merged:
                 kw_merged.append(extra)
-    # Also include Devanagari/Hindi keywords automatically if script appears in transcript
-    if by_lang.get("hi") and any("\u0900" <= ch <= "\u097f" for _, w in words[:80] for ch in w):
+    # Also include Hindi/Hinglish keywords automatically if Devanagari or common Hinglish markers appear
+    sample_words = words[:300]
+    _hinglish_re = re.compile(r"^(?:bhai|ruko|kya|arrey|sach|galti|kyun|kabhi|nahi|yaar)$", re.I)
+    if by_lang.get("hi") and (
+        any("\u0900" <= ch <= "\u097f" for _, w in sample_words for ch in w)
+        or sum(1 for _, w in sample_words if _hinglish_re.match(w)) >= 2
+    ):
         for extra in by_lang["hi"]:
             if extra and extra not in kw_merged:
                 kw_merged.append(extra)
@@ -629,6 +634,9 @@ def find_audio_peaks(
         spike_db = round(peak_db - med_db, 2)
         dyn_range = round(peak_db - min(seg), 2)
         score = round(min(100.0, max(0.0, lift_db * 4.0 + spike_db * 3.0 + min(25.0, dyn_range) * 1.2)), 1)
+        # Skip flat/quiet windows so silence/noise never enters fusion and earns agreement bonus.
+        if score < 25.0 or spike_db < 2.0:
+            continue
         scored.append({
             "start_sec": s,
             "end_sec": s + w_len,
@@ -1524,9 +1532,12 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         yt_share_rate = round((yt_sh / yt_share_denom) * 100.0, 2) if yt_share_denom > 0 else 0.0
         ret_component = yt_ret if yt_ret is not None else (median_yt_ret if median_yt_ret is not None else 50.0)
         comp_score = round(
-            ret_component * 0.45
-            + eff_view_ratio * 20.0
-            + min(25.0, save_rate * 5.0 + ig_share_rate * 5.0 + yt_share_rate * 4.0 + ig_eng_rate * 1.5),
+            min(
+                100.0,
+                ret_component * 0.45
+                + eff_view_ratio * 20.0
+                + min(25.0, save_rate * 5.0 + ig_share_rate * 5.0 + yt_share_rate * 4.0 + ig_eng_rate * 1.5),
+            ),
             1,
         )
 
@@ -1649,14 +1660,14 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
         best_dur = duration_perf[0]
         binfo = bucket_meta.get(best_dur["duration_bucket"], {})
         dur_measured = max(best_dur.get("yt_measured_clips") or 0, best_dur.get("ig_measured_clips") or 0)
-        if dur_measured >= 3:
+        if dur_measured >= 10:
             target_duration = binfo.get("target_range", target_duration)
         lift_note = f", lift={best_dur['avg_retention_lift_pct']:+.1f}% vs median" if best_dur.get("avg_retention_lift_pct") is not None else ""
         trends_detected.append(
             f"Duration '{best_dur['duration_bucket']}' leads composite score ({best_dur['weighted_composite_score']}; "
             f"n={best_dur['clips']}, measured={dur_measured}, confidence={best_dur['confidence']}{lift_note})."
         )
-        if dur_measured >= 3 and binfo.get("rule"):
+        if dur_measured >= 10 and binfo.get("rule"):
             adaptations.append(binfo["rule"])
 
     if mode_perf:
@@ -1666,7 +1677,7 @@ def fetch_own_performance_feedback(hist: list[dict], preset: dict | None = None)
             f"Framing '{best_mode['render_mode']}' (n={best_mode['clips']}, measured={mode_measured}, confidence={best_mode['confidence']}) "
             f"leads composite score ({best_mode['weighted_composite_score']}, avg YT={best_mode['avg_yt_views']}, avg IG={best_mode['avg_ig_views']})."
         )
-        if mode_measured >= 3:
+        if mode_measured >= 10:
             adaptations.append(f"Favor --mode {best_mode['render_mode']} when source framing supports it cleanly.")
 
     matched_with_ret = [m for m in matched_clips if m.get("yt_avg_view_pct") is not None]

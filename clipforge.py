@@ -59,8 +59,11 @@ def _run_module(script_name: str, extra_args: list[str]) -> int:
     return proc.returncode
 
 
+_SAFE_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
 def _docker_container_running(container: str) -> bool:
-    if not shutil.which("docker"):
+    if not shutil.which("docker") or not _SAFE_CONTAINER_RE.match(str(container or "")):
         return False
     try:
         out = subprocess.check_output(
@@ -277,11 +280,21 @@ def cmd_init(args: argparse.Namespace) -> int:
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_PROVIDER", llm_provider)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_BASE_URL", llm_base_url)
         env_text = _set_env_var(env_text, "CLIPFORGE_LLM_MODEL", llm_model)
-        env_path.write_text(env_text, encoding="utf-8")
+        import tempfile as _tf
+        fd, tmp_env = _tf.mkstemp(prefix=".env.", suffix=".tmp", dir=str(BASE_DIR))
         try:
-            os.chmod(env_path, 0o600)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(env_text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_env, 0o600)
+            os.replace(tmp_env, env_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_env)
+            except OSError:
+                pass
+            raise
         print(f"[init] Created .env (0600, YOUTUBE_PRIVACY={yt_privacy}, REQUIRE_PERMISSION_FLAG={req_perm}, LLM={llm_provider}{':' + llm_model if llm_model else ''}) from .env.example — fill in your YouTube, IG, and Netlify values.")
     else:
         print("[init] Kept existing .env.")
@@ -338,9 +351,9 @@ def cmd_guide() -> int:
 2) INSTAGRAM REELS + INSIGHTS (Free Meta Business System User)
    a. Make sure your Instagram is Professional (Creator/Business) and linked to a Facebook Page.
    b. Go to https://business.facebook.com/settings/system-users -> create a System User.
-   c. Assign your Facebook Page + Meta App with Full access:
+   c. Assign ONLY the specific Facebook Page + Meta App needed for this channel (avoid broad "Full Access" across unrelated portfolio assets):
       - Option A (Recommended isolation): assign strictly this 1 Page + 1 App.
-      - Option B (Shared portfolio): assign multiple Pages/Apps if managing multiple channels.
+      - Option B (Shared portfolio): assign multiple Pages/Apps only if managing multiple channels together.
    d. Click "Generate new token" — prefer an **expiring** token (e.g. 60 days) and rotate regularly.
       Grant only the permissions you need:
       - Posting + basic read: instagram_content_publish, instagram_basic, pages_show_list, pages_read_engagement

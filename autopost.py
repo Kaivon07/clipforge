@@ -236,13 +236,17 @@ def check_meta_token_expiry(cfg: dict) -> str:
         )
         if dbg.ok:
             info = dbg.json().get("data", {})
+            if info.get("is_valid") is False:
+                return "INVALID (token revoked or expired — regenerate a least-privilege expiring token)"
+            scopes_s = ",".join(str(s) for s in (info.get("scopes") or [])[:8])
+            scope_note = f" scopes=[{scopes_s}]" if scopes_s else ""
             exp_ts = info.get("expires_at", 0) or 0
             if exp_ts == 0:
-                return f"type={info.get('type', 'UNKNOWN')} expires=NEVER"
+                return f"type={info.get('type', 'UNKNOWN')} expires=NEVER{scope_note}"
             dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             days = (exp_ts - time.time()) / 86400.0
-            return f"type={info.get('type', 'UNKNOWN')} expires={dt} ({days:.1f} days left)"
-    return "expires=unknown (set META_APP_ID+META_APP_SECRET or use a never-expiring System User token)"
+            return f"type={info.get('type', 'UNKNOWN')} expires={dt} ({days:.1f} days left){scope_note}"
+    return "expires=unknown (set META_APP_ID+META_APP_SECRET to inspect expiry & scopes)"
 
 
 def check_status(cfg: dict, live: bool = False) -> int:
@@ -275,7 +279,7 @@ def check_status(cfg: dict, live: bool = False) -> int:
             print(f"Live YouTube check        : OK -> {ch['snippet']['title']} ({ch['id']}) [yt-analytics={'YES' if has_yta else 'NO - run auth_youtube.py --reauth'}]")
         except Exception as exc:
             ok = False
-            print(f"Live YouTube check        : FAILED -> {exc}")
+            print(f"Live YouTube check        : FAILED -> {_redact(cfg, exc)}")
 
     if live and ig_ready:
         try:
@@ -427,7 +431,7 @@ def upload_youtube(
             yt.thumbnails().set(videoId=vid, media_body=MediaFileUpload(str(thumbnail_path), mimetype=mime)).execute()
             out["thumbnail_uploaded"] = True
         except Exception as exc:
-            out["thumbnail_warning"] = str(exc)[:180]
+            out["thumbnail_warning"] = _redact(cfg, exc)[:180]
     return out
 
 
@@ -443,13 +447,14 @@ def _deploy_netlify_zip(cfg: dict, video_path: Path | None = None, draft: bool =
         "Content-Type": "application/zip",
     }
     params = {"draft": "true"} if draft else {}
+    allowed_site_exts = {".html", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".txt", ".xml"}
     with tempfile.NamedTemporaryFile(prefix="cf_netlify_", suffix=".zip", delete=False) as tf:
         tmp_zip = Path(tf.name)
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             if site_dir.exists():
                 for f in site_dir.iterdir():
-                    if f.is_file() and not f.is_symlink():
+                    if f.is_file() and not f.is_symlink() and f.suffix.lower() in allowed_site_exts:
                         zf.write(f, arcname=f.name)
             if video_path is not None:
                 zf.write(video_path, arcname=f"media/{video_path.name}", compress_type=zipfile.ZIP_STORED)
@@ -563,7 +568,7 @@ def cleanup_netlify_media(cfg: dict, deploy_id: str | None = None) -> bool:
             return True
         print(f"[Netlify] Warning: draft deploy cleanup returned HTTP {r.status_code}")
     except Exception as exc:
-        print(f"[Netlify] Warning: cleanup failed (queued for retry): {exc}")
+        print(f"[Netlify] Warning: cleanup failed (queued for retry): {_redact(cfg, exc)}")
     _record_failed_cleanup(deploy_id)
     return False
 
@@ -907,17 +912,17 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
         has_ev_record, ev_expired = _check_evidence(ev, "stored") if ev else (False, False)
         has_item_ev, item_ev_expired = _check_evidence(item_ev, "item-level") if item_ev else (False, False)
         db_approved = db_perm in {"creator_approved", "campaign_eligible"}
+        has_any_valid_ev = (has_item_ev and not item_ev_expired) or (db_approved and has_ev_record and not ev_expired)
         has_reuse_perm = bool(
-            item.get("permission_verified") is True
-            or src_type == "campaign_asset"
-            or (src_type == "creator_approved" and has_item_ev and not item_ev_expired)
+            src_type == "self_owned"
+            or (src_type in {"creator_approved", "campaign_asset"} and has_any_valid_ev)
+            or (item.get("permission_verified") is True and has_any_valid_ev)
             or (creator and db_approved and has_ev_record and not ev_expired)
         )
         if not has_reuse_perm:
             raise PermissionError(
-                f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' requires explicit reuse permission "
-                "(permission_verified=true, sourcing_type=campaign_asset, valid item-level permission_evidence with creator_approved, "
-                "or creator_approved/campaign_eligible with valid permission_evidence in creators_db.json)"
+                f"REQUIRE_PERMISSION_FLAG enabled: item '{item.get('id')}' requires explicit reuse evidence "
+                "(sourcing_type=self_owned, or non-expired/platform-scoped permission_evidence on the item or approved creator DB record — bare booleans are rejected)"
             )
 
     rules = item.get("campaign_rules")
@@ -935,7 +940,7 @@ def check_creator_and_campaign_guardrails(item: dict, platforms: set[str]) -> No
 
 def _parse_targets(raw: object) -> set[str]:
     if raw is None:
-        return {"youtube", "instagram"}
+        return {"youtube"}
     if isinstance(raw, str):
         vals = [p.strip().lower() for p in raw.split(",") if p.strip()]
     elif isinstance(raw, (list, tuple, set)):
@@ -1041,6 +1046,9 @@ def check_duplicate_segment(item: dict, run_platforms: set[str] | None = None) -
 def append_history(entry: dict) -> None:
     hist_path = BASE_DIR / "post_history.json"
     hist = json.loads(hist_path.read_text(encoding="utf-8")) if hist_path.exists() else []
+    eid = str(entry.get("id") or "").strip()
+    if eid and any(isinstance(h, dict) and str(h.get("id") or "").strip() == eid and not h.get("partial_failure") for h in hist):
+        return
     hist.append(entry)
     _atomic_write_json(hist_path, hist)
 
@@ -1075,35 +1083,36 @@ def cleanup_posted_media(item: dict, video_path: Path) -> list[str]:
         _rm_if_in_clips((BASE_DIR / tp) if not tp.is_absolute() else tp)
     stem = video_path.stem.strip()
     if stem and vdir.is_dir():
-        for cand in vdir.glob(f"{stem}*"):
+        for cand in vdir.glob(f"{stem}_*"):
             _rm_if_in_clips(cand)
     return removed
 
 
-def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True) -> dict:
+def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True, dry_run: bool = False) -> dict:
     """Safely remove unused/rejected media inside clips/ (and optional worker temp assets).
 
-    Fail-closed if queue.json exists and cannot be parsed. Never deletes files referenced
+    Fail-closed if queue.json does not exist or cannot be parsed. Never deletes files referenced
     by a pending queue item, and never touches anything outside clips/ or the known worker dir.
     """
     import shutil
     import subprocess
     keep_names: set[str] = set()
     keep_stems: set[str] = set()
-    if queue_path.exists():
-        items = json.loads(queue_path.read_text(encoding="utf-8"))
-        if not isinstance(items, list):
-            raise RuntimeError(f"Malformed {queue_path.name}: expected JSON list (refusing cleanup)")
-        for it in items:
-            if not isinstance(it, dict) or it.get("status", "pending") != "pending":
-                continue
-            for key in ("video_path", "thumbnail_path"):
-                raw = str(it.get(key) or "").strip()
-                if raw:
-                    p = Path(raw)
-                    keep_names.add(p.name)
-                    if key == "video_path" and p.stem:
-                        keep_stems.add(p.stem)
+    if not queue_path.exists():
+        raise RuntimeError(f"Queue file not found ({queue_path}); refusing --cleanup-unused so pending clips cannot be wiped.")
+    items = json.loads(queue_path.read_text(encoding="utf-8"))
+    if not isinstance(items, list):
+        raise RuntimeError(f"Malformed {queue_path.name}: expected JSON list (refusing cleanup)")
+    for it in items:
+        if not isinstance(it, dict) or it.get("status", "pending") != "pending":
+            continue
+        for key in ("video_path", "thumbnail_path"):
+            raw = str(it.get(key) or "").strip()
+            if raw:
+                p = Path(raw)
+                keep_names.add(p.name)
+                if key == "video_path" and p.stem:
+                    keep_stems.add(p.stem)
 
     removed: list[str] = []
     clips_root = (BASE_DIR / "clips").resolve()
@@ -1115,7 +1124,8 @@ def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True) -> di
                 continue
             if entry.is_file() and entry.suffix.lower() in media_exts and entry.name not in keep_names:
                 if not any(entry.stem == st or entry.stem == f"{st}_thumb" for st in keep_stems):
-                    entry.unlink()
+                    if not dry_run:
+                        entry.unlink()
                     removed.append(entry.name)
     if vdir.is_dir():
         for entry in list(vdir.iterdir()):
@@ -1124,14 +1134,16 @@ def cleanup_unused_media(queue_path: Path, *, include_worker: bool = True) -> di
             if any(entry.name == st or entry.name.startswith(f"{st}_") for st in keep_stems):
                 continue
             if entry.is_file():
-                entry.unlink()
+                if not dry_run:
+                    entry.unlink()
                 removed.append(f"_verify/{entry.name}")
             elif entry.is_dir():
-                shutil.rmtree(entry)
+                if not dry_run:
+                    shutil.rmtree(entry)
                 removed.append(f"_verify/{entry.name}/")
 
     worker_removed = 0
-    if include_worker and shutil.which("docker"):
+    if not dry_run and include_worker and shutil.which("docker"):
         container = (
             os.getenv("CLIPFORGE_DOCKER_CONTAINER", "").strip()
             or os.getenv("CLIPFORGE_WORKER_CONTAINER", "").strip()
@@ -1220,9 +1232,11 @@ def main() -> int:
     ap.add_argument("--stats", action="store_true", help="Fetch live YouTube Data+Analytics & IG Insights stats")
     ap.add_argument("--dry-run", action="store_true", help="Simulate next upload without calling upload APIs")
     ap.add_argument("--cleanup-deploy-id", default="", help="Delete a specific Netlify draft preview deploy ID")
+    ap.add_argument("--retry-cleanups", action="store_true", help="Retry failed Netlify draft deploy deletions standalone without publishing")
     ap.add_argument("--cleanup-unused", action="store_true", help="Safely remove unused/rejected media in clips/ (keeps pending queue items)")
+    ap.add_argument("--item-id", default="", help="Publish only the specified queue item ID (fail if not pending/runnable)")
     ap.add_argument("--queue", default="queue.json", help="Queue JSON path relative to project")
-    ap.add_argument("--platforms", default="youtube,instagram", help="Comma-separated: youtube,instagram")
+    ap.add_argument("--platforms", default="youtube", help="Comma-separated: youtube,instagram (Instagram always publishes publicly)")
     ap.add_argument("--min-hours-since-last", type=float, default=float(os.getenv("CLIPFORGE_MIN_HOURS_BETWEEN_POSTS", "0") or "0"), help="Skip posting if a completed post occurred within this many hours (0 = disabled)")
     ap.add_argument("--mark-posted", action="store_true", help="Mark item posted even if only a subset of target_platforms ran")
     ap.add_argument("--allow-privacy-mismatch", action="store_true", help="Allow finalizing an item even if YouTube forced a different privacy status")
@@ -1240,6 +1254,9 @@ def main() -> int:
 
     if args.cleanup_deploy_id:
         cleanup_netlify_media(cfg, args.cleanup_deploy_id)
+        return 0
+    if args.retry_cleanups:
+        retry_failed_netlify_cleanups(cfg)
         return 0
     if args.stats:
         from scout_trends import fetch_own_performance_feedback, load_used_segments_and_history
@@ -1259,13 +1276,23 @@ def main() -> int:
             if not args.dry_run:
                 retry_failed_netlify_cleanups(cfg)
             if args.cleanup_unused:
+                res_cl = cleanup_unused_media(queue_path, dry_run=args.dry_run)
                 if args.dry_run:
-                    print("Dry run: skipped --cleanup-unused.")
-                    return 0
-                res_cl = cleanup_unused_media(queue_path)
-                print(f"[Cleanup] Standalone unused cleanup removed {len(res_cl['removed_local'])} local, {res_cl['removed_worker_files']} worker artifacts.")
+                    print(json.dumps({"dry_run": True, "would_remove_local": res_cl["removed_local"]}, indent=2))
+                else:
+                    print(f"[Cleanup] Standalone unused cleanup removed {len(res_cl['removed_local'])} local, {res_cl['removed_worker_files']} worker artifacts.")
                 return 0
             items, idx = find_first_runnable_queue_item(queue_path, platforms, dry_run=args.dry_run)
+            if args.item_id:
+                req_id = str(args.item_id).strip()
+                items = json.loads(queue_path.read_text(encoding="utf-8")) if queue_path.exists() else []
+                idx = next(
+                    (i for i, it in enumerate(items) if isinstance(it, dict) and str(it.get("id") or "") == req_id and it.get("status", "pending") == "pending"),
+                    None,
+                )
+                if idx is None:
+                    print(f"Requested --item-id '{req_id}' is not a pending item in {queue_path.name}.")
+                    return 1
             if not args.dry_run and queue_path.exists():
                 _atomic_write_json(queue_path, items)
             if idx is None:
@@ -1362,6 +1389,18 @@ def main() -> int:
 
             yt_mismatch = (results.get("youtube") or {}).get("privacy_mismatch")
             if yt_mismatch and not args.allow_privacy_mismatch:
+                yt_vid_m = (results.get("youtube") or {}).get("video_id")
+                if yt_vid_m and cfg.get("yt_privacy") == "private" and cfg.get("yt_token") and Path(cfg["yt_token"]).exists():
+                    try:
+                        tok_scopes = json.loads(Path(cfg["yt_token"]).read_text(encoding="utf-8")).get("scopes") or YT_SCOPES
+                        creds_m = Credentials.from_authorized_user_file(str(cfg["yt_token"]), tok_scopes)
+                        if creds_m.expired and creds_m.refresh_token:
+                            creds_m.refresh(Request())
+                        yt_m = build("youtube", "v3", credentials=creds_m)
+                        yt_m.videos().update(part="status", body={"id": yt_vid_m, "status": {"privacyStatus": "private"}}).execute()
+                        print(f"[YouTube] Attempted remediation: set {yt_vid_m} back to private.")
+                    except Exception as rem_exc:
+                        print(f"[YouTube] Warning: could not re-privatize {yt_vid_m}: {_redact(cfg, rem_exc)}")
                 errors.append(f"youtube privacy mismatch ({yt_mismatch})")
 
             if errors and "instagram" in run_platforms and not _platform_upload_succeeded(results, "instagram"):
@@ -1398,12 +1437,12 @@ def main() -> int:
             results["timestamp"] = datetime.now().isoformat()
             required_done = run_platforms if args.mark_posted else target_platforms
             if not errors and all(_platform_upload_succeeded(results, p) for p in required_done):
+                append_history(results)
                 item.pop("last_error", None)
                 item.pop("next_retry_at", None)
                 item["status"] = "posted"
                 item["posted_at"] = results["timestamp"]
                 _atomic_write_json(queue_path, items)
-                append_history(results)
                 removed = cleanup_posted_media(item, video_path)
                 if removed:
                     print(f"[Cleanup] Removed posted local artifacts: {', '.join(removed)}")

@@ -54,3 +54,6 @@ if ($DockerOk) {
 
 Write-Host "[4/4] Running ClipForge doctor..."
 & $VenvCli doctor
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}

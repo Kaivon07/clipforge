@@ -16,15 +16,13 @@
   ],
   "default_target_duration": "20-28s",
   "hook_keywords": [
-    "truth", "never", "always", "secret", "mistake", "million", "billion",
-    "percent", "why", "nobody", "everyone", "problem", "danger", "stop",
-    "biggest", "rule", "actually", "literally"
+    "truth", "never", "secret", "mistake", "million", "billion",
+    "percent", "nobody", "everyone", "danger", "stop", "biggest", "rule"
   ],
   "hook_keywords_by_lang": {
     "en": [
-      "truth", "never", "always", "secret", "mistake", "million", "billion",
-      "percent", "why", "nobody", "everyone", "problem", "danger", "stop",
-      "biggest", "rule", "actually", "literally"
+      "truth", "never", "secret", "mistake", "million", "billion",
+      "percent", "nobody", "everyone", "danger", "stop", "biggest", "rule"
     ],
     "hi": [
       "सच", "सच में", "गलती", "क्यों", "कभी नहीं", "हमेशा", "रुको", "असली", "राज", "खतरा",
